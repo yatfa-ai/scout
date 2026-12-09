@@ -66,7 +66,6 @@ const commands = {
     out(row ?? 'no such draft');
   },
 
-  // soc approved — what may be sent right now (approved rows only, one at a time)
   // soc pace [--network linkedin] — last send time and sends in the last 24 hours, for pacing add-ons
   async pace() {
     const net = flag('network');
@@ -74,8 +73,93 @@ const commands = {
       `select max(sent_at) as last_sent_at, count(*) filter (where sent_at > now() - interval '24 hours')::int as sent_24h
          from drafts where status = 'sent' and ($1::text is null or network = $1)`, [net ?? null]));
   },
+  // soc approved [--addon <name>]
+  //
+  // The ONLY path that hands approved work to an add-on, and therefore the one place the add-on
+  // registry is enforced: a registered add-on gets the queue, a paused one gets nothing. The
+  // operator's central stop for a misbehaving add-on is `soc addon --name x --enabled false
+  // --reason "..."`, and this is where that flag takes effect.
+  //
+  // `--addon` is OPTIONAL by decision (the registry is cooperative, in line with the roadmap's
+  // "add-ons run at their own responsibility"): with no flag the command is byte-identical to what
+  // it has always been, which is what keeps the existing add-on working -- scout-ext/lib/scout.mjs
+  // fetches the queue as `soc(['approved'])` with no flag. The gate can therefore only ever
+  // WITHHOLD approved work, never release any: an add-on that names itself is checked, one that
+  // does not is exactly as (un)constrained as before.
+  //
+  // ⚠️ The flag is read through `rest.includes('--addon')` and not through `flag('addon')` alone.
+  // lib/cli.mjs#makeFlag returns undefined when the flag is the LAST token, so a naive
+  // `const addon = flag('addon')` made `soc approved --addon` -- the flag with its value missing --
+  // look exactly like `soc approved` with no flag at all: measured exit 0 with the full queue from
+  // a PAUSED add-on, the guard skipping itself. Asking whether the token is present at all and
+  // then insisting on a value fails safe: `--addon` alone is a usage refusal (exit 2, no rows), and
+  // `--addon --outcome x` binds "--outcome" as the name and is refused as unregistered (exit 3).
+  //
+  // Exit 3 is this file's existing state-refusal code (commands.sent, commands.failed): the request
+  // was well formed, the state says no. Both refusals print on stderr and NOTHING on stdout, so a
+  // caller that parses stdout as JSON never reads a refusal as an empty queue.
   async approved() {
+    const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
+    if (addon !== null) {
+      const a = await one(`select name, enabled, disabled_reason from addons where name = $1`, [addon]);
+      if (!a) {
+        console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
+        process.exit(3);
+      }
+      if (!a.enabled) {
+        console.error(`add-on "${addon}" is paused, nothing will be handed out: ${a.disabled_reason ?? 'no reason recorded'}`);
+        process.exit(3);
+      }
+    }
     out(await q(`select id, network, kind, target_url, body from drafts where status = 'approved' order by approved_at`));
+  },
+
+  // soc addons — the registry, ordered by name
+  async addons() {
+    out(await q(`select name, enabled, note, disabled_reason, disabled_at, created_at from addons order by name`));
+  },
+
+  // soc addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."]
+  //
+  // Register an add-on, or change the one lever the registry has. Upsert on the shape
+  // commands.person already uses, with the boolean spelled as commands.question spells `--to-us
+  // true`: the value is the literal string `true` or `false`, and anything else is a usage refusal
+  // rather than a silent falsey ("--enabled yes" must not quietly pause an add-on).
+  //
+  // Omitting `--enabled` leaves the current flag ALONE -- deliberately not copying
+  // commands.person's surprise of resetting a field that was not given (scout-41 recorded that as
+  // a trap), because here the field that would reset is the operator's stop: `soc addon --name x
+  // --note "..."` on a paused add-on must not resume it.
+  //
+  // `--enabled false` records the reason and stamps the pause; `--enabled true` clears both, so a
+  // resumed add-on carries no stale explanation. Re-pausing an add-on that is already paused keeps
+  // its existing reason and stamp unless a new `--reason` is given: the operator's words are not
+  // erased by a repeated command.
+  async addon() {
+    const name = need(flag('name'), '--name');
+    const given = rest.includes('--enabled') ? need(flag('enabled'), '--enabled true|false') : null;
+    if (given !== null && given !== 'true' && given !== 'false') {
+      console.error(`--enabled "${given}": expected true or false`);
+      process.exit(2);
+    }
+    const enabled = given === null ? null : given === 'true';
+    const row = await one(
+      `insert into addons (name, enabled, note, disabled_reason, disabled_at)
+       values ($1, coalesce($2::boolean, true), $3,
+               case when $2::boolean is false then $4 end,
+               case when $2::boolean is false then now() end)
+       on conflict (name) do update set
+         enabled         = coalesce($2::boolean, addons.enabled),
+         note            = coalesce($3, addons.note),
+         disabled_reason = case when $2::boolean is false then coalesce($4, addons.disabled_reason)
+                                when $2::boolean is true  then null
+                                else addons.disabled_reason end,
+         disabled_at     = case when $2::boolean is false then coalesce(addons.disabled_at, now())
+                                when $2::boolean is true  then null
+                                else addons.disabled_at end
+       returning name, enabled, note, disabled_reason, disabled_at, created_at`,
+      [name, enabled, flag('note'), flag('reason')]);
+    out(row);
   },
 
   // soc sent <id> --url <url of what was sent> [--outcome "..."]
@@ -249,7 +333,7 @@ const commands = {
   async export() {
     const dir = flag('dir', dataDir);
     fs.mkdirSync(dir, { recursive: true });
-    for (const [t, order] of [['people', 'id'], ['campaigns', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
+    for (const [t, order] of [['addons', 'name'], ['people', 'id'], ['campaigns', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
       const rows = await q(`select * from ${t} order by ${order}`);
       fs.writeFileSync(path.join(dir, t + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
     }
@@ -263,7 +347,9 @@ const commands = {
   show <id>
   add --network --kind --url --note --body-file|--body [--facts --question --person --campaign] [--status draft|waiting]
   revise <id> --body-file|--body   (waiting|approved only; sent/skipped/draft cannot be edited)
-  approved                      what is approved and waiting to be sent
+  approved [--addon <name>]     what is approved and waiting to be sent (--addon: refused with exit 3 if that add-on is unregistered or paused)
+  addons                        the add-on registry: name, enabled, note, and why a paused one is paused
+  addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."]   register an add-on or pause/resume it; --enabled false records the reason, --enabled true clears it, omitting --enabled leaves the flag unchanged
   pace [--network <network>]   time of the last send and number of sends in the last 24 hours
   sent <id> --url <url> [--outcome ...]   approved only
   failed <id> --reason "..."    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out)

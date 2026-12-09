@@ -142,6 +142,30 @@ CREATE TABLE IF NOT EXISTS leads (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS leads_person_uniq ON leads(person);
 
+-- Add-ons: the programs that do the sending and report back. One row per add-on,
+-- keyed by the name the add-on passes as `soc approved --addon <name>`. The name IS
+-- the key: an add-on identifies itself by it, so a surrogate id would need a second
+-- lookup to answer the only question asked here ("may this caller have work?").
+--
+-- Identity plus one flag, and nothing else: `enabled` is the operator's central stop
+-- for a misbehaving add-on, read at the one place work leaves Scout
+-- (bin/soc.mjs#commands.approved). `note` is one line of operator prose about what
+-- the add-on does, `disabled_reason`/`disabled_at` say why it is paused and since
+-- when (written when `enabled` goes false, cleared when it goes true again).
+--
+-- NO credential column of any kind, by decision: an add-on's keys live with the
+-- add-on, never in this database and never in git. Per-day and per-gap limits are
+-- deliberately absent too -- they are the next slice, and they hang on this table as
+-- columns plus a check inside commands.approved.
+CREATE TABLE IF NOT EXISTS addons (
+  name            text PRIMARY KEY,
+  enabled         boolean NOT NULL DEFAULT true,
+  note            text,        -- what this add-on does, one line, for the operator
+  disabled_reason text,        -- why it is paused (written when enabled goes false)
+  disabled_at     timestamptz,
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+
 -- One-time data migration: the status literal used to be Russian ("watching" in Russian).
 -- Written with a Unicode escape so this file stays ASCII. Safe to repeat: it matches nothing once migrated.
 ALTER TABLE people ALTER COLUMN status SET DEFAULT 'watching';

@@ -154,7 +154,7 @@ runs. `npm test` is untouched: `node --test` discovers JS tests only.
 ## Backup and restore
 
 ```sh
-node bin/soc.mjs export         # people, campaigns, interactions, questions, drafts, ledger, leads -> data/*.jsonl
+node bin/soc.mjs export         # addons, people, campaigns, interactions, questions, drafts, ledger, leads -> data/*.jsonl
 node bin/import.mjs             # load them all back, campaigns before the drafts naming them (safe to re-run)
 ```
 
