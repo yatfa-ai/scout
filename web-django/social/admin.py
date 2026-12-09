@@ -340,7 +340,8 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     """Where campaigns are created and their lifecycle is moved.
 
     Nothing else in the project creates a campaign — `soc add --campaign <id>`
-    names one that exists, and no other surface writes the table — so this
+    names one that exists, and the table's only other writer is
+    `bin/import.mjs`, reinstating exported rows on restore — so this
     changelist is the whole of the campaign ops surface: the add form is how a
     campaign comes into existence, `status` is how it is paused or closed, and
     `purpose` is the one or two lines saying what the campaign is for.

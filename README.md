@@ -76,15 +76,16 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   unapprove, edit and skip, each a form POST through the same guarded transitions as the Node
   web app (`web/server.mjs`, the parity reference). `/` redirects there, and for a visitor who
   is not logged in it ends at the admin login and comes back to the queue afterwards.
-- **The admin over the seven tables**, reachable from the queue's tab row: the send log
-  (*Sent*), leads, market questions, the replies to us (`direction = in`), people and
-  campaigns — the last of these the only surface that creates one. Its changelists
-  carry the content the Node screen puts in front of the operator, so each pane is readable
-  without opening a detail page. `drafts` is listed there too, but view-only — the queue owns
-  its writes, and it shows which campaign each draft belongs to. The five columns `schema.sql`
-  gives a `DEFAULT now()` — `created_at` on `people`, `drafts`, `campaigns` and `leads`, plus
-  `leads.updated_at` — are the database's to fill, so adding a person
-  or a lead needs no hand-typed timestamp, a correction leaves `created_at` exactly as it was,
+- **The admin over the seven tables.** Five of its panes are on the queue's tab row: the send
+  log (*Sent*), leads, market questions, the replies to us (`direction = in`) and people. Its
+  changelists carry the content the Node screen puts in front of the operator, so each pane is
+  readable without opening a detail page. `drafts` is listed there too, but view-only — the
+  queue owns its writes, and it shows which campaign each draft belongs to. `campaigns` is
+  listed there as well, reached through the tab row's *Admin* link rather than a tab of its
+  own, and it is the only surface that creates one. The five columns `schema.sql` gives a
+  `DEFAULT now()` — `created_at` on `people`, `drafts`, `campaigns` and `leads`, plus
+  `leads.updated_at` — are the database's to fill, so adding a person, a campaign or a lead
+  needs no hand-typed timestamp, a correction leaves `created_at` exactly as it was,
   and advancing a lead bumps `updated_at` the way `bin/lead.mjs` does on both of its write
   paths — which is what makes the just-advanced lead the first row of a changelist ordered by
   `-updated_at`. All five stay changelist columns, where they are scanned; they are no longer

@@ -3,13 +3,13 @@
 // campaign_id, and an id no campaign has is refused by the foreign key rather than stored.
 //
 // Why this flag is load-bearing rather than a convenience: `drafts.campaign_id` has
-// exactly one writer in the whole repository. `DraftsAdmin` (web-django/social/admin.py)
+// exactly one writer that an operator can reach. `DraftsAdmin` (web-django/social/admin.py)
 // declares has_add_permission, has_change_permission and has_delete_permission all
 // returning False, `social/queue.py` writes only status/approved_at, body and
 // skip_reason, and web/server.mjs's four routes write the same columns — so without this
 // flag no surface in the project could put a campaign on a draft and the column would be
 // inert. `git grep -n "insert into drafts"` finds this INSERT and bin/import.mjs's
-// restore leg, and nothing else.
+// restore leg, and nothing else; no UPDATE anywhere touches the column.
 //
 // Runner — built-in node:test, no extra dependencies (the convention of
 // test/soc-cli.test.mjs and test/soc-add-status-guard.test.mjs).

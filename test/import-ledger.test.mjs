@@ -238,7 +238,7 @@ test('export -> clean database -> import restores the campaigns with their ids a
   if (!dbUrl) return t.skip(dbNeeded);
   // A campaign is created on the ops surface (the Django admin), not by this CLI, so it
   // is inserted the way that surface does; the draft then names it through `soc add`,
-  // which is the only writer of the column.
+  // which is the only writer of the column outside the restore leg this test exercises.
   const campaignId = (await sql(
     `insert into campaigns (name, purpose) values ('Design partners, December', 'find teams that live in approvals') returning id`
   ))[0].id;
