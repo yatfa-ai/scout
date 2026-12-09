@@ -1,4 +1,5 @@
-"""The campaign spine on the ops surface: a pane of its own, and a column on drafts.
+"""The campaign spine on the ops surface: a pane of its own, a column on drafts, and
+how much work each campaign holds.
 
 `campaigns` is the first table this project added after adopting the `social`
 database, and nothing but the admin creates a campaign: `social/queue.py`
@@ -9,7 +10,7 @@ whole of the campaign ops surface (knowledge scout-3 decision 3), and the
 question the spine exists to answer — "which campaign is this draft part of?" —
 is answered on the drafts changelist.
 
-Four claims, each the behaviour rather than a configuration tuple:
+Five claims, each the behaviour rather than a configuration tuple:
 
   1. the campaigns changelist renders a campaign's own columns, and its
      `status` filter narrows to one lifecycle state — the operator's way to
@@ -23,7 +24,14 @@ Four claims, each the behaviour rather than a configuration tuple:
      scout-77's defect class, one column later;
   4. an emptied `purpose` stores NULL rather than `''`, because `purpose` is
      the campaign's one nullable text column and `CampaignsAdmin` is a write
-     surface.
+     surface;
+  5. each row states how much work the campaign holds — total drafts, drafts
+     awaiting a human decision (`status = 'waiting'`) and drafts sent — and
+     counts only that campaign's own drafts. Those are annotated figures, so
+     they are the kind of column a green cost guard says nothing about:
+     `tests/test_admin_read_surface.py::NoQueryPerRowTest` already pins the
+     campaigns page's query count, and a column answering the wrong question
+     passes it.
 
 Claim 4 is asserted here on the rendered form, and `campaigns.purpose` is also
 in the whole-set census of `tests/test_admin_empty_text_is_null.py`, which is
@@ -71,7 +79,16 @@ OPERATOR = 'campaign-tests-operator'
 # `tests/test_admin_read_surface.py`: losing a column is as much a regression
 # as never adding one.
 CAMPAIGNS_LISTING = {
-    'list_display': ['id', 'name', 'status', 'purpose_preview', 'created_at'],
+    'list_display': [
+        'id',
+        'name',
+        'status',
+        'purpose_preview',
+        'draft_count',
+        'awaiting_decision_count',
+        'sent_count',
+        'created_at',
+    ],
     'list_filter': ['status'],
     'search_fields': ['name', 'purpose'],
     'ordering': ['-created_at'],
@@ -110,6 +127,31 @@ IN_CAMPAIGN_BODIES = (
     'a connection request with a note',
 )
 WITHOUT_CAMPAIGN_BODY = 'a draft written before campaigns existed'
+
+# A third campaign, seeded by the progress examples alone (the pane and drafts
+# examples above read the two-campaign fixture), holding one draft in each
+# status the schema allows plus a second `waiting` and two more `sent`. The
+# three figures it must show are distinct numbers, so a column reading a
+# neighbour's annotation — or losing its `filter=` and collapsing into the
+# total — reads wrong rather than coincidentally right.
+PROGRESS_CAMPAIGN = 'Webinar invitations'
+PROGRESS_DRAFT_STATUSES = (
+    'draft',
+    'waiting',
+    'waiting',
+    'approved',
+    'sent',
+    'sent',
+    'sent',
+    'skipped',
+)
+PROGRESS_TOTAL = len(PROGRESS_DRAFT_STATUSES)  # 8
+PROGRESS_WAITING = PROGRESS_DRAFT_STATUSES.count('waiting')  # 2
+PROGRESS_APPROVED = PROGRESS_DRAFT_STATUSES.count('approved')  # 1
+PROGRESS_SENT = PROGRESS_DRAFT_STATUSES.count('sent')  # 3
+
+# The three figures, in the order `list_display` renders them.
+PROGRESS_COLUMNS = ('draft_count', 'awaiting_decision_count', 'sent_count')
 
 # --- probes ----------------------------------------------------------------
 
@@ -199,6 +241,32 @@ print(json.dumps({
     'status': response.status_code,
     'rows': rows_of(body),
 }, ensure_ascii=False))
+"""
+
+# Every header the campaigns changelist renders, in rendered order, with its
+# sort link followed. Read off the page rather than built from a column index:
+# `?o=` numbers the columns Django actually rendered, which includes the action
+# checkbox, so a hand-built index would be a second guess at the offset this
+# module already keeps in one place.
+SORT_EVERY_COLUMN = HTTP_PRELUDE + """
+client = operator_client()
+url = reverse('admin:social_campaigns_changelist')
+head = client.get(url).content.decode('utf-8').split('<thead>')[1].split('</thead>')[0]
+
+order = []
+headers = {}
+for header in re.findall(r'<th[^>]*>.*?</th>', head, re.S):
+    column = re.search(r'column-(\\w+)', header)
+    if column is None:
+        continue  # the action checkbox carries no column- class
+    link = re.search(r'href="(\\?o=[^"]*)"', header)
+    order.append(column.group(1))
+    headers[column.group(1)] = {
+        'label': text_of(header),
+        'sortable': 'sortable' in header.split('>', 1)[0],
+        'status': client.get(url + entities.unescape(link.group(1))).status_code if link else None,
+    }
+print(json.dumps({'order': order, 'headers': headers}, ensure_ascii=False))
 """
 
 # One admin request, GET or POST. An IntegrityError is caught and reported as
@@ -455,6 +523,121 @@ class CampaignsPaneTest(CampaignChangelistTestCase):
         )
         active = self.campaign_rows('?status__exact=active')
         self.assertEqual([self.campaign_cell(row, 'name') for row in active], [LIVE_CAMPAIGN])
+
+
+class CampaignProgressFiguresTest(CampaignChangelistTestCase):
+    """Claim 5: how much work the campaign holds, and whose turn it is.
+
+    ⚠️ The cost half of these columns is pinned elsewhere
+    (`tests/test_admin_read_surface.py::NoQueryPerRowTest`, which already
+    carries `campaigns`): a reverse aggregate fires one query per row even
+    when the related set is empty, so reverting the annotation to
+    `obj.drafts_set.count()` fails there. That guard is blind to *which*
+    drafts a figure counts — with the annotation in place and only the
+    `CAMPAIGNS_LISTING` pin updated, a column counting `approved` instead of
+    `waiting` passes the whole suite — which is what these examples are for.
+
+    The third campaign is seeded per example rather than in `_seed`, so the
+    pane and drafts examples above keep reading the two-campaign fixture they
+    assert on whole.
+    """
+
+    def setUp(self):
+        # Skips without a database before anything is inserted.
+        super().setUp()
+        self.progress_id = database.sql(
+            'insert into campaigns (name) values (%s) returning id', (PROGRESS_CAMPAIGN,)
+        )[0]['id']
+        self.addCleanup(self._remove_progress_campaign)
+        for position, status in enumerate(PROGRESS_DRAFT_STATUSES):
+            database.sql(
+                """insert into drafts (network, kind, status, campaign_id, body)
+                   values ('linkedin', 'comment', %s, %s, %s)""",
+                (status, self.progress_id, f'a {status} draft ({position})'),
+            )
+
+    def _remove_progress_campaign(self):
+        # Drafts first: `campaign_id` is `PROTECT`ed, which is claim 3.
+        database.sql('delete from drafts where campaign_id = %s', (self.progress_id,))
+        database.sql('delete from campaigns where id = %s', (self.progress_id,))
+
+    def figures(self, name):
+        """The three progress cells of the campaign called `name`, as strings."""
+        row = next(
+            row for row in self.campaign_rows() if self.campaign_cell(row, 'name') == name
+        )
+        return tuple(self.campaign_cell(row, column) for column in PROGRESS_COLUMNS)
+
+    def test_a_campaign_states_its_total_waiting_and_sent_drafts(self):
+        # Every status counts in the total; only `waiting` in the middle
+        # figure and only `sent` in the last. Dropping a `filter=` makes that
+        # figure equal the total.
+        self.assertEqual(
+            self.figures(PROGRESS_CAMPAIGN),
+            (str(PROGRESS_TOTAL), str(PROGRESS_WAITING), str(PROGRESS_SENT)),
+        )
+
+    def test_the_awaiting_decision_figure_counts_waiting_and_not_approved(self):
+        # `social/queue.py`'s `OPEN_STATUSES` is ('waiting', 'approved'), but
+        # an `approved` draft waits on an add-on to send it, not on a person,
+        # so this column is strictly `waiting`. The seeded campaign holds
+        # both, and the three readings are different numbers.
+        awaiting = self.figures(PROGRESS_CAMPAIGN)[1]
+        self.assertEqual(awaiting, str(PROGRESS_WAITING))
+        self.assertNotEqual(
+            awaiting,
+            str(PROGRESS_APPROVED),
+            'counting `approved` would name an add-on\'s turn a person\'s',
+        )
+        self.assertNotEqual(
+            awaiting,
+            str(PROGRESS_WAITING + PROGRESS_APPROVED),
+            'folding both open statuses together would overstate what needs a decision',
+        )
+
+    def test_a_campaign_with_no_drafts_states_zero_rather_than_the_empty_marker(self):
+        # `Count` of an empty relation is already 0, so no `Coalesce` is
+        # needed — and "no work filed yet" must read as a measurement rather
+        # than as the admin's "-" for a missing value.
+        self.assertEqual(self.figures(PAUSED_CAMPAIGN), ('0', '0', '0'))
+
+    def test_each_campaigns_figures_count_only_its_own_drafts(self):
+        # The live campaign's two `waiting` drafts and the campaign-less one
+        # must stay out of the seeded campaign's figures, and vice versa. Its
+        # `sent` reads 0 while its total does not: a real zero beside real
+        # work, which is what a shared join would destroy.
+        self.assertEqual(
+            self.figures(LIVE_CAMPAIGN),
+            (str(len(IN_CAMPAIGN_BODIES)), str(len(IN_CAMPAIGN_BODIES)), '0'),
+        )
+        self.assertEqual(
+            self.figures(PROGRESS_CAMPAIGN),
+            (str(PROGRESS_TOTAL), str(PROGRESS_WAITING), str(PROGRESS_SENT)),
+        )
+
+    def test_each_figure_is_an_english_header_that_sorts_and_renders(self):
+        page = self.probe(SORT_EVERY_COLUMN)
+        self.assertEqual(
+            page['order'],
+            CAMPAIGNS_LISTING['list_display'],
+            'the figures belong between the purpose and the created stamp',
+        )
+        for column, label in zip(PROGRESS_COLUMNS, ('drafts', 'awaiting decision', 'sent')):
+            with self.subTest(column=column):
+                header = page['headers'][column]
+                # Django's `result_headers` capitalizes the first letter of
+                # whatever `@admin.display(description=…)` gave it, so the
+                # rendered header is compared case-insensitively — the claim
+                # is that it is these English words, not the annotation name.
+                self.assertEqual(header['label'].lower(), label)
+                self.assertTrue(
+                    header['sortable'],
+                    f'{column} must be sortable: an unordered figure cannot answer '
+                    f'"which campaign has the most waiting on me?"',
+                )
+                self.assertEqual(
+                    header['status'], 200, f'sorting by {column} must not break the page'
+                )
 
 
 class DraftsNameTheirCampaignTest(CampaignChangelistTestCase):
