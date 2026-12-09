@@ -91,6 +91,17 @@ costs no extra query.
   <div class="meta">
     <span class="tag">{{ draft.get_network_display }}</span>
     <span class="tag">{{ draft.get_kind_display }}</span>
+    {% comment %} Which campaign this draft belongs to — the question the
+    approver cannot otherwise answer here, and this page is the only surface
+    where outgoing text is approved. The guard is load-bearing:
+    `drafts.campaign_id` is nullable, so a draft written before campaigns
+    existed — or one that names none on purpose — would otherwise render an
+    empty tag on every card. `Campaigns.__str__` is `name [status]`, so a
+    paused campaign says so here, in front of the approver, before they press
+    Approve. The related row is loaded with the draft by
+    `select_related('campaign')` in the view, so this tag costs no query;
+    `tests/test_queue_campaign.py` pins both halves. {% endcomment %}
+    {% if draft.campaign %}<span class="tag">{{ draft.campaign }}</span>{% endif %}
     {% comment %} «target» is an anchor only when `target_href` is set — the view
     puts the scheme-checked value there (`social/links.py`). A `target_url`
     the check rejects is prose, not an address, so it reads as itself: in
