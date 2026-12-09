@@ -2,6 +2,13 @@
 // from ledger.jsonl (written by `soc export`) without deleting live rows, and the id sequence
 // is moved past the restored rows so the next `soc sent` does not hit the PK.
 //
+// Plus the same contract for every table `soc export` writes, which is where this file
+// has repeatedly caught the project's own recurring defect: `export` does `select *`
+// over a hardcoded table list and `import` inserts a hardcoded column list, so a new
+// table is never exported and a new column is silently thrown away on restore — exit 0,
+// no warning (scout-20/34 ledger, scout-57/62 drafts, scout-14/61 leads, and
+// campaigns/`drafts.campaign_id` here).
+//
 // Runner is the built-in node:test, zero new dependencies (convention of test/web-server.test.mjs).
 //
 // A real database is needed here: restore behaviour cannot be checked without Postgres.
@@ -225,6 +232,45 @@ test('soc export writes a SQL date as a day (YYYY-MM-DD), not as a point in time
   for (const [f, col] of [['questions', 'date'], ['people', 'first_seen']]) {
     for (const r of lines(f)) assert.match(String(r[col]), /^\d{4}-\d{2}-\d{2}$/, `${f}.${col} exported as ${r[col]}`);
   }
+});
+
+test('export -> clean database -> import restores the campaigns with their ids and every drafts.campaign_id', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  // A campaign is created on the ops surface (the Django admin), not by this CLI, so it
+  // is inserted the way that surface does; the draft then names it through `soc add`,
+  // which is the only writer of the column outside the restore leg this test exercises.
+  const campaignId = (await sql(
+    `insert into campaigns (name, purpose) values ('Design partners, December', 'find teams that live in approvals') returning id`
+  ))[0].id;
+  const added = await runCli(socPath, ['add', '--network', 'linkedin', '--kind', 'comment',
+    '--body', 'a draft in a campaign', '--campaign', String(campaignId)]);
+  assert.equal(added.code, 0, `soc add --campaign failed:\n${added.output}`);
+
+  const snap = async () => ({
+    campaigns: await sql('select id, name, purpose, status, created_at from campaigns order by id'),
+    filed: await sql('select id, campaign_id from drafts where campaign_id is not null order by id'),
+  });
+  const before = await snap();
+  assert.equal(before.campaigns.length, 1, 'the seed created no campaign');
+  assert.equal(before.filed.length, 1, 'the seed filed no draft into it');
+
+  const exported = await runCli(socPath, ['export', '--dir', seedDir]);
+  assert.equal(exported.code, 0, `soc export failed:\n${exported.output}`);
+  assert.ok(fs.existsSync(path.join(seedDir, 'campaigns.jsonl')),
+    'soc export did not write campaigns.jsonl: a table missing from its hardcoded list is a table missing from every backup');
+
+  await sql('truncate people, campaigns, drafts, interactions, questions, ledger, leads restart identity cascade');
+  const imported = await runCli(importPath, []);
+  assert.equal(imported.code, 0, `import failed:\n${imported.output}`);
+
+  assert.deepEqual(await snap(), before,
+    'the campaigns, or the drafts.campaign_id pointing at them, were not restored the way they were exported');
+
+  // The sequence is moved past the restored ids, so the next campaign the admin adds
+  // does not collide with one of them.
+  const next = await sql(`select nextval(pg_get_serial_sequence('campaigns','id')) as n`);
+  assert.ok(Number(next[0].n) > Number(campaignId),
+    `the campaigns sequence must be past the restored ids: nextval returned ${next[0].n} for a restored id of ${campaignId}`);
 });
 
 test('soc pace counts only what was sent: the last send time and the 24-hour count per network', { timeout: 60_000 }, async t => {

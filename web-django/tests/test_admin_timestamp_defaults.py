@@ -1,12 +1,13 @@
-"""The four `DEFAULT now()` columns of `schema.sql`, mirrored in the models.
+"""The `DEFAULT now()` columns of `schema.sql`, mirrored in the models.
 
-`schema.sql` gives exactly four columns a database-side default — `people
-.created_at`, `drafts.created_at`, `leads.created_at` and `leads.updated_at`,
-each `timestamptz NOT NULL DEFAULT now()`. `inspectdb` cannot see a DB-side
-default, so the adopted models declared all four as a bare `DateTimeField()`,
-and a `NOT NULL` field with no default is a *required* admin form field whose
-value Django always sends. Two consequences, both of them product defects on
-the surface knowledge scout-3 decision 3 calls the ops surface:
+`schema.sql` gives five columns a database-side default — `people.created_at`,
+`drafts.created_at`, `campaigns.created_at`, `leads.created_at` and `leads
+.updated_at`, each `timestamptz NOT NULL DEFAULT now()`. `inspectdb` cannot
+see a DB-side default, so the four adopted models declared theirs as a bare
+`DateTimeField()`, and a `NOT NULL` field with no default is a *required*
+admin form field whose value Django always sends. Two consequences, both of
+them product defects on the surface knowledge scout-3 decision 3 calls the ops
+surface:
 
   1. an operator could not add a person or a lead at all without hand-typing a
      machine timestamp (the leads add form demanded two);
@@ -16,7 +17,7 @@ the surface knowledge scout-3 decision 3 calls the ops surface:
      ('-updated_at',)` while `bin/lead.mjs` maintains that column on both of
      its write paths.
 
-`models.py` now carries `db_default=Now()` + `editable=False` on the three
+`models.py` now carries `db_default=Now()` + `editable=False` on the four
 `created_at` columns and `auto_now=True` on `leads.updated_at`. These examples
 pin the three behaviours a future `inspectdb` re-run — or a field edit that
 drops one of those arguments — would silently undo. Nothing here is a claim
@@ -63,6 +64,10 @@ OPERATOR = 'timestamp-tests-operator'
 DB_DEFAULTED = {
     'People': {'created_at': 'db_default'},
     'Drafts': {'created_at': 'db_default'},
+    # `campaigns.created_at` never passed through `inspectdb` — the model was
+    # written by hand — so it is the column that proves the convention is
+    # followed deliberately rather than only repaired where it broke.
+    'Campaigns': {'created_at': 'db_default'},
     'Leads': {'created_at': 'db_default', 'updated_at': 'auto_now'},
 }
 
@@ -83,10 +88,15 @@ ADD_FORM_FIELDS = {
         'relevance', 'first_seen', 'status',
     ],
     'Leads': ['person', 'stage', 'source_url', 'pain', 'next_step'],
+    # The campaigns add form is where a campaign comes into existence, and
+    # `id` is a `bigserial` the database fills, so neither the key nor the
+    # stamp is the operator's to type.
+    'Campaigns': ['name', 'purpose', 'status'],
 }
 ADD_FORM_REQUIRED = {
     'People': ['id', 'name', 'network', 'status'],
     'Leads': ['person', 'stage'],
+    'Campaigns': ['name', 'status'],
 }
 
 # The timestamps stay where the operator scans them. `editable=False` removes a
@@ -96,6 +106,7 @@ ADD_FORM_REQUIRED = {
 CHANGELIST_TIMESTAMPS = {
     'People': ['created_at'],
     'Drafts': ['created_at'],
+    'Campaigns': ['created_at'],
     'Leads': ['created_at', 'updated_at'],
 }
 
@@ -130,7 +141,7 @@ django.setup()
 from django.contrib import admin
 from django.db.models import NOT_PROVIDED
 from django.db.models.functions import Now
-from social.models import Drafts, Interactions, Leads, Ledger, People, Questions
+from social.models import Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions
 
 
 class _User:
@@ -179,7 +190,7 @@ def read(model):
 
 print(json.dumps({
     m.__name__: read(m)
-    for m in (People, Drafts, Leads, Interactions, Questions, Ledger)
+    for m in (People, Drafts, Campaigns, Leads, Interactions, Questions, Ledger)
 }))
 """
 

@@ -42,6 +42,29 @@ ALTER TABLE drafts DROP CONSTRAINT IF EXISTS drafts_kind_check;
 ALTER TABLE drafts ADD CONSTRAINT drafts_kind_check
   CHECK (kind IN ('post','comment','reply','thread','connect','dm'));
 
+-- Campaigns: the outreach a draft belongs to. One row per campaign, named once
+-- (campaigns_name_uniq) so an operator can say "which campaign" about a draft.
+-- The key is a surrogate `bigserial`, not the name: a name is exactly the value
+-- an operator later wants to correct, and with a surrogate id that is an
+-- ordinary column edit while every draft keeps pointing at the right campaign.
+-- `status` is the campaign's OWN lifecycle, not a per-target state.
+CREATE TABLE IF NOT EXISTS campaigns (
+  id          bigserial PRIMARY KEY,
+  name        text NOT NULL,
+  purpose     text,
+  status      text NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused','done')),
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS campaigns_name_uniq ON campaigns(name);
+
+-- Every draft may name its campaign. Nullable with no default: this is an
+-- adoption rather than a replacement, so the drafts written before campaigns
+-- existed keep reading exactly as they did. No ON DELETE, like every other
+-- REFERENCES in this file: the database's answer to deleting a campaign a
+-- draft points at is `refuse`.
+ALTER TABLE drafts ADD COLUMN IF NOT EXISTS campaign_id bigint REFERENCES campaigns(id);
+CREATE INDEX IF NOT EXISTS drafts_campaign_idx ON drafts(campaign_id);
+
 -- Messages: ours (out) and addressed to us (in).
 CREATE TABLE IF NOT EXISTS interactions (
   id           text PRIMARY KEY,

@@ -31,7 +31,7 @@ const commands = {
     out(await one('select * from drafts where id = $1', [need(rest[0], 'draft id')]));
   },
 
-  // soc add --network linkedin --kind comment --url ... --note ... --body-file f.txt [--facts ...] [--question ...] [--person id] [--status draft|waiting]
+  // soc add --network linkedin --kind comment --url ... --note ... --body-file f.txt [--facts ...] [--question ...] [--person id] [--campaign id] [--status draft|waiting]
   async add() {
     const status = flag('status', 'waiting');
     if (!['draft', 'waiting'].includes(status)) {
@@ -41,10 +41,11 @@ const commands = {
     const bodyFile = flag('body-file');
     const body = bodyFile ? fs.readFileSync(bodyFile, 'utf8').trim() : need(flag('body'), '--body or --body-file');
     const row = await one(
-      `insert into drafts (network, kind, status, target_person, target_url, target_note, body, facts, question)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id, status`,
+      `insert into drafts (network, kind, status, target_person, target_url, target_note, body, facts, question, campaign_id)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id, status, campaign_id`,
       [need(flag('network'), '--network'), need(flag('kind'), '--kind'), status,
-       flag('person'), flag('url'), flag('note'), body, flag('facts'), flag('question')]);
+       flag('person'), flag('url'), flag('note'), body, flag('facts'), flag('question'),
+       flag('campaign')]);
     out(row);
   },
 
@@ -162,7 +163,7 @@ const commands = {
   async export() {
     const dir = flag('dir', dataDir);
     fs.mkdirSync(dir, { recursive: true });
-    for (const [t, order] of [['people', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
+    for (const [t, order] of [['people', 'id'], ['campaigns', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
       const rows = await q(`select * from ${t} order by ${order}`);
       fs.writeFileSync(path.join(dir, t + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
     }
@@ -174,7 +175,7 @@ const commands = {
   migrate                       apply the schema
   queue [--status waiting|approved|sent|skipped|draft|all]
   show <id>
-  add --network --kind --url --note --body-file|--body [--facts --question --person] [--status draft|waiting]
+  add --network --kind --url --note --body-file|--body [--facts --question --person --campaign] [--status draft|waiting]
   revise <id> --body-file|--body   (waiting|approved only; sent/skipped/draft cannot be edited)
   approved                      what is approved and waiting to be sent
   pace [--network <network>]   time of the last send and number of sends in the last 24 hours

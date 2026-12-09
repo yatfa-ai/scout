@@ -1,9 +1,10 @@
 """Deleting a referenced row through the admin refuses; it does not crash.
 
-`schema.sql` gives none of its six foreign keys an `ON DELETE` clause, so every
-one of them is `NO ACTION`: the database's answer to deleting a row another
-table still references is *refuse*. `inspectdb` emitted `models.DO_NOTHING` for
-all six, which means "issue no related query and raise nothing" — so Django's
+`schema.sql` gives none of its seven foreign keys an `ON DELETE` clause, so
+every one of them is `NO ACTION`: the database's answer to deleting a row
+another table still references is *refuse*. `inspectdb` emitted
+`models.DO_NOTHING` for the six it generated, which means "issue no related
+query and raise nothing" — so Django's
 admin collector saw no obstacle, the confirmation page promised the delete and
 listed none of the rows standing in the way, the view issued the `DELETE`, and
 Postgres refused it. With `DEBUG` off (what the project pins) the operator of
@@ -18,9 +19,9 @@ refuse *before* touching the database and name the protecting rows.
 
 Two halves, the convention of the sibling modules:
 
-  1. metadata, no database — a census of every foreign key on the six models,
+  1. metadata, no database — a census of every foreign key on the seven models,
      with the set pinned *whole*: a future `inspectdb` re-run that re-introduces
-     a `DO_NOTHING` key, or drops one of these six, fails here. ⚠️
+     a `DO_NOTHING` key, or drops one of these seven, fails here. ⚠️
      `Leads.person` is a `OneToOneField`, so a census filtering with
      `type(field) is models.ForeignKey` would silently miss it — and it is the
      one key whose column is `NOT NULL` (`person text NOT NULL REFERENCES
@@ -35,7 +36,7 @@ Two halves, the convention of the sibling modules:
      control is the other half of the teeth: without it "nothing crashes" could
      be satisfied by refusing every delete.
 
-Teeth, measured: with all six keys back on `DO_NOTHING` the person arm, the
+Teeth, measured: with every key back on `DO_NOTHING` the person arm, the
 bulk arm and the interactions arm each answer 500 (`drafts_target_person_fkey`,
 `interactions_in_reply_to_fkey`) and twelve of the thirteen examples fail.
 Reverting a *single* key is caught by the census half, not necessarily by the
@@ -75,9 +76,13 @@ OPERATOR = 'delete-tests-operator'
 # an added key must be considered here, and a dropped one is a regression too.
 # `Leads.person` is the `OneToOneField` (schema.sql carries the unique index
 # `leads_person_uniq` over `leads(person)`), and the only `NOT NULL` column of
-# the six.
+# the seven.
 FOREIGN_KEYS = {
     'Drafts.target_person': {'target': 'People', 'class': 'ForeignKey', 'null': True},
+    # `drafts.campaign_id bigint REFERENCES campaigns(id)`, nullable and with
+    # no `ON DELETE` like the rest: deleting a campaign a draft names must be
+    # refused with the drafts listed, not answered with a 500.
+    'Drafts.campaign': {'target': 'Campaigns', 'class': 'ForeignKey', 'null': True},
     'Interactions.in_reply_to': {'target': 'Interactions', 'class': 'ForeignKey', 'null': True},
     'Interactions.draft': {'target': 'Drafts', 'class': 'ForeignKey', 'null': True},
     'Questions.asker': {'target': 'People', 'class': 'ForeignKey', 'null': True},
@@ -108,10 +113,10 @@ import json
 import django
 django.setup()
 from django.db import models
-from social.models import Drafts, Interactions, Leads, Ledger, People, Questions
+from social.models import Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions
 
 # Every model of the app, so a new foreign key anywhere shows up in the census.
-MODELS = (People, Drafts, Interactions, Questions, Ledger, Leads)
+MODELS = (People, Campaigns, Drafts, Interactions, Questions, Ledger, Leads)
 
 keys = {}
 for model in MODELS:
@@ -309,7 +314,7 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.keys = json.loads(result.stdout)
 
-    def test_the_census_is_exactly_the_six_foreign_keys_of_schema_sql(self):
+    def test_the_census_is_exactly_the_seven_foreign_keys_of_schema_sql(self):
         # Whole-set, not membership: a re-run of `inspectdb` that adds a key
         # (with `DO_NOTHING` again) or a hand edit that drops one both fail here
         # instead of leaving the new state unexamined.
@@ -326,7 +331,7 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
                 self.assertTrue(
                     key['is_protect'],
                     f'{name} declares on_delete={key["on_delete"]}; schema.sql has no '
-                    f'ON DELETE on any of its six REFERENCES clauses, so the database '
+                    f'ON DELETE on any of its REFERENCES clauses, so the database '
                     f'refuses — PROTECT is that refusal where Django can act on it',
                 )
                 self.assertFalse(
@@ -338,7 +343,7 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
     def test_the_one_to_one_key_is_part_of_the_census(self):
         # `Leads.person` is a OneToOneField, so a census filtering with
         # `type(field) is models.ForeignKey` would omit it — and it is the one
-        # NOT NULL column of the six, so it is also the one key that could not
+        # NOT NULL column of them all, so it is also the one key that could not
         # have been given `SET_NULL` instead.
         key = self.keys['Leads.person']
         self.assertEqual(key['class'], 'OneToOneField')
@@ -352,6 +357,7 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
             {name: key['db_column'] for name, key in self.keys.items()},
             {
                 'Drafts.target_person': 'target_person',
+                'Drafts.campaign': 'campaign_id',
                 'Interactions.in_reply_to': 'in_reply_to',
                 'Interactions.draft': 'draft_id',
                 'Questions.asker': 'asker',

@@ -53,12 +53,13 @@ first as its own positive control.
 
 `NoQueryPerRowTest` sits in that second half, but its claim is about COST
 rather than content: a changelist must not grow a query with its page. It
-covers all six changelists this admin owns — the five that resolve something
+covers all seven changelists this admin owns — the five that resolve something
 per row, through the two annotated values (the interaction's resolved person
-name, the person's message count) and the four `list_select_related`
+name, the person's message count) and the five `list_select_related`
 foreign-key columns (`interactions.draft`, `leads.person`, `questions.asker`,
-`drafts.target_person`), plus `ledger`, whose only changed column is the
-replacement anchor — and `_add_bulk_rows` populates each of those foreign keys,
+`drafts.target_person` and `drafts.campaign`), plus `ledger`, whose only
+changed column is the replacement anchor, and `campaigns`, whose own columns
+are its row's — and `_add_bulk_rows` populates each of those foreign keys,
 because a page of rows with a null one measures nothing (see the warning on
 that helper). All five link columns are measured: four read their own row's
 column and the fifth (`leads.person_profile_link`) reads the `people` row
@@ -105,9 +106,12 @@ LIST_DISPLAY = {
     # "Sent"'s own anchor: `url_link` REPLACES the plain `url` column it used
     # to carry, so the address the pane makes clickable is clickable here too.
     'Ledger': ['id', 'at', 'network', 'topic', 'url_link', 'outcome'],
-    # Slice 1's listing, kept view-only by slice 2: unchanged.
+    # Slice 1's listing, kept view-only by slice 2, plus the `campaign` column
+    # the campaign spine added: reading a draft's campaign is a read, so it
+    # belongs on a view-only admin.
     'Drafts': [
-        'id', 'network', 'kind', 'status', 'target_person', 'created_at', 'sent_at',
+        'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at',
+        'sent_at',
     ],
 }
 
@@ -265,6 +269,11 @@ LEADS = [
     ('li:anna', 'talking', PAIN_TEXT, 'send a queue review'),
     ('x:vera', 'candidate', None, 'comment on her post'),
 ]
+
+# The campaign the targeted draft names, so the drafts changelist renders a
+# campaign cell at all and `list_select_related` has something to load.
+CAMPAIGN_NAME = 'Design partners, December'
+CAMPAIGN_PURPOSE = 'find five teams that live in approvals'
 
 DRAFT_BODY = 'a draft to check that drafts stay read-only'
 # A second draft, addressed to someone: `drafts.target_person` is nullable, so
@@ -474,6 +483,7 @@ print(json.dumps({
 database = None
 draft_id = None
 targeted_draft_id = None
+campaign_id = None
 
 
 def setUpModule():
@@ -502,7 +512,7 @@ def tearDownModule():
 
 
 def _seed():
-    global draft_id, targeted_draft_id
+    global draft_id, targeted_draft_id, campaign_id
     for person_id, name, network, headline, profile in PEOPLE:
         database.sql(
             """insert into people (id, name, network, profile, headline, segment, first_seen)
@@ -514,10 +524,14 @@ def _seed():
            ('linkedin', 'comment', 'waiting', %s) returning id""",
         (DRAFT_BODY,),
     )[0]['id']
+    campaign_id = database.sql(
+        'insert into campaigns (name, purpose) values (%s, %s) returning id',
+        (CAMPAIGN_NAME, CAMPAIGN_PURPOSE),
+    )[0]['id']
     targeted_draft_id = database.sql(
-        """insert into drafts (network, kind, status, target_person, body) values
-           ('linkedin', 'comment', 'waiting', %s, %s) returning id""",
-        (TARGETED_DRAFT_PERSON, TARGETED_DRAFT_BODY),
+        """insert into drafts (network, kind, status, target_person, campaign_id, body) values
+           ('linkedin', 'comment', 'waiting', %s, %s, %s) returning id""",
+        (TARGETED_DRAFT_PERSON, campaign_id, TARGETED_DRAFT_BODY),
     )[0]['id']
     for interaction_id, direction, kind, person, text, post_url in INTERACTIONS:
         database.sql(
@@ -554,14 +568,18 @@ def _seed():
 
 def _add_bulk_rows(volume):
     """`volume` more people, each with one interaction, lead, question and
-    draft, plus `volume` ledger rows (which hang off no person).
+    draft, plus `volume` campaigns (one per bulk draft) and `volume` ledger
+    rows (which hang off no person).
 
     ⚠️ Every bulk row POPULATES the foreign key its changelist displays — each
-    question's `asker` and each draft's `target_person` name that row's own
-    bulk person. A bulk row with a null foreign key costs no per-row query, so
-    seeding them empty would fill the measured page with cheap rows and the
-    example would pass over a live N+1 — and worse, the cheap rows displace the
-    fixture off page 1, which can make the count *fall*.
+    question's `asker`, and each draft's `target_person` AND `campaign_id`,
+    name that row's own bulk row. A bulk row with a null foreign key costs no
+    per-row query, so seeding them empty would fill the measured page with
+    cheap rows and the example would pass over a live N+1 — and worse, the
+    cheap rows displace the fixture off page 1, which can make the count
+    *fall*. The drafts changelist now renders two foreign-key columns, so both
+    are populated here: a null `campaign_id` would leave the newer of the two
+    unmeasured.
     """
     database.sql(
         """insert into people (id, name, network, headline, first_seen)
@@ -591,15 +609,30 @@ def _add_bulk_rows(volume):
            from generate_series(1, %s) g""",
         (BULK_PREFIX, BULK_PREFIX, volume),
     )
+    # `campaigns.id` is a `bigserial`, so these rows are keyed by their `name`,
+    # which `campaigns_name_uniq` makes unique per row anyway. One campaign per
+    # bulk draft: a page of drafts all naming the SAME campaign would still
+    # cost a query per row without `list_select_related` (Django caches a
+    # related object per instance, not per id), but distinct targets is what
+    # the sibling rows do and it keeps the measurement honest if that ever
+    # changes.
+    database.sql(
+        """insert into campaigns (name, purpose)
+           select %s || ': campaign ' || g, 'bulk purpose ' || g
+           from generate_series(1, %s) g""",
+        (BULK_PREFIX, volume),
+    )
     # `drafts.id` is a `bigserial`, so these rows cannot carry the `bulk:`
     # prefix the others key on — `_remove_bulk_rows` finds them by their
     # `target_person` instead. `kind` and `status` are the fixture draft's own
     # values, which the table's CHECK constraints accept.
     database.sql(
-        """insert into drafts (network, kind, status, target_person, body)
-           select 'linkedin', 'comment', 'waiting', %s || ':' || g, 'bulk draft ' || g
+        """insert into drafts (network, kind, status, target_person, campaign_id, body)
+           select 'linkedin', 'comment', 'waiting', %s || ':' || g,
+                  (select id from campaigns where name = %s || ': campaign ' || g),
+                  'bulk draft ' || g
            from generate_series(1, %s) g""",
-        (BULK_PREFIX, volume),
+        (BULK_PREFIX, BULK_PREFIX, volume),
     )
     # `ledger.id` is a `bigserial` too and the table carries no foreign key at
     # all, so these rows are keyed by a `topic` prefix. Every one of them
@@ -623,6 +656,9 @@ def _remove_bulk_rows():
     # foreign key at all, so its own delete is ordered here only for company.)
     database.sql('delete from questions where asker like %s', (f'{BULK_PREFIX}:%',))
     database.sql('delete from drafts where target_person like %s', (f'{BULK_PREFIX}:%',))
+    # After the drafts that name them: `drafts.campaign_id` carries no
+    # `ON DELETE` either, so the database refuses a campaign a draft points at.
+    database.sql('delete from campaigns where name like %s', (f'{BULK_PREFIX}: %',))
     database.sql('delete from leads where person like %s', (f'{BULK_PREFIX}:%',))
     database.sql('delete from interactions where person like %s', (f'{BULK_PREFIX}:%',))
     database.sql('delete from people where id like %s', (f'{BULK_PREFIX}:%',))
@@ -696,10 +732,21 @@ class AdminListingTest(unittest.TestCase):
         # 100-row page costs ~100 queries instead of one join.
         self.assertEqual(self.admins['Questions']['list_select_related'], ['asker'])
 
-    def test_drafts_load_the_target_person_with_the_draft(self):
-        # The `target_person` column renders the related person. Reads only:
-        # `DraftsAdmin` stays view-only, and `DraftsStayViewOnlyTest` pins it.
-        self.assertEqual(self.admins['Drafts']['list_select_related'], ['target_person'])
+    def test_drafts_load_the_campaign_and_the_target_person_with_the_draft(self):
+        # Both columns render a related row's own label, so both must ride the
+        # draft's own query: a second foreign-key column without this is one
+        # more query per row. Reads only: `DraftsAdmin` stays view-only, and
+        # `DraftsStayViewOnlyTest` pins it.
+        self.assertEqual(
+            self.admins['Drafts']['list_select_related'], ['campaign', 'target_person']
+        )
+
+    def test_the_drafts_filter_offers_the_campaign(self):
+        # "Which campaign" is the question this spine exists to answer, and on
+        # a changelist that is a filter rather than a column.
+        self.assertEqual(
+            self.admins['Drafts']['list_filter'], ['status', 'network', 'kind', 'campaign']
+        )
 
     def test_leads_keep_their_own_ordering(self):
         # Replicating the Node stage-priority CASE would override the
@@ -1145,7 +1192,7 @@ class NoQueryPerRowTest(ChangelistTestCase):
     """The resolved name, the count, the headline, every foreign-key column and
     every anchor ride the main query."""
 
-    MODELS = ['interactions', 'people', 'leads', 'questions', 'drafts', 'ledger']
+    MODELS = ['interactions', 'people', 'leads', 'questions', 'drafts', 'ledger', 'campaigns']
 
     def test_the_changelists_issue_the_same_queries_at_a_full_page_of_rows(self):
         before = self.probe(QUERY_COUNT, PROBE_MODELS=json.dumps(self.MODELS))
@@ -1204,6 +1251,14 @@ class NoQueryPerRowTest(ChangelistTestCase):
             0,
             'the volume ledger rows must be gone again too',
         )
+        self.assertEqual(
+            database.sql(
+                'select count(*) as n from campaigns where name like %s',
+                (f'{BULK_PREFIX}: %',),
+            )[0]['n'],
+            0,
+            'the volume campaigns must be gone again too',
+        )
 
 
 class DraftsStayViewOnlyTest(ChangelistTestCase):
@@ -1226,8 +1281,9 @@ class DraftsStayViewOnlyTest(ChangelistTestCase):
 class ScratchSchemaTest(ChangelistTestCase):
     """Positive control: the harness really did build and seed the schema."""
 
-    def test_schema_sql_loaded_all_six_tables(self):
-        for table in ('people', 'drafts', 'interactions', 'questions', 'ledger', 'leads'):
+    def test_schema_sql_loaded_all_seven_tables(self):
+        for table in ('people', 'campaigns', 'drafts', 'interactions', 'questions', 'ledger',
+                      'leads'):
             with self.subTest(table=table):
                 self.assertIn(table, database.tables())
 
@@ -1239,6 +1295,7 @@ class ScratchSchemaTest(ChangelistTestCase):
             'leads': len(LEADS),
             'ledger': 2,
             'drafts': 2,
+            'campaigns': 1,
         }
         for table, expected in counts.items():
             with self.subTest(table=table):

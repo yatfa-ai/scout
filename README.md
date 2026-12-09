@@ -76,16 +76,19 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   unapprove, edit and skip, each a form POST through the same guarded transitions as the Node
   web app (`web/server.mjs`, the parity reference). `/` redirects there, and for a visitor who
   is not logged in it ends at the admin login and comes back to the queue afterwards.
-- **The admin over the six tables**, reachable from the queue's tab row: the send log (*Sent*),
-  leads, market questions, the replies to us (`direction = in`) and people. Its changelists
-  carry the content the Node screen puts in front of the operator, so each pane is readable
-  without opening a detail page. `drafts` is listed there too, but view-only — the queue owns
-  its writes. The four columns `schema.sql` gives a `DEFAULT now()` — `created_at` on `people`,
-  `drafts` and `leads`, plus `leads.updated_at` — are the database's to fill, so adding a person
-  or a lead needs no hand-typed timestamp, a correction leaves `created_at` exactly as it was,
+- **The admin over the seven tables.** Five of its panes are on the queue's tab row: the send
+  log (*Sent*), leads, market questions, the replies to us (`direction = in`) and people. Its
+  changelists carry the content the Node screen puts in front of the operator, so each pane is
+  readable without opening a detail page. `drafts` is listed there too, but view-only — the
+  queue owns its writes, and it shows which campaign each draft belongs to. `campaigns` is
+  listed there as well, reached through the tab row's *Admin* link rather than a tab of its
+  own, and it is the only surface that creates one. The five columns `schema.sql` gives a
+  `DEFAULT now()` — `created_at` on `people`, `drafts`, `campaigns` and `leads`, plus
+  `leads.updated_at` — are the database's to fill, so adding a person, a campaign or a lead
+  needs no hand-typed timestamp, a correction leaves `created_at` exactly as it was,
   and advancing a lead bumps `updated_at` the way `bin/lead.mjs` does on both of its write
   paths — which is what makes the just-advanced lead the first row of a changelist ordered by
-  `-updated_at`. All four stay changelist columns, where they are scanned; they are no longer
+  `-updated_at`. All five stay changelist columns, where they are scanned; they are no longer
   on the detail pages.
 
 **The Node app (`npm run web`, port 4177) remains the primary UI** until the acceptance-parity
@@ -118,11 +121,11 @@ does not have yet. Creating them is a one-time
 cd web-django && python manage.py migrate && python manage.py createsuperuser
 ```
 
-This is safe and was verified on a copy of the schema: all six Scout models are unmanaged, so
-`migrate` emits no DDL for them — it only adds Django's own `auth_*`, `django_*` tables, and
-`people`, `drafts`, `interactions`, `questions`, `ledger` and `leads` come out byte-identical,
-constraints, indexes and rows included. The schema of those six still changes only through
-`schema.sql`.
+This is safe and was verified on a copy of the schema: all seven Scout models are unmanaged,
+so `migrate` emits no DDL for them — it only adds Django's own `auth_*`, `django_*` tables, and
+`people`, `campaigns`, `drafts`, `interactions`, `questions`, `ledger` and `leads` come out
+byte-identical, constraints, indexes and rows included. The schema of those seven still changes
+only through `schema.sql`.
 
 Its tests:
 
@@ -148,8 +151,8 @@ runs. `npm test` is untouched: `node --test` discovers JS tests only.
 ## Backup and restore
 
 ```sh
-node bin/soc.mjs export         # people, interactions, questions, drafts, ledger, leads -> data/*.jsonl
-node bin/import.mjs             # load people, drafts, interactions, questions, ledger, leads back (safe to re-run)
+node bin/soc.mjs export         # people, campaigns, interactions, questions, drafts, ledger, leads -> data/*.jsonl
+node bin/import.mjs             # load them all back, campaigns before the drafts naming them (safe to re-run)
 ```
 
 `data/` is git-ignored: it contains real contacts and message text, so it does not belong in

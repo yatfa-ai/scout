@@ -28,11 +28,12 @@ Two halves, the convention of the sibling modules:
 
   1. metadata, no database — each admin's add and change forms read out of
      `admin.site._registry` in a probe subprocess (`django.setup()` needs no
-     Postgres). `drafts`, `ledger` and `leads` are the control: their
-     `BigAutoField` key reaches no form, so freezing must not give their detail
-     pages a key row they never had. That half also pins *why* the guard reads
-     `pk.formfield() is None` — `pk.editable` is `True` on all six models and
-     discriminates nothing.
+     Postgres). `drafts`, `ledger`, `leads` and `campaigns` are the control:
+     their `BigAutoField` key reaches no form, so freezing must not give their
+     detail pages a key row they never had — which is why `CampaignsAdmin`
+     does not inherit the mixin at all. That half also pins *why* the guard
+     reads `pk.formfield() is None` — `pk.editable` is `True` on all seven
+     models and discriminates nothing.
   2. rendered writes, against a scratch database built from `schema.sql` by
      `tests/_db.py` — the change page's own HTML, both destructive arms, both
      add-form arms, and an ordinary edit on each of the five writable admins.
@@ -70,8 +71,11 @@ OPERATOR_SUPPLIED_KEY = {
 # The control: `bigserial PRIMARY KEY` in `schema.sql`, which reaches no form
 # at all, so neither page may grow a key row. `Drafts` is view-only anyway
 # (`DraftsAdmin`), and is here because the census is about every registered
-# admin rather than only the writable ones.
-DATABASE_GENERATED_KEY = ('Drafts', 'Ledger', 'Leads')
+# admin rather than only the writable ones. `Campaigns` is the one that is
+# writable AND surrogate-keyed: `CampaignsAdmin` deliberately does not inherit
+# `FrozenPrimaryKeyAdmin`, because on a key that reaches no form the mixin is a
+# no-op — and this is where that decision is pinned rather than assumed.
+DATABASE_GENERATED_KEY = ('Drafts', 'Ledger', 'Leads', 'Campaigns')
 
 # --- fixture ---------------------------------------------------------------
 
@@ -113,7 +117,7 @@ import json
 import django
 django.setup()
 from django.contrib import admin
-from social.models import Drafts, Interactions, Leads, Ledger, People, Questions
+from social.models import Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions
 
 
 class _User:
@@ -167,7 +171,7 @@ def read(model):
 
 print(json.dumps({
     m.__name__: read(m)
-    for m in (People, Drafts, Interactions, Questions, Ledger, Leads)
+    for m in (People, Drafts, Interactions, Questions, Ledger, Leads, Campaigns)
 }))
 """
 
@@ -440,9 +444,9 @@ class AdminKeyDeclarationTest(unittest.TestCase):
     def test_a_database_generated_key_is_left_alone(self):
         # The control, and the reason the guard asks whether the key reaches a
         # form rather than whether it is `editable`: `editable` is True on all
-        # six keys, `BigAutoField` included (`AutoFieldMixin.formfield` returns
-        # None instead), so freezing on it would put a readonly `id` row on
-        # these three detail pages, which never had one.
+        # seven keys, `BigAutoField` included (`AutoFieldMixin.formfield`
+        # returns None instead), so freezing on it would put a readonly `id`
+        # row on these four detail pages, which never had one.
         for model in self.admins:
             with self.subTest(model=model):
                 self.assertTrue(
@@ -452,7 +456,7 @@ class AdminKeyDeclarationTest(unittest.TestCase):
         self.assertEqual(
             sorted(m for m, d in self.admins.items() if d['pk_reaches_a_form']),
             sorted(OPERATOR_SUPPLIED_KEY),
-            '`formfield() is None` is what splits the six keys',
+            '`formfield() is None` is what splits the seven keys',
         )
         for model in DATABASE_GENERATED_KEY:
             with self.subTest(model=model):

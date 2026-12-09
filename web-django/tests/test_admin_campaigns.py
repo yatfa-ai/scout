@@ -1,0 +1,602 @@
+"""The campaign spine on the ops surface: a pane of its own, and a column on drafts.
+
+`campaigns` is the first table this project added after adopting the `social`
+database, and nothing but the admin creates a campaign: `social/queue.py`
+writes status, body and skip reason only, `DraftsAdmin` is view-only, and the
+CLI's one campaign write is `soc add --campaign <id>`, which *names* a campaign
+rather than making one. So the campaigns changelist and its add form are the
+whole of the campaign ops surface (knowledge scout-3 decision 3), and the
+question the spine exists to answer — "which campaign is this draft part of?" —
+is answered on the drafts changelist.
+
+Four claims, each the behaviour rather than a configuration tuple:
+
+  1. the campaigns changelist renders a campaign's own columns, and its
+     `status` filter narrows to one lifecycle state — the operator's way to
+     put a finished campaign out of sight without deleting it;
+  2. the drafts changelist shows which campaign a draft belongs to, and its
+     `campaign` filter narrows the queue to one campaign;
+  3. deleting a campaign a draft still names is REFUSED with the draft named,
+     not answered with Django's bare `Server Error (500)`. `drafts.campaign_id`
+     carries no `ON DELETE` in `schema.sql`, exactly like the six keys before
+     it, and `Drafts.campaign` is `models.PROTECT` for the same reason —
+     scout-77's defect class, one column later;
+  4. an emptied `purpose` stores NULL rather than `''`, because `purpose` is
+     the campaign's one nullable text column and `CampaignsAdmin` is a write
+     surface.
+
+Claim 4 is asserted here on the rendered form, and `campaigns.purpose` is also
+in the whole-set census of `tests/test_admin_empty_text_is_null.py`, which is
+what catches the *next* nullable column rather than this one.
+
+Two halves, the convention of the sibling modules:
+
+  1. metadata, no database — the listing, the preview column's header and
+     ordering, and which mixins the admin inherits, read out of
+     `admin.site._registry` in a probe subprocess (`django.setup()` needs no
+     Postgres). `FrozenPrimaryKeyAdmin` is deliberately absent: its
+     discriminator is `pk.formfield() is None`, which is true of a
+     `BigAutoField`, so on a surrogate key it is a no-op (that half is pinned
+     in `tests/test_admin_primary_key_frozen.py`, where the whole key census
+     lives).
+  2. rendered pages and writes, against a scratch database built from
+     `schema.sql` by `tests/_db.py`.
+
+⚠️ Claims about CONTENT are asserted on extracted CELLS, never on the page
+text: a changelist row carries the model's `__str__` in its checkbox's
+`aria-label`, so grepping the HTML for a campaign's name returns true while the
+name sits in no visible column — the same false pass
+`tests/test_admin_read_surface.py` is built to rule out. Each row's width is
+checked against `list_display` first, because a cell is addressed by its column
+index plus the action-checkbox offset.
+
+With no reachable Postgres the second half skips honestly and the suite stays
+green, exactly as in `tests/test_queue_transitions.py`.
+"""
+
+import json
+import os
+import unittest
+
+from . import _db
+from ._probe import DUMMY_DATABASE_URL, DUMMY_SECRET, run_probe
+
+SCRATCH_DB = f'scout_django_campaigns_test_{os.getpid()}'
+
+OPERATOR = 'campaign-tests-operator'
+
+# --- what the admin must offer ---------------------------------------------
+
+# Pinned whole rather than by membership, the convention of
+# `tests/test_admin_read_surface.py`: losing a column is as much a regression
+# as never adding one.
+CAMPAIGNS_LISTING = {
+    'list_display': ['id', 'name', 'status', 'purpose_preview', 'created_at'],
+    'list_filter': ['status'],
+    'search_fields': ['name', 'purpose'],
+    'ordering': ['-created_at'],
+}
+
+# Django renders the action checkbox as a row's first cell on any changelist
+# that offers an action, and `CampaignsAdmin` offers the bulk delete.
+ACTION_CHECKBOX = 1
+
+# `DraftsAdmin` offers none — dropping its delete permission empties
+# `get_actions` — so a drafts row is one cell narrower.
+DRAFTS_LIST_DISPLAY = [
+    'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at', 'sent_at',
+]
+DRAFTS_ACTION_CHECKBOX = 0
+
+# --- fixture ---------------------------------------------------------------
+
+# The campaign under test: two drafts name it, so deleting it must be refused
+# and the campaign filter has something to narrow to.
+LIVE_CAMPAIGN = 'Design partners, December'
+LIVE_PURPOSE = 'find five teams that live in approvals'
+
+# A second campaign, `paused`: the status filter is only a real claim with a
+# row on each side of it.
+PAUSED_CAMPAIGN = 'Conference follow-ups'
+PAUSED_PURPOSE = None
+
+PERSON = 'li:anna'
+PERSON_NAME = 'Anna Petrova'
+
+# Two drafts in the live campaign and one in none: `drafts.campaign_id` is
+# nullable, so the empty marker is part of the rendering.
+IN_CAMPAIGN_BODIES = (
+    'a comment on their post about approvals',
+    'a connection request with a note',
+)
+WITHOUT_CAMPAIGN_BODY = 'a draft written before campaigns existed'
+
+# --- probes ----------------------------------------------------------------
+
+READ_ADMIN = """
+import json
+import django
+django.setup()
+from django.contrib import admin
+from social.models import Campaigns
+
+model_admin = admin.site._registry[Campaigns]
+column = getattr(model_admin, 'purpose_preview')
+print(json.dumps({
+    'list_display': list(model_admin.list_display),
+    'list_filter': list(model_admin.list_filter),
+    'search_fields': list(model_admin.search_fields),
+    'ordering': list(model_admin.ordering or []),
+    'mro': [cls.__name__ for cls in type(model_admin).__mro__],
+    'purpose_preview': {
+        'description': getattr(column, 'short_description', None),
+        'ordering': getattr(column, 'admin_order_field', None),
+    },
+}))
+"""
+
+# `setup_test_environment()` is what puts `testserver` into ALLOWED_HOSTS,
+# which the settings deliberately keep to the two loopback names. It is also
+# what makes `response.context` available, so the delete page's obstacle list
+# can be read structurally instead of grepped out of the page.
+HTTP_PRELUDE = """
+import json
+import os
+import re
+import html as entities
+import django
+django.setup()
+from django.test.utils import setup_test_environment
+setup_test_environment()
+from django.contrib.auth.models import User
+from django.test import Client
+from django.urls import reverse
+
+from tests._formfields import form_payload
+
+OPERATOR = 'campaign-tests-operator'
+
+ROW = re.compile(r'<tr[^>]*>(.*?)</tr>', re.S)
+CELL = re.compile(r'<t[hd][^>]*>(.*?)</t[hd]>', re.S)
+TAG = re.compile(r'<[^>]+>')
+
+
+def operator_client():
+    client = Client()
+    client.force_login(User.objects.get(username=OPERATOR))
+    return client
+
+
+def text_of(fragment):
+    return entities.unescape(TAG.sub(' ', fragment)).strip()
+
+
+def rows_of(body):
+    # Cells only. A row's checkbox carries the model's __str__ in its
+    # aria-label, so the page text is not evidence that a column exists.
+    if '<tbody>' not in body:
+        return []
+    table = body.split('<tbody>')[1].split('</tbody>')[0]
+    return [[text_of(cell) for cell in CELL.findall(row)] for row in ROW.findall(table)]
+
+
+def context_list(response, key):
+    # None when the response rendered no such context (a redirect has none).
+    try:
+        value = response.context[key]
+    except (KeyError, TypeError, AttributeError):
+        return None
+    return [str(item) for item in (value or [])]
+"""
+
+RENDER_CHANGELIST = HTTP_PRELUDE + """
+response = operator_client().get(
+    reverse('admin:social_%s_changelist' % os.environ['PROBE_MODEL'])
+    + os.environ.get('PROBE_QUERY', '')
+)
+body = response.content.decode('utf-8')
+print(json.dumps({
+    'status': response.status_code,
+    'rows': rows_of(body),
+}, ensure_ascii=False))
+"""
+
+# One admin request, GET or POST. An IntegrityError is caught and reported as
+# the 500 it is on the surface, so a `DO_NOTHING` key fails with a readable
+# message rather than a subprocess traceback.
+ADMIN_REQUEST = HTTP_PRELUDE + """
+route = os.environ['PROBE_ROUTE']
+args = json.loads(os.environ.get('PROBE_ARGS', '[]'))
+payload = json.loads(os.environ.get('PROBE_PAYLOAD', 'null'))
+
+url = reverse(route, args=args)
+client = operator_client()
+try:
+    response = client.post(url, payload) if payload is not None else client.get(url)
+except Exception as error:
+    print(json.dumps({
+        'status': 500,
+        'exception': f'{type(error).__name__}: {error}',
+        'confirm_button': None,
+        'protected': None,
+    }))
+else:
+    body = response.content.decode('utf-8')
+    print(json.dumps({
+        'status': response.status_code,
+        'exception': None,
+        # The confirm button itself, read out of the rendered page: a
+        # page-level grep for the refusal's wording is not evidence.
+        'confirm_button': 'name="post"' in body,
+        'protected': context_list(response, 'protected'),
+    }, ensure_ascii=False))
+"""
+
+# Render the change form, put `overrides` back into what it rendered, submit:
+# what a browser sends, rather than a hand-built payload that would prove
+# nothing about what the page offered (`tests/_formfields.py`).
+RENDER_AND_POST = HTTP_PRELUDE + """
+args = json.loads(os.environ['PROBE_ARGS'])
+overrides = json.loads(os.environ['PROBE_OVERRIDES'])
+
+client = operator_client()
+url = reverse(os.environ['PROBE_ROUTE'], args=args)
+page = client.get(url)
+rendered = form_payload(page.content.decode('utf-8'), 'campaigns_form')
+
+payload = dict(rendered)
+payload.update(overrides)
+# A browser sends the name of the button the operator clicked, and no other.
+payload['_save'] = 'Save'
+response = client.post(url, payload)
+print(json.dumps({
+    'get_status': page.status_code,
+    'rendered_fields': list(rendered),
+    'status': response.status_code,
+}, ensure_ascii=False))
+"""
+
+MIGRATE_AND_CREATE_OPERATOR = """
+import django
+django.setup()
+from django.core.management import call_command
+call_command('migrate', verbosity=0, interactive=False)
+from django.contrib.auth.models import User
+User.objects.update_or_create(
+    username='campaign-tests-operator',
+    defaults={'is_staff': True, 'is_superuser': True, 'is_active': True},
+)
+print('ok')
+"""
+
+# --- scratch database lifecycle -------------------------------------------
+
+database = None
+live_id = None
+paused_id = None
+draft_ids = []
+free_draft_id = None
+
+
+def setUpModule():
+    global database
+    database = _db.scratch_database(SCRATCH_DB)
+    if database is None:
+        return
+    try:
+        _seed()
+        # The admin's login gate needs real users and sessions. `migrate`
+        # creates only the `django_*`/`auth_*` tables — every social model is
+        # unmanaged — so it cannot touch the schema just loaded from schema.sql.
+        result = run_probe(
+            MIGRATE_AND_CREATE_OPERATOR, DATABASE_URL=database.url, SECRET_KEY=DUMMY_SECRET
+        )
+        assert result.returncode == 0, result.stderr
+    except Exception:
+        database.drop()
+        database = None
+        raise
+
+
+def tearDownModule():
+    if database is not None:
+        database.drop()
+
+
+def _seed():
+    global live_id, paused_id, free_draft_id
+    database.sql(
+        'insert into people (id, name, network) values (%s, %s, %s)',
+        (PERSON, PERSON_NAME, 'linkedin'),
+    )
+    live_id = database.sql(
+        'insert into campaigns (name, purpose) values (%s, %s) returning id',
+        (LIVE_CAMPAIGN, LIVE_PURPOSE),
+    )[0]['id']
+    paused_id = database.sql(
+        """insert into campaigns (name, purpose, status)
+           values (%s, %s, 'paused') returning id""",
+        (PAUSED_CAMPAIGN, PAUSED_PURPOSE),
+    )[0]['id']
+    for body in IN_CAMPAIGN_BODIES:
+        draft_ids.append(
+            database.sql(
+                """insert into drafts (network, kind, status, target_person, campaign_id, body)
+                   values ('linkedin', 'comment', 'waiting', %s, %s, %s) returning id""",
+                (PERSON, live_id, body),
+            )[0]['id']
+        )
+    free_draft_id = database.sql(
+        """insert into drafts (network, kind, status, body)
+           values ('linkedin', 'post', 'waiting', %s) returning id""",
+        (WITHOUT_CAMPAIGN_BODY,),
+    )[0]['id']
+
+
+def _campaign(campaign_id):
+    rows = database.sql('select * from campaigns where id = %s', (campaign_id,))
+    assert len(rows) == 1, f'campaign {campaign_id} must exist'
+    return rows[0]
+
+
+# --- the metadata half -----------------------------------------------------
+
+
+class CampaignsAdminIsRegisteredTest(unittest.TestCase):
+    """No database: what the campaigns admin offers, and what it inherits."""
+
+    def setUp(self):
+        result = run_probe(
+            READ_ADMIN, DATABASE_URL=DUMMY_DATABASE_URL, SECRET_KEY=DUMMY_SECRET
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.admin = json.loads(result.stdout)
+
+    def test_the_changelist_offers_exactly_the_pinned_columns(self):
+        self.assertEqual(
+            {key: self.admin[key] for key in CAMPAIGNS_LISTING},
+            CAMPAIGNS_LISTING,
+        )
+
+    def test_the_purpose_column_carries_a_header_and_sorts_by_its_column(self):
+        # It is an admin callable (`_preview` of a free-text column), so it
+        # has neither unless the display decorator gives it both.
+        self.assertEqual(self.admin['purpose_preview']['description'], 'purpose')
+        self.assertEqual(self.admin['purpose_preview']['ordering'], 'purpose')
+
+    def test_it_inherits_the_empty_text_guard_and_not_the_frozen_key_one(self):
+        # `purpose` is nullable, so an emptied textarea must store NULL; the
+        # key is a `bigserial` that reaches no form, so there is nothing for
+        # `FrozenPrimaryKeyAdmin` to freeze and inheriting it would only
+        # suggest otherwise.
+        self.assertIn('EmptyTextIsNullAdmin', self.admin['mro'])
+        self.assertNotIn('FrozenPrimaryKeyAdmin', self.admin['mro'])
+
+
+# --- the rendered half -----------------------------------------------------
+
+
+class CampaignChangelistTestCase(unittest.TestCase):
+    """Shared fixture handling: skip without a database."""
+
+    def setUp(self):
+        if database is None:
+            self.skipTest(_db.NO_DATABASE)
+
+    def probe(self, script, **overrides):
+        result = run_probe(
+            script, DATABASE_URL=database.url, SECRET_KEY=DUMMY_SECRET, **overrides
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def changelist(self, model, query='', width=None):
+        page = self.probe(RENDER_CHANGELIST, PROBE_MODEL=model, PROBE_QUERY=query)
+        self.assertEqual(page['status'], 200, f'the {model} changelist must render')
+        for row in page['rows']:
+            self.assertEqual(
+                len(row),
+                width,
+                f'{model} row has {len(row)} cells, expected {width}: the cell offsets '
+                f'below would read a neighbouring column',
+            )
+        return page['rows']
+
+    def campaign_rows(self, query=''):
+        return self.changelist(
+            'campaigns', query, width=len(CAMPAIGNS_LISTING['list_display']) + ACTION_CHECKBOX
+        )
+
+    def draft_rows(self, query=''):
+        return self.changelist(
+            'drafts', query, width=len(DRAFTS_LIST_DISPLAY) + DRAFTS_ACTION_CHECKBOX
+        )
+
+    def campaign_cell(self, row, column):
+        return row[CAMPAIGNS_LISTING['list_display'].index(column) + ACTION_CHECKBOX]
+
+    def draft_cell(self, row, column):
+        return row[DRAFTS_LIST_DISPLAY.index(column) + DRAFTS_ACTION_CHECKBOX]
+
+
+class CampaignsPaneTest(CampaignChangelistTestCase):
+    """Claim 1: a pane of its own, filterable by the campaign's own status."""
+
+    def test_each_campaign_is_a_row_with_its_name_status_and_purpose(self):
+        rows = self.campaign_rows()
+        by_name = {self.campaign_cell(row, 'name'): row for row in rows}
+        self.assertEqual(sorted(by_name), sorted([LIVE_CAMPAIGN, PAUSED_CAMPAIGN]))
+
+        live = by_name[LIVE_CAMPAIGN]
+        self.assertEqual(self.campaign_cell(live, 'status'), 'active')
+        self.assertEqual(self.campaign_cell(live, 'purpose_preview'), LIVE_PURPOSE)
+        self.assertEqual(self.campaign_cell(live, 'id'), str(live_id))
+        self.assertTrue(
+            self.campaign_cell(live, 'created_at'),
+            'the created stamp stays a changelist column: `editable=False` takes a field '
+            'out of the detail page, not out of the listing',
+        )
+
+    def test_a_campaign_with_no_purpose_shows_the_admin_empty_marker(self):
+        # `campaigns.purpose` is nullable, and "nothing stored" must not look
+        # like "stored and empty".
+        rows = self.campaign_rows()
+        paused = next(
+            row for row in rows if self.campaign_cell(row, 'name') == PAUSED_CAMPAIGN
+        )
+        self.assertEqual(self.campaign_cell(paused, 'purpose_preview'), '-')
+
+    def test_the_status_filter_narrows_the_list_to_one_lifecycle_state(self):
+        paused = self.campaign_rows('?status__exact=paused')
+        self.assertEqual(
+            [self.campaign_cell(row, 'name') for row in paused],
+            [PAUSED_CAMPAIGN],
+            'filtering by status must leave only the campaigns in it',
+        )
+        active = self.campaign_rows('?status__exact=active')
+        self.assertEqual([self.campaign_cell(row, 'name') for row in active], [LIVE_CAMPAIGN])
+
+
+class DraftsNameTheirCampaignTest(CampaignChangelistTestCase):
+    """Claim 2: "which campaign" is answerable from the drafts changelist."""
+
+    def test_the_campaign_cell_is_the_campaign_a_draft_belongs_to(self):
+        rows = self.draft_rows()
+        in_campaign = [row for row in rows if self.draft_cell(row, 'id') != str(free_draft_id)]
+        self.assertEqual(len(in_campaign), len(IN_CAMPAIGN_BODIES), 'premise: the seeded drafts')
+        for row in in_campaign:
+            with self.subTest(draft=self.draft_cell(row, 'id')):
+                # `Campaigns.__str__` is 'name [status]'.
+                self.assertEqual(
+                    self.draft_cell(row, 'campaign'), f'{LIVE_CAMPAIGN} [active]'
+                )
+
+    def test_a_draft_in_no_campaign_shows_the_admin_empty_marker(self):
+        # The adoption half of the column: `campaign_id` is nullable with no
+        # default, so every draft written before campaigns existed reads as it
+        # always did.
+        rows = self.draft_rows()
+        free = next(row for row in rows if self.draft_cell(row, 'id') == str(free_draft_id))
+        self.assertEqual(self.draft_cell(free, 'campaign'), '-')
+
+    def test_the_campaign_filter_narrows_the_queue_to_one_campaign(self):
+        rows = self.draft_rows(f'?campaign__id__exact={live_id}')
+        self.assertEqual(
+            sorted(self.draft_cell(row, 'id') for row in rows),
+            sorted(str(draft_id) for draft_id in draft_ids),
+            'filtering by campaign must leave exactly the drafts that name it',
+        )
+        empty = self.draft_rows(f'?campaign__id__exact={paused_id}')
+        self.assertEqual(empty, [], 'a campaign with no drafts filters to nothing')
+
+
+class DeletingAReferencedCampaignIsRefusedTest(CampaignChangelistTestCase):
+    """Claim 3: refused with the drafts named, not an HTTP 500.
+
+    ⚠️ Read structurally, on the `protected` context list, rather than off the
+    page text. Two refusals meet on this page and only one of them is this
+    change's: `DraftsAdmin` is view-only, so Django ALSO reports drafts as a
+    type the account may not delete (`perms_lacking`), and that is the
+    sentence the template prints first. `protected` is what `PROTECT`
+    contributes — the drafts themselves, each linked — and a `DO_NOTHING` key
+    leaves it empty while the page still says "Cannot delete campaign". So a
+    page-level grep for the refusal would pass against the defect.
+    """
+
+    def test_the_delete_page_refuses_and_names_the_drafts_in_the_way(self):
+        result = self.probe(
+            ADMIN_REQUEST,
+            PROBE_ROUTE='admin:social_campaigns_delete',
+            PROBE_ARGS=json.dumps([str(live_id)]),
+        )
+        self.assertEqual(result['status'], 200, result['exception'])
+        self.assertFalse(
+            result['confirm_button'],
+            'the page must not promise a delete the database will refuse',
+        )
+        self.assertEqual(
+            len(result['protected']),
+            len(draft_ids),
+            f'every draft naming the campaign must be named: {result["protected"]}',
+        )
+
+    def test_the_posted_delete_writes_nothing_and_does_not_crash(self):
+        before = _campaign(live_id)
+
+        result = self.probe(
+            ADMIN_REQUEST,
+            PROBE_ROUTE='admin:social_campaigns_delete',
+            PROBE_ARGS=json.dumps([str(live_id)]),
+            PROBE_PAYLOAD=json.dumps({'post': 'yes'}),
+        )
+
+        # `PROTECT` puts the drafts in `protected`, and `_delete_view` then
+        # re-renders rather than confirming: 200, no write, no exception. With
+        # `DO_NOTHING` the collector would instead cascade into the drafts —
+        # answering 403 here, because the view-only `DraftsAdmin` refuses
+        # them, and reaching the database for an `IntegrityError` 500 on any
+        # admin that could delete them (scout-77's measured defect).
+        self.assertEqual(result['status'], 200, result['exception'])
+        self.assertEqual(_campaign(live_id), before, 'the campaign must survive')
+        self.assertEqual(
+            len(database.sql('select id from drafts where campaign_id = %s', (live_id,))),
+            len(draft_ids),
+            'and so must the drafts that name it',
+        )
+
+    def test_an_unreferenced_campaign_still_deletes(self):
+        # The control: without it "nothing crashes" would be satisfied by
+        # refusing every delete. Reseeded afterwards, so the other examples
+        # read the fixture they expect.
+        spare_id = database.sql(
+            "insert into campaigns (name) values ('A campaign nobody used') returning id"
+        )[0]['id']
+        try:
+            result = self.probe(
+                ADMIN_REQUEST,
+                PROBE_ROUTE='admin:social_campaigns_delete',
+                PROBE_ARGS=json.dumps([str(spare_id)]),
+                PROBE_PAYLOAD=json.dumps({'post': 'yes'}),
+            )
+            self.assertEqual(result['status'], 302, result['exception'])
+            self.assertEqual(
+                database.sql('select id from campaigns where id = %s', (spare_id,)),
+                [],
+                'a campaign no draft names must still be deletable',
+            )
+        finally:
+            database.sql('delete from campaigns where id = %s', (spare_id,))
+
+
+class AnEmptiedPurposeStoresNothingTest(CampaignChangelistTestCase):
+    """Claim 4: the nullable column's "no value" state stays NULL."""
+
+    def tearDown(self):
+        if database is not None:
+            database.sql(
+                'update campaigns set purpose = %s where id = %s', (LIVE_PURPOSE, live_id)
+            )
+
+    def test_clearing_the_purpose_stores_null_rather_than_the_empty_string(self):
+        result = self.probe(
+            RENDER_AND_POST,
+            PROBE_ROUTE='admin:social_campaigns_change',
+            PROBE_ARGS=json.dumps([str(live_id)]),
+            PROBE_OVERRIDES=json.dumps({'purpose': ''}),
+        )
+        self.assertEqual(result['get_status'], 200, 'the change form must render')
+        self.assertNotIn(
+            'created_at',
+            result['rendered_fields'],
+            'the stamp is the database\'s to fill, so it must reach no form',
+        )
+        self.assertEqual(result['status'], 302, 'the save must redirect, not re-render')
+        self.assertIsNone(
+            _campaign(live_id)['purpose'],
+            'an emptied purpose must store nothing: `\'\'` hides the row from the '
+            '"no value" filter choice and sorts at the other end of the column',
+        )
+
+
+if __name__ == '__main__':
+    unittest.main()
