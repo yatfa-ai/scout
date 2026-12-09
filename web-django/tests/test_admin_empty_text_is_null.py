@@ -32,7 +32,8 @@ made it — `admin.utils.display_for_field` renders everything in
 The cause is a framework asymmetry: `CharField.formfield` passes
 `empty_value=None` for a nullable column and `TextField.formfield` does not
 (Django 5.2.19). `inspectdb` emits `TextField` for every `text` column, which
-is why this project meets the gap on 22 columns at once.
+is why this project meets the gap on 22 columns at once (23 since
+`campaigns.purpose` joined the census).
 `social.admin.EmptyTextIsNullAdmin` passes for `TextField` what Django already
 passes for `CharField`.
 
@@ -88,20 +89,24 @@ OPERATOR = 'empty-text-tests-operator'
 
 # --- the census this change is about --------------------------------------
 
-# The 22 nullable `text` columns reachable from a writable admin form, by
+# The 23 nullable `text` columns reachable from a writable admin form, by
 # table. Written out rather than derived, so the census is a claim and not a
 # restatement of the code it checks; `test_the_census_is_still_the_whole_set`
 # reconciles it against `social/models.py` so a new nullable column cannot go
-# unguarded without failing here first.
+# unguarded without failing here first. `campaigns.purpose` is the first
+# column added to the census after the guard shipped, and it is here because
+# `CampaignsAdmin` is a write surface: an emptied purpose must store NULL, not
+# `''`.
 NULLABLE_TEXT_COLUMNS = {
     'People': ('profile', 'headline', 'followers', 'segment', 'relevance'),
     'Interactions': ('person', 'post_url', 'parent_url', 'text', 'draft_ref', 'note'),
     'Questions': ('asker_role', 'context', 'url', 'topic', 'yatfa_answer', 'status'),
     'Ledger': ('url', 'outcome'),
     'Leads': ('source_url', 'pain', 'next_step'),
+    'Campaigns': ('purpose',),
 }
 
-CENSUS_TOTAL = 22
+CENSUS_TOTAL = 23
 
 # Control: these cleaned an empty submission to None before this change, and a
 # guard aimed at `TextField` must leave them exactly as they were.
@@ -122,6 +127,7 @@ STAYS_REQUIRED = {
     'Questions': ('id', 'date', 'network', 'question'),
     'Ledger': ('at', 'network', 'topic'),
     'Leads': ('person', 'stage'),
+    'Campaigns': ('name', 'status'),
 }
 
 # Control: view-only, so it builds no form and its six nullable columns are
@@ -141,6 +147,7 @@ WRITABLE_ADMINS = (
     ('Questions', 'questions', 'questions_form', 'questions'),
     ('Ledger', 'ledger', 'ledger_form', 'ledger'),
     ('Leads', 'leads', 'leads_form', 'leads'),
+    ('Campaigns', 'campaigns', 'campaigns_form', 'campaigns'),
 )
 
 # `auto_now`, so an unedited save legitimately moves it (`bin/lead.mjs`
@@ -180,6 +187,12 @@ LEDGER_URL = 'https://www.linkedin.com/feed/update/urn:li:activity:3/'
 LEAD_SOURCE_URL = 'https://www.linkedin.com/feed/update/urn:li:activity:4/'
 LEAD_PAIN = 'every approval is a three-day email thread'
 
+CAMPAIGN_NAME = 'Design partners, December'
+CAMPAIGN_PURPOSE = 'find five teams that live in approvals'
+# The campaign the add example creates: `campaigns_name_uniq` means it cannot
+# reuse the fixture's name.
+NEW_CAMPAIGN_NAME = 'Second wave'
+
 # What an add form must be given before it will save at all. Every other field
 # comes off the page as it rendered, which is the point of the example.
 ADD_REQUIRED = {
@@ -201,6 +214,10 @@ ADD_REQUIRED = {
     # `leads_person_uniq` is one lead per person, so the new lead names the
     # person who has none.
     'Leads': {'person': VERA},
+    # `campaigns_name_uniq` is one row per name, so the new campaign takes a
+    # name the fixture's does not. `status` renders with its own default, so
+    # the name is the whole of what an operator must type.
+    'Campaigns': {'name': NEW_CAMPAIGN_NAME},
 }
 
 # The key the add example then reads the row back by.
@@ -210,6 +227,7 @@ ADDED_ROW_LOOKUP = {
     'Questions': ('questions', 'id', 'q-900'),
     'Ledger': ('ledger', 'topic', 'new entry'),
     'Leads': ('leads', 'person', VERA),
+    'Campaigns': ('campaigns', 'name', NEW_CAMPAIGN_NAME),
 }
 
 # --- probes ----------------------------------------------------------------
@@ -439,6 +457,7 @@ database = None
 ledger_id = None
 lead_id = None
 draft_id = None
+campaign_id = None
 
 
 def setUpModule():
@@ -460,7 +479,8 @@ def setUpModule():
         # reason, and every example here is about the difference between NULL
         # and `''`.
         tables = database.tables()
-        for table in ('people', 'interactions', 'questions', 'leads', 'ledger', 'drafts'):
+        for table in ('people', 'interactions', 'questions', 'leads', 'ledger', 'drafts',
+                      'campaigns'):
             assert table in tables, f'schema.sql did not load {table}'
         seeded = _row('people', ANNA)
         assert seeded['profile'] == ANNA_PROFILE, 'the fixture must carry set columns'
@@ -488,10 +508,12 @@ def _reseed():
     column has no value, and the clearing arm is only meaningful where one
     does.
     """
-    global ledger_id, lead_id, draft_id
-    # Referencing tables first; none of the six `REFERENCES` in `schema.sql`
-    # carries an `ON DELETE`, so the order is the database's requirement.
-    for table in ('questions', 'leads', 'interactions', 'drafts', 'ledger', 'people'):
+    global ledger_id, lead_id, draft_id, campaign_id
+    # Referencing tables first; none of the `REFERENCES` in `schema.sql`
+    # carries an `ON DELETE`, so the order is the database's requirement —
+    # `drafts` before `campaigns`, because `drafts.campaign_id` points at them.
+    for table in ('questions', 'leads', 'interactions', 'drafts', 'campaigns', 'ledger',
+                  'people'):
         database.sql(f'delete from {table}')
 
     database.sql(
@@ -535,6 +557,10 @@ def _reseed():
            values (%s, 'candidate', %s, %s) returning id""",
         (ANNA, LEAD_SOURCE_URL, LEAD_PAIN),
     )[0]['id']
+    campaign_id = database.sql(
+        'insert into campaigns (name, purpose) values (%s, %s) returning id',
+        (CAMPAIGN_NAME, CAMPAIGN_PURPOSE),
+    )[0]['id']
 
 
 def _row(table, row_id, column='id'):
@@ -551,6 +577,7 @@ def _seeded_key(model):
         'Questions': Q_ROW,
         'Ledger': ledger_id,
         'Leads': lead_id,
+        'Campaigns': campaign_id,
     }[model]
 
 
@@ -590,8 +617,8 @@ class EmptySubmissionCensusTest(unittest.TestCase):
                         )
 
     def test_the_census_is_still_the_whole_set(self):
-        # The reconciliation: the 22 columns above are what `social/models.py`
-        # declares as nullable `TextField` on the five writable admins. A new
+        # The reconciliation: the 23 columns above are what `social/models.py`
+        # declares as nullable `TextField` on the six writable admins. A new
         # one must be added here rather than silently going unguarded.
         for model, columns in NULLABLE_TEXT_COLUMNS.items():
             with self.subTest(model=model):
@@ -603,8 +630,8 @@ class EmptySubmissionCensusTest(unittest.TestCase):
         self.assertEqual(
             sum(len(columns) for columns in NULLABLE_TEXT_COLUMNS.values()),
             CENSUS_TOTAL,
-            'the census is 22 columns: People 5, Interactions 6, Questions 6, '
-            'Ledger 2, Leads 3',
+            'the census is 23 columns: People 5, Interactions 6, Questions 6, '
+            'Ledger 2, Leads 3, Campaigns 1',
         )
 
     def test_the_columns_that_already_stored_null_are_untouched(self):
@@ -691,7 +718,8 @@ class EmptySubmissionCensusTest(unittest.TestCase):
         # over-match from being "fixed": after this change the only writable
         # admin fields still cleaning an empty submission to `''` are those
         # three `auth.User` columns — 25 before, three after, and the 22 in
-        # between are exactly this ticket's census.
+        # between were the census as it stood when the guard shipped (23
+        # today: `campaigns.purpose` joined it with the campaign spine).
         self.assertEqual(
             self.empty_string_cleaners,
             sorted(f'auth.User.{column}' for column in AUTH_USER_EMPTY_STRING_FIELDS),
@@ -867,6 +895,8 @@ class OrdinaryWritesStillBehaveTest(EmptyTextWriteTestCase):
              'yatfa_answer', 'we show the approval queue'),
             ('Ledger', 'ledger', 'ledger_form', 'ledger', 'outcome', 'published'),
             ('Leads', 'leads', 'leads_form', 'leads', 'next_step', 'call on Thursday'),
+            ('Campaigns', 'campaigns', 'campaigns_form', 'campaigns', 'purpose',
+             'find five teams that already run approvals by email'),
         )
         for model, stem, form_id, table, column, value in edits:
             with self.subTest(model=model):

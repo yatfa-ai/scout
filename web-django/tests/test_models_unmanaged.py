@@ -24,6 +24,7 @@ print(json.dumps({
 
 EXPECTED_TABLES = {
     'People': 'people',
+    'Campaigns': 'campaigns',
     'Drafts': 'drafts',
     'Interactions': 'interactions',
     'Questions': 'questions',
@@ -44,7 +45,7 @@ class ModelsAreUnmanagedTest(unittest.TestCase):
         managed = [name for name, meta in self.models.items() if meta['managed']]
         self.assertEqual(managed, [], f'managed models would let migrate alter social: {managed}')
 
-    def test_the_six_existing_tables_are_mapped(self):
+    def test_the_seven_existing_tables_are_mapped(self):
         self.assertEqual(
             {name: meta['table'] for name, meta in self.models.items()},
             EXPECTED_TABLES,

@@ -1,4 +1,4 @@
-// Restore from JSONL backups (people, drafts, interactions, questions, ledger, leads) written by `soc export`.
+// Restore from JSONL backups (people, campaigns, drafts, interactions, questions, ledger, leads) written by `soc export`.
 // Reads SCOUT_DATA_DIR (default ./data) or --dir <path>. Safe to re-run: existing rows are kept.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -25,9 +25,20 @@ try {
       [p.id, p.name, p.network, p.profile, p.headline, p.followers, p.segment, p.relevance, p.first_seen, p.status]);
   }
 
+  // campaigns before drafts: drafts.campaign_id points at them. Ids are kept (so each draft's
+  // campaign_id still names the same campaign), the sequence moves past them. `created_at` is
+  // carried from the dump rather than left to the column default, like the other restore legs:
+  // a restored campaign keeps the day it was started.
+  for (const r of read('campaigns')) {
+    await cli.query(
+      `insert into campaigns (id,name,purpose,status,created_at) values ($1,$2,$3,$4,$5) on conflict (id) do nothing`,
+      [r.id, r.name, r.purpose ?? null, r.status, r.created_at]);
+  }
+  await cli.query(`select setval(pg_get_serial_sequence('campaigns','id'), max(id)) from campaigns having max(id) is not null`);
+
   // drafts before interactions: interactions.draft_id points at them. Ids are kept, the sequence moves past them.
   const draftCols = ['id', 'network', 'kind', 'status', 'target_person', 'target_url', 'target_note', 'body', 'facts',
-    'question', 'created_at', 'approved_at', 'sent_at', 'sent_url', 'skip_reason'];
+    'question', 'created_at', 'approved_at', 'sent_at', 'sent_url', 'skip_reason', 'campaign_id'];
   for (const r of read('drafts')) {
     await cli.query(
       `insert into drafts (${draftCols}) values (${draftCols.map((_, n) => '$' + (n + 1))}) on conflict (id) do nothing`,
@@ -74,7 +85,8 @@ try {
   await cli.query('commit');
   const c = await q(`select (select count(*) from people) p, (select count(*) from interactions) i,
                             (select count(*) from questions) qn, (select count(*) from ledger) l,
-                            (select count(*) from drafts) d, (select count(*) from leads) ld`);
+                            (select count(*) from drafts) d, (select count(*) from leads) ld,
+                            (select count(*) from campaigns) c`);
   console.log('imported:', JSON.stringify(c[0]));
 } catch (e) {
   await cli.query('rollback');

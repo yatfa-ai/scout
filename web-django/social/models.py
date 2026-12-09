@@ -7,6 +7,9 @@ constraints and DEFAULTs in `schema.sql`, `on_delete` mirroring the foreign
 keys' delete behaviour there, English verbose names for the admin, and
 `__str__` for readable rows.
 
+`Campaigns` postdates that adoption and was written by hand to the same
+conventions; everything below applies to it too.
+
 Every model is `managed = False`. Django owns no DDL here: `schema.sql` plus
 `soc migrate` remain the only way the schema changes, so `manage.py migrate`
 can never alter or drop anything in `social`.
@@ -41,6 +44,12 @@ DRAFT_STATUS_CHOICES = [
     ('skipped', 'rejected'),
 ]
 
+CAMPAIGN_STATUS_CHOICES = [
+    ('active', 'active'),
+    ('paused', 'paused'),
+    ('done', 'done'),
+]
+
 INTERACTION_DIRECTION_CHOICES = [
     ('out', 'from us'),
     ('in', 'to us'),
@@ -55,11 +64,12 @@ LEAD_STAGE_CHOICES = [
     ('dead', 'did not work out'),
 ]
 
-# Mirrors of the four `DEFAULT now()` columns in schema.sql: `people
-# .created_at`, `drafts.created_at`, `leads.created_at` and `leads
-# .updated_at`, each `timestamptz NOT NULL DEFAULT now()`. `inspectdb` cannot
-# see a database-side default, so it emitted a bare `DateTimeField()` for all
-# four — and a `NOT NULL` field with no default is a *required* admin form
+# Mirrors of the five `DEFAULT now()` columns in schema.sql: `people
+# .created_at`, `drafts.created_at`, `campaigns.created_at`, `leads
+# .created_at` and `leads.updated_at`, each `timestamptz NOT NULL DEFAULT
+# now()`. Four of them came through `inspectdb`, which cannot see a
+# database-side default, so it emitted a bare `DateTimeField()` for each of
+# them — and a `NOT NULL` field with no default is a *required* admin form
 # field whose value Django always sends, so the database default could never
 # fire. That made the ops surface (knowledge scout-3 decision 3) unusable: an
 # operator could not add a person without hand-typing a machine timestamp, and
@@ -80,7 +90,7 @@ LEAD_STAGE_CHOICES = [
 #
 # ⚠️ `editable=False` also removes a column from the default *detail*-page
 # fieldsets, and `readonly_fields` alone does not bring it back (a readonly
-# field renders only when `fields`/`fieldsets` also names it). All four values
+# field renders only when `fields`/`fieldsets` also names it). All five values
 # stay in their changelists, which is where the operator scans them.
 
 
@@ -107,6 +117,36 @@ class People(models.Model):
         return f'{self.name} ({self.network})'
 
 
+class Campaigns(models.Model):
+    """An outreach campaign: the thing a draft belongs to.
+
+    The key is the surrogate `bigserial` of `schema.sql`, not the name.
+    `unique=True` on `name` is the Django expression of the
+    `campaigns_name_uniq` index, and it is what makes the admin's add form
+    report a duplicate name as a form error instead of an `IntegrityError`
+    page — this module's first scalar `unique=True`, since the only other
+    unique column it maps (`leads.person`) expresses its uniqueness
+    relationally, as a `OneToOneField`.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    name = models.TextField(unique=True, verbose_name='name')
+    purpose = models.TextField(blank=True, null=True, verbose_name='purpose')
+    status = models.TextField(
+        choices=CAMPAIGN_STATUS_CHOICES, default='active', verbose_name='status'
+    )
+    created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
+
+    class Meta:
+        managed = False
+        db_table = 'campaigns'
+        verbose_name = 'campaign'
+        verbose_name_plural = 'campaigns'
+
+    def __str__(self):
+        return f'{self.name} [{self.status}]'
+
+
 class Drafts(models.Model):
     id = models.BigAutoField(primary_key=True)
     network = models.TextField(choices=NETWORK_CHOICES, verbose_name='network')
@@ -114,8 +154,8 @@ class Drafts(models.Model):
     status = models.TextField(
         choices=DRAFT_STATUS_CHOICES, default='waiting', verbose_name='status'
     )
-    # `models.PROTECT` on this and the five foreign keys below is the mirror of
-    # what `schema.sql` does: none of its six `REFERENCES` clauses carries an
+    # `models.PROTECT` on this and the six foreign keys below is the mirror of
+    # what `schema.sql` does: none of its seven `REFERENCES` clauses carries an
     # `ON DELETE`, so every one of them is `NO ACTION` — the database's answer
     # to deleting a referenced row is, and stays, *refuse*. `inspectdb` emits
     # `DO_NOTHING`, which means "issue no related query and raise nothing", so
@@ -135,6 +175,20 @@ class Drafts(models.Model):
         blank=True,
         null=True,
         verbose_name='recipient',
+    )
+    # The campaign this draft belongs to. Nullable, like the column: a draft
+    # written before campaigns existed names none, and that is not an error.
+    # `PROTECT` for the same reason as the foreign key above — `campaign_id`
+    # carries no `ON DELETE`, so the database refuses to delete a campaign a
+    # draft still points at, and the admin must refuse with the rows named
+    # rather than render a confirm button over an `IntegrityError`.
+    campaign = models.ForeignKey(
+        Campaigns,
+        models.PROTECT,
+        db_column='campaign_id',
+        blank=True,
+        null=True,
+        verbose_name='campaign',
     )
     target_url = models.TextField(blank=True, null=True, verbose_name='where to publish')
     target_note = models.TextField(blank=True, null=True, verbose_name='what it is about and for whom')

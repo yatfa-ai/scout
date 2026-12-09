@@ -30,7 +30,7 @@ import json
 import django
 django.setup()
 from django.contrib import admin
-from social.models import Drafts, Leads, Ledger, People, Questions
+from social.models import Campaigns, Drafts, Leads, Ledger, People, Questions
 
 
 class _User:
@@ -65,22 +65,26 @@ def read(model):
 
 
 print(json.dumps({
-    m.__name__: read(m) for m in (Drafts, People, Leads, Questions, Ledger)
+    m.__name__: read(m) for m in (Drafts, People, Leads, Questions, Ledger, Campaigns)
 }))
 """
 
-# The listing configuration slice 1 shipped. Drafts stay fully inspectable:
+# The listing configuration slice 1 shipped, plus the `campaign` column and
+# filter the campaign spine added to it. Drafts stay fully inspectable:
 # removing a write permission must not quietly cost the operator a column, a
-# filter or the newest-first order.
+# filter or the newest-first order — and reading the campaign is a read, so it
+# belongs on a view-only admin.
 DRAFTS_LISTING = {
-    'list_display': ['id', 'network', 'kind', 'status', 'target_person', 'created_at', 'sent_at'],
-    'list_filter': ['status', 'network', 'kind'],
+    'list_display': [
+        'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at', 'sent_at',
+    ],
+    'list_filter': ['status', 'network', 'kind', 'campaign'],
     'search_fields': ['body', 'target_note', 'target_url'],
     'ordering': ['-created_at'],
 }
 
 # Ops surface per knowledge scout-3 decision 3: maintained through the admin.
-WRITABLE_TABLES = ('People', 'Leads', 'Questions', 'Ledger')
+WRITABLE_TABLES = ('People', 'Leads', 'Questions', 'Ledger', 'Campaigns')
 
 
 class DraftsAdminIsViewOnlyTest(unittest.TestCase):

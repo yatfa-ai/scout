@@ -1,9 +1,10 @@
 """Django admin: the ops surface for the `social` database.
 
 Per the v2 conventions (knowledge scout-3) the admin is how people, leads,
-questions and the send log are maintained; only the approval queue gets a
-custom UI, and it has one: `/queue/`. All six tables are registered here,
-`drafts` view-only because that queue owns its writes (see `DraftsAdmin`).
+questions, campaigns and the send log are maintained; only the approval queue
+gets a custom UI, and it has one: `/queue/`. All seven tables are registered
+here, `drafts` view-only because that queue owns its writes (see
+`DraftsAdmin`).
 
 The changelists carry the content the Node screen (`web/index.html`, the
 parity reference) puts in front of the operator, so each of its panes is
@@ -34,7 +35,7 @@ from django.db.models.functions import Coalesce
 from django.utils.html import format_html
 
 from .links import web_href
-from .models import Drafts, Interactions, Leads, Ledger, People, Questions
+from .models import Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions
 
 admin.site.site_header = 'Yatfa Scout admin'
 admin.site.site_title = 'Yatfa Scout'
@@ -152,7 +153,8 @@ class EmptyTextIsNullAdmin(admin.ModelAdmin):
     empty textarea cleans to `''`, and the model stores it. `inspectdb` emits
     `TextField` for every `text` column, which is why this project met the gap
     on 22 columns at once (People 5, Interactions 6, Questions 6, Ledger 2,
-    Leads 3). This mixin passes for `TextField` exactly what Django already
+    Leads 3; `campaigns.purpose` joined the census later, with the campaign
+    spine). This mixin passes for `TextField` exactly what Django already
     passes for `CharField`.
 
     Three details of the guard, each load-bearing:
@@ -184,9 +186,12 @@ class EmptyTextIsNullAdmin(admin.ModelAdmin):
     testing emptiness — the same answer `links.web_href` gives a
     whitespace-only URL.
 
-    Inherited explicitly beside `FrozenPrimaryKeyAdmin` at each of the five
-    writable admins rather than folded into it, so the rule is visible where
-    it applies and `drafts` cannot acquire it by accident.
+    Inherited explicitly at each writable admin — beside
+    `FrozenPrimaryKeyAdmin` on the five adopted ones, and alone on
+    `CampaignsAdmin`, whose surrogate key reaches no form so that mixin would
+    have nothing to freeze — rather than folded into it, so the rule is
+    visible where it applies, `drafts` cannot acquire it by accident, and
+    neither mixin drags the other along.
     """
 
     def formfield_for_dbfield(self, db_field, request, **kwargs):
@@ -330,6 +335,34 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         return obj.interaction_total
 
 
+@admin.register(Campaigns)
+class CampaignsAdmin(EmptyTextIsNullAdmin):
+    """Where campaigns are created and their lifecycle is moved.
+
+    Nothing else in the project creates a campaign — `soc add --campaign <id>`
+    names one that exists, and no other surface writes the table — so this
+    changelist is the whole of the campaign ops surface: the add form is how a
+    campaign comes into existence, `status` is how it is paused or closed, and
+    `purpose` is the one or two lines saying what the campaign is for.
+
+    `FrozenPrimaryKeyAdmin` is deliberately *not* inherited: its discriminator
+    is `pk.formfield() is None`, which is true of a `BigAutoField`, so on a
+    surrogate key it is a documented no-op (see its docstring). The campaign's
+    editable identity is `name`, and correcting it is an ordinary column edit
+    precisely because the key is a surrogate — every draft keeps pointing at
+    the same row.
+    """
+
+    list_display = ('id', 'name', 'status', 'purpose_preview', 'created_at')
+    list_filter = ('status',)
+    search_fields = ('name', 'purpose')
+    ordering = ('-created_at',)
+
+    @admin.display(description='purpose', ordering='purpose')
+    def purpose_preview(self, obj):
+        return _preview(obj.purpose)
+
+
 @admin.register(Drafts)
 class DraftsAdmin(admin.ModelAdmin):
     """View-only: the approval queue owns every write to `drafts`.
@@ -348,13 +381,16 @@ class DraftsAdmin(admin.ModelAdmin):
     Django filters `delete_selected` on `has_delete_permission`.
     """
 
-    list_display = ('id', 'network', 'kind', 'status', 'target_person', 'created_at', 'sent_at')
-    list_filter = ('status', 'network', 'kind')
+    list_display = (
+        'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at', 'sent_at',
+    )
+    list_filter = ('status', 'network', 'kind', 'campaign')
     search_fields = ('body', 'target_note', 'target_url')
-    # `target_person` renders the related person's own label, so load it with
-    # the draft: without this the column costs one query per row that names
-    # someone, and the cost grows with the page (100 rows by default).
-    list_select_related = ('target_person',)
+    # `campaign` and `target_person` each render the related row's own label,
+    # so load both with the draft: without this each column costs one query
+    # per row that names one, and the cost grows with the page (100 rows by
+    # default).
+    list_select_related = ('campaign', 'target_person')
     ordering = ('-created_at',)
 
     def has_add_permission(self, request):
