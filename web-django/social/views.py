@@ -75,7 +75,20 @@ def queue_page(request):
     Mirrors the `waiting` pane of `web/index.html`, which is fed by the same
     `status in ('waiting','approved') order by d.id` query in `server.mjs`.
     """
-    drafts = list(Drafts.objects.filter(status__in=queue.OPEN_STATUSES).order_by('id'))
+    # `select_related('campaign')` because the card renders the campaign's own
+    # label: `Campaigns.__str__` reads a row the draft only points at, so
+    # without the join each draft that names a campaign costs one extra query
+    # and the cost grows with the page — and this page is unpaginated, so the
+    # page *is* every open draft. Measured by `tests/test_queue_campaign.py`
+    # on a queue of 54 open drafts naming 53 distinct campaigns: 3 statements
+    # with the join, 56 without it. The same reason, for the same column, as
+    # `DraftsAdmin.list_select_related` in `social/admin.py`; that example is
+    # what keeps it here.
+    drafts = list(
+        Drafts.objects.select_related('campaign')
+        .filter(status__in=queue.OPEN_STATUSES)
+        .order_by('id')
+    )
     for draft in drafts:
         # The card's «target» anchor, or None when the stored value must not
         # become one — `links.web_href` carries the reason. Computed here
