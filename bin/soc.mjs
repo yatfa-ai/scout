@@ -3,7 +3,7 @@
 // sending happens elsewhere, and only for a draft row whose status is approved.
 import fs from 'node:fs';
 import path from 'node:path';
-import { q, one, close, root, dataDir } from '../lib/db.mjs';
+import { pool, q, one, close, root, dataDir } from '../lib/db.mjs';
 import { makeFlag, makeGuards } from '../lib/cli.mjs';
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -77,24 +77,52 @@ const commands = {
   },
 
   // soc sent <id> --url <url of what was sent> [--outcome "..."]
+  //
+  // One report is one transaction on one connection (the frame of bin/import.mjs): connect, begin, the
+  // guard SELECT with `for update`, the three writes, commit. Both status refusals roll back before they
+  // return, a failed write rolls back in the catch, and the one refusal that does not — a missing `--url`,
+  // where need() exits the process — drops the connection, which the server rolls back. Two things depend
+  // on this:
+  //   * the report cannot tear. A failing ledger or interactions INSERT used to leave the draft already
+  //     committed as sent, with no ledger row and no out-interaction, and no command in the project can
+  //     put such a row back: `soc sent` and `soc revise` both refuse a sent draft, so the add-on's own
+  //     recovery line (`soc sent <id> --url …`) exited 3. Rolled back, the re-run succeeds.
+  //   * the guard reads and writes the same row. `for update` holds the draft until commit, so two
+  //     concurrent reports on one approved draft cannot both pass the status check and write two ledger
+  //     rows (ledger has a bare bigserial PK: nothing there dedupes). The second one re-reads `sent`
+  //     after the first commits and is refused.
+  // q() and one() from lib/db.mjs go to the POOL, i.e. to some other connection: used here they would sit
+  // outside this transaction and behave exactly as the untransactional version did. Every statement below
+  // is cli.query(...), and a raw client has no one(), so the single-row read unwraps .rows itself.
   async sent() {
     const id = need(rest[0], 'id');
-    const d = await one(`select * from drafts where id = $1`, [id]);
-    if (!d) return out('no such draft');
-    if (d.status !== 'approved') {
-      console.error(`draft ${id} has status "${d.status}", not approved: it cannot be marked as sent`);
-      process.exit(3);
+    const cli = await pool.connect();
+    try {
+      await cli.query('begin');
+      const d = (await cli.query(`select * from drafts where id = $1 for update`, [id])).rows[0] ?? null;
+      if (!d) { await cli.query('rollback'); return out('no such draft'); }
+      if (d.status !== 'approved') {
+        await cli.query('rollback');
+        console.error(`draft ${id} has status "${d.status}", not approved: it cannot be marked as sent`);
+        process.exit(3);
+      }
+      const url = need(flag('url'), '--url of what was sent');
+      await cli.query(`update drafts set status = 'sent', sent_at = now(), sent_url = $2 where id = $1`, [id, url]);
+      const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      await cli.query(`insert into ledger (at, network, topic, url, outcome) values ($1,$2,$3,$4,$5)`,
+        [stamp, d.network, (d.target_note || d.body).slice(0, 140), url, flag('outcome')]);
+      const iid = `${d.network.slice(0, 2)}-${stamp.slice(0, 10).replaceAll('-', '')}-d${id}`;
+      await cli.query(`insert into interactions (id, ts, network, direction, kind, person, post_url, parent_url, text, draft_id)
+               values ($1,$2,$3,'out',$4,$5,$6,$7,$8,$9) on conflict (id) do nothing`,
+        [iid, stamp, d.network, d.kind, d.target_person, url, d.target_url, d.body, id]);
+      await cli.query('commit');
+      out({ id: Number(id), status: 'sent', interaction: iid });
+    } catch (e) {
+      await cli.query('rollback').catch(() => {});  // the connection may already be gone; the error below is the one to report
+      throw e;                                     // the top-level handler prints it and sets exit code 1
+    } finally {
+      cli.release();
     }
-    const url = need(flag('url'), '--url of what was sent');
-    await q(`update drafts set status = 'sent', sent_at = now(), sent_url = $2 where id = $1`, [id, url]);
-    const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-    await q(`insert into ledger (at, network, topic, url, outcome) values ($1,$2,$3,$4,$5)`,
-      [stamp, d.network, (d.target_note || d.body).slice(0, 140), url, flag('outcome')]);
-    const iid = `${d.network.slice(0, 2)}-${stamp.slice(0, 10).replaceAll('-', '')}-d${id}`;
-    await q(`insert into interactions (id, ts, network, direction, kind, person, post_url, parent_url, text, draft_id)
-             values ($1,$2,$3,'out',$4,$5,$6,$7,$8,$9) on conflict (id) do nothing`,
-      [iid, stamp, d.network, d.kind, d.target_person, url, d.target_url, d.body, id]);
-    out({ id: Number(id), status: 'sent', interaction: iid });
   },
 
   // soc inbound --network linkedin --person id --text "..." --url ... [--reply-to interaction_id] [--ts ...]
