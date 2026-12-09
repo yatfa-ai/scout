@@ -79,7 +79,10 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
 - **The admin over the seven tables.** Five of its panes are on the queue's tab row: the send
   log (*Sent*), leads, market questions, the replies to us (`direction = in`) and people. Its
   changelists carry the content the Node screen puts in front of the operator, so each pane is
-  readable without opening a detail page. `drafts` is listed there too, but view-only — the
+  readable without opening a detail page. The interactions changelist — the record of what
+  actually went out — also names the campaign each message was sent under, reached through its
+  draft, and its sidebar filters by one; a reply, and anything written before campaigns
+  existed, names none and says so. `drafts` is listed there too, but view-only — the
   queue owns its writes, and it shows which campaign each draft belongs to. `campaigns` is
   listed there as well, reached through the tab row's *Admin* link rather than a tab of its
   own, and it is the only surface that creates one. The five columns `schema.sql` gives a
