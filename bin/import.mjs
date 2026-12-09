@@ -1,4 +1,4 @@
-// Restore from JSONL backups (people, campaigns, drafts, interactions, questions, ledger, leads) written by `soc export`.
+// Restore from JSONL backups (addons, people, campaigns, drafts, interactions, questions, ledger, leads) written by `soc export`.
 // Reads SCOUT_DATA_DIR (default ./data) or --dir <path>. Safe to re-run: existing rows are kept.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,6 +17,23 @@ const read = f => {
 const cli = await pool.connect();
 try {
   await cli.query('begin');
+
+  // addons first: the registry is the add-on's identity plus the operator's stop, and nothing
+  // else in the dump points at it, so it restores before anything that could be handed out.
+  // `soc export` is `select *`, so a new table rides out for free; a restore leg is the half that
+  // has to be written, and without it the registry came back EMPTY with exit 0 (the class this
+  // project has paid for four times: scout-20/34 ledger, scout-57/62 drafts, scout-14/61 leads,
+  // scout-99 campaigns). `enabled`, the reason and the stamp are carried verbatim, so a paused
+  // add-on is still paused after a restore. `created_at` comes from the dump rather than the
+  // column default, like the other legs. `on conflict (name) do nothing`: the restore stays
+  // re-runnable, and an add-on already registered in this database keeps its current flag --
+  // a dump must not resume an add-on the operator has since paused here.
+  for (const r of read('addons')) {
+    await cli.query(
+      `insert into addons (name,enabled,note,disabled_reason,disabled_at,created_at)
+       values ($1,$2,$3,$4,$5,$6) on conflict (name) do nothing`,
+      [r.name, r.enabled, r.note ?? null, r.disabled_reason ?? null, r.disabled_at ?? null, r.created_at]);
+  }
 
   for (const p of read('people')) {
     await cli.query(
@@ -87,7 +104,7 @@ try {
   const c = await q(`select (select count(*) from people) p, (select count(*) from interactions) i,
                             (select count(*) from questions) qn, (select count(*) from ledger) l,
                             (select count(*) from drafts) d, (select count(*) from leads) ld,
-                            (select count(*) from campaigns) c`);
+                            (select count(*) from campaigns) c, (select count(*) from addons) a`);
   console.log('imported:', JSON.stringify(c[0]));
 } catch (e) {
   await cli.query('rollback');

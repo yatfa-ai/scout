@@ -26,6 +26,7 @@ const soc = (...args) =>
 const COMMAND_NAMES = [
   'migrate', 'queue', 'show', 'add', 'revise', 'approved',
   'sent', 'failed', 'inbound', 'question', 'person', 'export',
+  'addon', 'addons',
 ];
 
 test('bare invocation prints help (all command names) on stdout and exits 0', () => {
