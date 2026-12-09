@@ -130,8 +130,9 @@ STAYS_REQUIRED = {
     'Campaigns': ('name', 'status'),
 }
 
-# Control: view-only, so it builds no form and its six nullable columns are
+# Control: view-only, so it builds no form and its seven nullable columns are
 # unreachable from the admin. The approval queue owns every write to `drafts`.
+# (`fail_reason`, written by `soc failed`, is the seventh.)
 VIEW_ONLY = 'Drafts'
 
 # Control: the registry-wide over-match. `CharField`/`EmailField` and
@@ -671,7 +672,7 @@ class EmptySubmissionCensusTest(unittest.TestCase):
 
     def test_the_view_only_drafts_admin_is_left_out(self):
         # `DraftsAdmin` builds no form at all — the approval queue owns every
-        # write to `drafts` — so its six nullable columns are unreachable from
+        # write to `drafts` — so its seven nullable columns are unreachable from
         # the admin and the mixin must not reach them either.
         drafts = self.admins[VIEW_ONLY]
         self.assertTrue(drafts['view_only'], 'premise: DraftsAdmin is view-only')
@@ -681,8 +682,8 @@ class EmptySubmissionCensusTest(unittest.TestCase):
         )
         self.assertEqual(
             len(drafts['nullable_text_columns']),
-            6,
-            'premise: the six columns the census subtracts',
+            7,
+            'premise: the seven columns the census subtracts',
         )
         for column in drafts['nullable_text_columns']:
             with self.subTest(column=column):

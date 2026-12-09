@@ -126,6 +126,60 @@ const commands = {
     }
   },
 
+  // soc failed <id> --reason "..."   — an approved draft whose send attempt did NOT go out
+  //
+  // The third report an add-on must be able to make, beside `sent` (done) and `inbound` (reply
+  // received). Without it a failed attempt left the draft `approved`, so `soc approved` kept
+  // offering it, the approval screens still read "the agent will send it", and the reason lived
+  // only in the add-on's own state file.
+  //
+  // The draft goes back to `waiting` with `approved_at` cleared — the same pair `soc revise` and
+  // both edit routes already write for "this needs the approver again" — so the approval gate gets
+  // STRICTER, not looser: a failed attempt costs the add-on its approval until a human grants it
+  // again, and the human's existing Approve (retry) and Skip (give up, with a reason) both apply.
+  // No sixth status, so nothing that branches on status has to learn one.
+  //
+  // NO ledger row and NO interactions row: nothing went out, and `ledger` is the send log — one
+  // row per publication. This is the only report of the three that records no outbound anything.
+  //
+  // ⚠️ Only for an attempt that did not go out. A send that DID go out and whose report failed
+  // (scout-ext's runner calls that "SENT BUT NOT RECORDED") must never come through here: handing
+  // that draft back to `waiting` would re-offer a message that is already published. Its recovery
+  // is `soc sent <id> --url …`, which reports the send that happened.
+  //
+  // One report is one transaction on one connection — the frame `bin/import.mjs` uses: connect,
+  // begin, the guard SELECT with `for update`, the one write, commit, and `rollback` in the catch.
+  // `for update` holds the draft until commit, so a report racing another writer re-reads the
+  // committed status and is refused rather than resurrecting a draft that has since been sent or
+  // skipped. q() and one() from lib/db.mjs go to the POOL — another connection — so every statement
+  // here is cli.query(...), and a raw client has no one(): the single-row read unwraps .rows itself.
+  // (scout-101 put `commands.sent` on this same frame, for the same two reasons.)
+  async failed() {
+    const id = need(rest[0], 'id');
+    const cli = await pool.connect();
+    try {
+      await cli.query('begin');
+      const d = (await cli.query(`select * from drafts where id = $1 for update`, [id])).rows[0] ?? null;
+      if (!d) { await cli.query('rollback'); return out('no such draft'); }
+      if (d.status !== 'approved') {
+        await cli.query('rollback');
+        console.error(`draft ${id} has status "${d.status}", not approved: there is no send attempt to report as failed`);
+        process.exit(3);
+      }
+      const reason = need(flag('reason'), '--reason why the send attempt did not go out');
+      await cli.query(
+        `update drafts set status = 'waiting', approved_at = null, fail_reason = $2, failed_at = now() where id = $1`,
+        [id, reason]);
+      await cli.query('commit');
+      out({ id: Number(id), status: 'waiting' });
+    } catch (e) {
+      await cli.query('rollback').catch(() => {});  // the connection may already be gone; the error below is the one to report
+      throw e;                                     // the top-level handler prints it and sets exit code 1
+    } finally {
+      cli.release();
+    }
+  },
+
   // soc inbound --network linkedin --person id --text "..." --url ... [--reply-to interaction_id] [--ts ...]
   async inbound() {
     const ts = flag('ts', new Date().toISOString().slice(0, 16).replace('T', ' '));
@@ -180,6 +234,7 @@ const commands = {
   approved                      what is approved and waiting to be sent
   pace [--network <network>]   time of the last send and number of sends in the last 24 hours
   sent <id> --url <url> [--outcome ...]   approved only
+  failed <id> --reason "..."    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out)
   inbound --network --text [--person --url --reply-to --kind --ts]
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching"

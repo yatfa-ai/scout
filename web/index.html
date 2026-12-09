@@ -82,6 +82,7 @@ function waiting() {
       <pre class="text" id="t${d.id}">${esc(d.body)}</pre>
       ${d.facts ? `<div class="facts"><b>Facts:</b> ${esc(d.facts)}</div>` : ''}
       ${d.question ? `<div class="ask"><b>Question for you:</b> ${esc(d.question)}</div>` : ''}
+      ${d.fail_reason ? `<div class="ask"><b>Last send attempt failed:</b> ${esc(d.fail_reason)}</div>` : ''}
       <div class="row" id="r${d.id}">
         ${d.status==='waiting'
           ? `<button class="btn go" onclick="approve(${d.id})">Approve</button>

@@ -200,6 +200,16 @@ class Drafts(models.Model):
     sent_at = models.DateTimeField(blank=True, null=True, verbose_name='sent')
     sent_url = models.TextField(blank=True, null=True, verbose_name='link to the publication')
     skip_reason = models.TextField(blank=True, null=True, verbose_name='rejection reason')
+    # The last send attempt that did NOT go out, reported by `soc failed` (see
+    # `schema.sql`). Nullable like the columns, and read-only in practice: no
+    # surface in this app writes them, and nothing clears them on re-approval —
+    # which is why the queue card labels the reason as the *last* attempt's
+    # rather than as a live state. `fail_reason` is a sibling of `skip_reason`
+    # above and is deliberately not the same thing: `skip_reason` is the
+    # approver's own decline on a `skipped` draft, this one is a machine's
+    # failure report on a draft that went back to `waiting`.
+    fail_reason = models.TextField(blank=True, null=True, verbose_name='last failure reason')
+    failed_at = models.DateTimeField(blank=True, null=True, verbose_name='failed')
 
     class Meta:
         managed = False

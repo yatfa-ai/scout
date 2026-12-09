@@ -25,7 +25,7 @@ const soc = (...args) =>
 
 const COMMAND_NAMES = [
   'migrate', 'queue', 'show', 'add', 'revise', 'approved',
-  'sent', 'inbound', 'question', 'person', 'export',
+  'sent', 'failed', 'inbound', 'question', 'person', 'export',
 ];
 
 test('bare invocation prints help (all command names) on stdout and exits 0', () => {
@@ -47,6 +47,13 @@ test('unknown command prints "unknown command: X" on stderr, help on stdout, exi
 
 test('soc sent without an id refuses with "required: id" on stderr and exits 2 without reaching the database', () => {
   const r = soc('sent');
+  assert.equal(r.status, 2);
+  assert.equal(r.stderr.toString(), 'required: id\n');
+  assert.equal(r.stdout.toString(), '');
+});
+
+test('soc failed without an id refuses with "required: id" on stderr and exits 2 without reaching the database', () => {
+  const r = soc('failed');
   assert.equal(r.status, 2);
   assert.equal(r.stderr.toString(), 'required: id\n');
   assert.equal(r.stdout.toString(), '');

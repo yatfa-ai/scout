@@ -175,7 +175,7 @@ class EmptyTextIsNullAdmin(admin.ModelAdmin):
         must not inherit this.
 
     `DraftsAdmin` deliberately does not inherit it either: it is view-only, so
-    it builds no form and its six nullable columns are unreachable from here —
+    it builds no form and its seven nullable columns are unreachable from here —
     the approval queue (`social/queue.py`, `/queue/`) owns every write to
     `drafts`.
 

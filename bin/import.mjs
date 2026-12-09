@@ -38,7 +38,8 @@ try {
 
   // drafts before interactions: interactions.draft_id points at them. Ids are kept, the sequence moves past them.
   const draftCols = ['id', 'network', 'kind', 'status', 'target_person', 'target_url', 'target_note', 'body', 'facts',
-    'question', 'created_at', 'approved_at', 'sent_at', 'sent_url', 'skip_reason', 'campaign_id'];
+    'question', 'created_at', 'approved_at', 'sent_at', 'sent_url', 'skip_reason', 'campaign_id',
+    'fail_reason', 'failed_at'];
   for (const r of read('drafts')) {
     await cli.query(
       `insert into drafts (${draftCols}) values (${draftCols.map((_, n) => '$' + (n + 1))}) on conflict (id) do nothing`,
