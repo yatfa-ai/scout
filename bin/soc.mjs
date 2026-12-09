@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // soc — the agent console. Reads the queue, records outcomes. Publishes NOTHING to any network:
 // sending happens elsewhere, and only for a draft row whose status is approved.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pool, q, one, close, root, dataDir } from '../lib/db.mjs';
@@ -180,15 +181,46 @@ const commands = {
     }
   },
 
-  // soc inbound --network linkedin --person id --text "..." --url ... [--reply-to interaction_id] [--ts ...]
+  // soc inbound --network linkedin --person id --text "..." --url ... [--id key] [--reply-to interaction_id] [--kind ...] [--ts ...] [--note ...]
+  //
+  // The reply-received report, and the one report of the three an add-on genuinely retries: a network
+  // read that saw the same reply twice, a crashed run resumed, an operator re-running the line by hand.
+  // The retry is a no-op instead of a second reply, by the convention `commands.sent` already follows
+  // for the out-interaction it writes:
+  //   * the default id is DETERMINISTIC — a short sha256 digest over the report's own content (network,
+  //     ts, kind, person, url, reply-to, text), NUL-joined so two fields cannot run together — in place
+  //     of the random suffix it used to carry, which was the only nondeterministic write key in the non-test tree.
+  //   * `on conflict (id) do nothing`, so a report that already landed is reported, not refused. Before
+  //     this an add-on that passed its own --id got exit 1 and a duplicate-key error indistinguishable
+  //     from a real failure, and one that passed none silently stored a second copy of the same reply —
+  //     knowledge scout-2 calls `interactions` "every message in/out", one row per message.
+  // `inserted` says which of the two happened, so a retry concludes without parsing an error: exit 0
+  // either way, `inserted: false` meaning this report was already in.
+  //
+  // The default `ts` is UTC to the minute and is PART of the digest, so an unkeyed retry a minute later
+  // still mints a new id. That is deliberate: a time-free digest would collapse two genuinely different
+  // replies carrying the same text from the same person on the same post into one row, and Scout cannot
+  // tell a repeated report from a repeated message without a platform id — so the default is
+  // conservative in the direction that never loses a real reply. `--id` is the caller's own idempotency
+  // key and closes the window for good.
   async inbound() {
     const ts = flag('ts', new Date().toISOString().slice(0, 16).replace('T', ' '));
-    const id = flag('id', `${need(flag('network'), '--network').slice(0, 2)}-in-${ts.replace(/\D/g, '').slice(0, 12)}-${Math.floor(Math.random() * 900 + 100)}`);
-    await q(`insert into interactions (id, ts, network, direction, kind, person, post_url, in_reply_to, text, note)
-             values ($1,$2,$3,'in',$4,$5,$6,$7,$8,$9)`,
-      [id, ts, flag('network'), flag('kind', 'reply'), flag('person'), flag('url'), flag('reply-to'),
-       need(flag('text'), '--text'), flag('note')]);
-    out({ id });
+    const network = need(flag('network'), '--network');
+    const kind = flag('kind', 'reply');
+    const person = flag('person');
+    const url = flag('url');
+    const replyTo = flag('reply-to');
+    const text = need(flag('text'), '--text');
+    const note = flag('note');
+    const digest = createHash('sha256')
+      .update([network, ts, kind, person, url, replyTo, text].map(v => v ?? '').join('\0'))
+      .digest('hex').slice(0, 12);
+    const id = flag('id', `${network.slice(0, 2)}-in-${ts.replace(/\D/g, '').slice(0, 12)}-${digest}`);
+    const rows = await q(
+      `insert into interactions (id, ts, network, direction, kind, person, post_url, in_reply_to, text, note)
+             values ($1,$2,$3,'in',$4,$5,$6,$7,$8,$9) on conflict (id) do nothing returning id`,
+      [id, ts, network, kind, person, url, replyTo, text, note]);
+    out({ id, inserted: rows.length === 1 });
   },
 
   // soc question --id q-005 --asker person --question "..." --to-us true --topic "..." [--answer "..."]
@@ -235,7 +267,7 @@ const commands = {
   pace [--network <network>]   time of the last send and number of sends in the last 24 hours
   sent <id> --url <url> [--outcome ...]   approved only
   failed <id> --reason "..."    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out)
-  inbound --network --text [--person --url --reply-to --kind --ts]
+  inbound --network --text [--id --person --url --reply-to --kind --ts --note]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching"
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);
