@@ -2,18 +2,18 @@
 
 `web/index.html` is the parity reference (knowledge scout-2), and four of its
 six panes show content that lives in no `list_display` by default: the reply
-text and the person's name for «Ответы нам», the question and our answer for
-«Вопросы рынка», the headline and the message count for «Люди», the headline
-and the pain for «Лиды». Without those columns an operator who drops the Node
+text and the person's name for "Replies to us", the question and our answer for
+"Market questions", the headline and the message count for "People", the headline
+and the pain for "Leads". Without those columns an operator who drops the Node
 reader opens one detail page per row to read a single reply, so the columns are
 the deliverable and these examples are what pins them.
 
 Reading a row is half of it. The parity reference also puts six anchors in
 front of the operator, five of them on tables this admin owns — the person's
-profile in «Люди» and «Лиды», the question's source in «Вопросы рынка», the
-thread for «Ответы нам», the publication in «Ушло» — and `ClickThroughTest`
-is what pins those. (The sixth, the drafts pane's «куда», is served by
-`/queue/`.) `LedgerPaneTest` carried the claim that «Ушло» "already matched
+profile in "People" and "Leads", the question's source in "Market questions", the
+thread for "Replies to us", the publication in "Sent" — and `ClickThroughTest`
+is what pins those. (The sixth, the drafts pane's "where to", is served by
+`/queue/`.) `LedgerPaneTest` carried the claim that "Sent" "already matched
 the ledger pane column for column"; it matched the four *values*, and the
 pane's topic is a link while a `TextField` column renders as text, so that
 claim is corrected here rather than inherited.
@@ -22,7 +22,7 @@ Two halves, for two kinds of claim:
 
   1. metadata, no database — the six `list_display` sets (the five this slice
      and its predecessor change, plus `Drafts`, which must not change),
-     `direction` first in the interactions filter, and a Russian header plus
+     `direction` first in the interactions filter, and an English header plus
      an ordering field on every new column. Read out of
      `admin.site._registry` in a probe subprocess, the precedent of
      `tests/test_drafts_admin_view_only.py`; `django.setup()` needs no
@@ -46,7 +46,7 @@ helpers check the row width first, because a cell is addressed by its
 `list_display` index plus the action-checkbox offset: against an admin that is
 missing the column, those offsets shift by one and an unchecked read silently
 asserts on a *neighbouring* cell, which is how a marker claim can pass without
-the column existing at all. The width check alone is not enough on «Ушло»,
+the column existing at all. The width check alone is not enough on "Sent",
 where the link column *replaced* a text column and the row is therefore just
 as wide as before, so the marker example reads the same column's live link
 first as its own positive control.
@@ -102,7 +102,7 @@ LIST_DISPLAY = {
         'id', 'person', 'person_profile_link', 'stage', 'person_headline', 'pain_preview',
         'next_step', 'created_at', 'updated_at',
     ],
-    # «Ушло»'s own anchor: `url_link` REPLACES the plain `url` column it used
+    # "Sent"'s own anchor: `url_link` REPLACES the plain `url` column it used
     # to carry, so the address the pane makes clickable is clickable here too.
     'Ledger': ['id', 'at', 'network', 'topic', 'url_link', 'outcome'],
     # Slice 1's listing, kept view-only by slice 2: unchanged.
@@ -113,7 +113,7 @@ LIST_DISPLAY = {
 
 # Every column these two slices add, per model, with the field each one must
 # sort by: the content previews and the resolved values first, then the five
-# anchors and the «спросил» fallback.
+# anchors and the "asked by" fallback.
 NEW_COLUMNS = {
     'Interactions': {
         'person_name': 'person_label',
@@ -155,7 +155,7 @@ MODEL_URLS = {
 # that difference from here rather than assuming a checkbox everywhere.
 ACTION_CHECKBOX = {model: 0 if model == 'Drafts' else 1 for model in LIST_DISPLAY}
 
-CYRILLIC = set('абвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ')
+LATIN = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ')
 
 # --- fixture ---------------------------------------------------------------
 
@@ -163,31 +163,31 @@ PEOPLE = [
     # id, name, network, headline, profile
     (
         'li:anna',
-        'Анна Петрова',
+        'Anna Petrova',
         'linkedin',
-        'CTO в среднем продукте — живёт в согласованиях',
+        'CTO of a mid-size product, lives in approvals',
         # The one term in the fixture that appears only in a profile, so
         # searching for it proves the profile itself is searchable.
         'https://example.test/profile/anna-petrova',
     ),
     (
         'li:boris',
-        'Борис Смирнов',
+        'Boris Smirnov',
         'linkedin',
-        'инженер данных, пишет про пайплайны',
+        'data engineer, writes about pipelines',
         # A real profile, stored the way a person types one. `people.profile`
         # is free-text, so this is not a URL and must not become an `href`.
         'linkedin.com/in/boris',
     ),
     # No headline, no profile and no interaction: the "nothing stored" cells
     # and the zero.
-    ('x:vera', 'Вера Кузнецова', 'x', None, None),
+    ('x:vera', 'Vera Kuznetsova', 'x', None, None),
     # The two values the scheme check and the escaping exist for. Nothing
     # stops an operator pasting either into a free-text column.
-    ('li:script', 'Сергей Скриптов', 'linkedin', None, 'javascript:alert(1)'),
+    ('li:script', 'Sergey Scriptov', 'linkedin', None, 'javascript:alert(1)'),
     (
         'li:quoted',
-        'Кирилл Кавычкин',
+        'Kirill Quotes',
         'linkedin',
         None,
         'https://example.test/q"onmouseover="alert(1)',
@@ -205,22 +205,22 @@ QUOTED_PROFILE = PEOPLE[4][4]
 # free-form text with no foreign key, so the name must fall back to the id.
 GHOST = 'rd:ghost'
 
-REPLY_TEXT = 'Да, именно это и болит: согласование занимает дни.'
+REPLY_TEXT = 'Yes, that is exactly what hurts: approval takes days.'
 LONG_REPLY = (
-    'Длинный ответ, который заведомо не влезает в одну ячейку списка, потому что '
-    'в нём больше девяноста символов подряд и это ровно тот случай, который надо обрезать.'
+    'A long reply that obviously does not fit in one list cell, because '
+    'it has more than ninety characters in a row and this is exactly the case that has to be truncated.'
 )
-OUT_TEXT = 'наш комментарий под их постом'
-BORIS_TEXT = 'коротко: интересно, расскажи подробнее'
+OUT_TEXT = 'our comment under their post'
+BORIS_TEXT = 'short: interesting, tell me more'
 
-# «Ответы нам» renders «ветка» → `i.post_url`: the thread the reply sits in,
+# "Replies to us" renders "thread" → `i.post_url`: the thread the reply sits in,
 # which is where answering it happens.
 THREAD_URL = 'https://example.test/thread/anna'
 
 INTERACTIONS = [
     # id, direction, kind, person, text, post_url
     ('i-anna-in', 'in', 'reply', 'li:anna', REPLY_TEXT, THREAD_URL),
-    ('i-ghost-in', 'in', 'comment', GHOST, 'пишет кто-то, кого мы ещё не записали',
+    ('i-ghost-in', 'in', 'comment', GHOST, 'written by someone we have not recorded yet',
      'https://example.test/thread/ghost'),
     # No person and no thread: the two empty markers on one row.
     ('i-anon-in', 'in', 'reply', None, LONG_REPLY, None),
@@ -230,57 +230,57 @@ INTERACTIONS = [
 # Expected message count per person: `select count(*) ... where person = id`.
 EXPECTED_COUNTS = {'li:anna': 2, 'li:boris': 1, 'x:vera': 0}
 
-QUESTION_TEXT = 'Как считать окупаемость агентов, если они пишут код?'
-ANSWER_TEXT = 'Есть ledger и очередь утверждений — считаем по отправленному.'
-UNANSWERED_QUESTION = 'Кто отвечает, когда агент ошибается?'
+QUESTION_TEXT = 'How do you measure the payback of agents when they write code?'
+ANSWER_TEXT = 'There is a ledger and an approval queue; we count by what was sent.'
+UNANSWERED_QUESTION = 'Who is responsible when an agent makes a mistake?'
 
-ANONYMOUS_QUESTION = 'А кто это вообще спросил — мы не записали.'
+ANONYMOUS_QUESTION = 'And who even asked this? We did not record it.'
 # `questions.asker_role` is the free text the pane falls back to with
 # `q.asker_name || q.asker_role`.
-ANONYMOUS_ASKER_ROLE = 'основатель стартапа'
-UNATTRIBUTED_QUESTION = 'И этот — без человека и без роли.'
+ANONYMOUS_ASKER_ROLE = 'startup founder'
+UNATTRIBUTED_QUESTION = 'And this one has no person and no role.'
 
-# «Вопросы рынка» anchors the question itself to `q.url`.
+# "Market questions" anchors the question itself to `q.url`.
 QUESTION_URL = 'https://example.test/question/roi'
 
 QUESTIONS = [
     # id, asker, asker_role, to_us, question, answer, topic, url
     ('q-roi', 'li:anna', None, True, QUESTION_TEXT, ANSWER_TEXT, 'ROI', QUESTION_URL),
-    ('q-blame', 'li:boris', None, False, UNANSWERED_QUESTION, None, 'ответственность',
+    ('q-blame', 'li:boris', None, False, UNANSWERED_QUESTION, None, 'responsibility',
      'https://example.test/question/blame'),
     # No asker, but a role: `questions.asker` is nullable, so loading the
     # person with the question must keep the join a LEFT OUTER one and this
-    # row must still be on the page — with the role in «спросил», which is
-    # what the Node pane shows, and no link in «ссылка».
-    ('q-anon', None, ANONYMOUS_ASKER_ROLE, False, ANONYMOUS_QUESTION, None, 'без автора', None),
+    # row must still be on the page — with the role in "asked by", which is
+    # what the Node pane shows, and no link in "link".
+    ('q-anon', None, ANONYMOUS_ASKER_ROLE, False, ANONYMOUS_QUESTION, None, 'no author', None),
     # Neither: nothing is stored about who asked, so the column has nothing to
     # fall back to and the admin's own marker is the honest cell.
-    ('q-void', None, None, False, UNATTRIBUTED_QUESTION, None, 'без автора и роли', None),
+    ('q-void', None, None, False, UNATTRIBUTED_QUESTION, None, 'no author and no role', None),
 ]
 
-PAIN_TEXT = 'каждое согласование — это переписка на три дня'
+PAIN_TEXT = 'every approval is a three-day email thread'
 
 LEADS = [
     # person, stage, pain, next_step
-    ('li:anna', 'talking', PAIN_TEXT, 'прислать разбор очереди'),
-    ('x:vera', 'candidate', None, 'прокомментировать её пост'),
+    ('li:anna', 'talking', PAIN_TEXT, 'send a queue review'),
+    ('x:vera', 'candidate', None, 'comment on her post'),
 ]
 
-DRAFT_BODY = 'черновик для проверки, что drafts остались только для чтения'
+DRAFT_BODY = 'a draft to check that drafts stay read-only'
 # A second draft, addressed to someone: `drafts.target_person` is nullable, so
 # the fixture draft above shows the empty marker and this one shows the
 # person's own label — loading the person with the draft must leave both cells
 # exactly as they were.
-TARGETED_DRAFT_BODY = 'черновик с адресатом: ячейка показывает человека, а не его id'
+TARGETED_DRAFT_BODY = 'a draft with a recipient: the cell shows the person, not their id'
 TARGETED_DRAFT_PERSON = 'li:anna'
 
-# «Ушло» renders ledger rows, and it anchors each row's topic to `l.url`:
+# "Sent" renders ledger rows, and it anchors each row's topic to `l.url`:
 # `LedgerAdmin` matched that pane's four *values* before this slice, with the
 # address itself as escaped text. Two rows, so both the anchor and the missing
 # link are rendered rather than assumed.
-LEDGER = ('2026-11-19 12:00', 'linkedin', 'очередь утверждений', 'отклик: три комментария')
+LEDGER = ('2026-11-19 12:00', 'linkedin', 'approval queue', 'response: three comments')
 LEDGER_URL = 'https://example.test/post'
-LEDGER_NO_URL = ('2026-11-18 09:00', 'x', 'тред без ссылки', 'тишина')
+LEDGER_NO_URL = ('2026-11-18 09:00', 'x', 'thread without a link', 'silence')
 
 # How many rows the volume example adds per table: enough to fill the
 # changelist page, so a per-row query would be unmissable.
@@ -531,8 +531,8 @@ def _seed():
         database.sql(
             """insert into questions (id, date, network, asker, asker_role, to_us, question,
                                       context, yatfa_answer, topic, url, status)
-               values (%s, '2026-11-20', 'linkedin', %s, %s, %s, %s, 'контекст вопроса', %s,
-                       %s, %s, 'открыт')""",
+               values (%s, '2026-11-20', 'linkedin', %s, %s, %s, %s, 'question context', %s,
+                       %s, %s, 'open')""",
             (question_id, asker, asker_role, to_us, question, answer, topic, url),
         )
     for person, stage, pain, next_step in LEADS:
@@ -565,20 +565,20 @@ def _add_bulk_rows(volume):
     """
     database.sql(
         """insert into people (id, name, network, headline, first_seen)
-           select %s || ':' || g, 'Массовый ' || g, 'linkedin', 'заголовок ' || g, '2026-11-01'
+           select %s || ':' || g, 'Bulk ' || g, 'linkedin', 'headline ' || g, '2026-11-01'
            from generate_series(1, %s) g""",
         (BULK_PREFIX, volume),
     )
     database.sql(
         """insert into interactions (id, ts, network, direction, kind, person, text, draft_id)
            select %s || '-i:' || g, '2026-11-21 10:00', 'linkedin', 'in', 'reply',
-                  %s || ':' || g, 'массовый текст ' || g, %s
+                  %s || ':' || g, 'bulk text ' || g, %s
            from generate_series(1, %s) g""",
         (BULK_PREFIX, BULK_PREFIX, draft_id, volume),
     )
     database.sql(
         """insert into leads (person, stage, pain, next_step)
-           select %s || ':' || g, 'candidate', 'массовая боль ' || g, 'шаг'
+           select %s || ':' || g, 'candidate', 'bulk pain ' || g, 'step'
            from generate_series(1, %s) g""",
         (BULK_PREFIX, volume),
     )
@@ -587,7 +587,7 @@ def _add_bulk_rows(volume):
     database.sql(
         """insert into questions (id, date, network, asker, to_us, question, topic, status)
            select %s || '-q:' || g, '2026-11-21', 'linkedin', %s || ':' || g, false,
-                  'массовый вопрос ' || g, 'массовая тема', 'открыт'
+                  'bulk question ' || g, 'bulk topic', 'open'
            from generate_series(1, %s) g""",
         (BULK_PREFIX, BULK_PREFIX, volume),
     )
@@ -597,7 +597,7 @@ def _add_bulk_rows(volume):
     # values, which the table's CHECK constraints accept.
     database.sql(
         """insert into drafts (network, kind, status, target_person, body)
-           select 'linkedin', 'comment', 'waiting', %s || ':' || g, 'массовый черновик ' || g
+           select 'linkedin', 'comment', 'waiting', %s || ':' || g, 'bulk draft ' || g
            from generate_series(1, %s) g""",
         (BULK_PREFIX, volume),
     )
@@ -608,8 +608,8 @@ def _add_bulk_rows(volume):
     # after the fixture rows so `-at` puts them on the measured page.
     database.sql(
         """insert into ledger (at, network, topic, url, outcome)
-           select '2026-11-21 10:00', 'linkedin', %s || ': массовая тема ' || g,
-                  'https://example.test/post/' || g, 'отклик'
+           select '2026-11-21 10:00', 'linkedin', %s || ': bulk topic ' || g,
+                  'https://example.test/post/' || g, 'response'
            from generate_series(1, %s) g""",
         (BULK_PREFIX, volume),
     )
@@ -628,7 +628,7 @@ def _remove_bulk_rows():
     database.sql('delete from people where id like %s', (f'{BULK_PREFIX}:%',))
     # The ledger rows name no person, so this one is unordered with respect to
     # the rest — it has to happen all the same, because 120 rows dated after
-    # the fixture would otherwise displace «Ушло»'s own rows off page 1.
+    # the fixture would otherwise displace "Sent"'s own rows off page 1.
     database.sql('delete from ledger where topic like %s', (f'{BULK_PREFIX}:%',))
 
 
@@ -660,14 +660,14 @@ class AdminListingTest(unittest.TestCase):
                 with self.subTest(model=model, column=column):
                     self.assertIn(column, self.admins[model]['columns'])
 
-    def test_each_new_column_carries_a_russian_header_and_sorts_by_a_field(self):
+    def test_each_new_column_carries_an_english_header_and_sorts_by_a_field(self):
         for model, columns in NEW_COLUMNS.items():
             for column, ordering in columns.items():
                 with self.subTest(model=model, column=column):
                     declared = self.admins[model]['columns'][column]
                     self.assertTrue(
-                        CYRILLIC.intersection(declared['description'] or ''),
-                        f'{model}.{column} must carry a Russian header, got '
+                        LATIN.intersection(declared['description'] or ''),
+                        f'{model}.{column} must carry an English header, got '
                         f'{declared["description"]!r}',
                     )
                     self.assertEqual(
@@ -677,7 +677,7 @@ class AdminListingTest(unittest.TestCase):
                     )
 
     def test_the_direction_filter_comes_first_on_interactions(self):
-        # «Ответы нам» is `direction = 'in'`: one click, not a default view.
+        # "Replies to us" is `direction = 'in'`: one click, not a default view.
         self.assertEqual(
             self.admins['Interactions']['list_filter'],
             ['direction', 'network', 'kind'],
@@ -752,7 +752,7 @@ class ChangelistTestCase(unittest.TestCase):
 
 
 class InboundPaneTest(ChangelistTestCase):
-    """«Ответы нам»: the reply text and who wrote it, in the changelist."""
+    """Replies to us": the reply text and who wrote it, in the changelist."""
 
     def setUp(self):
         super().setUp()
@@ -762,7 +762,7 @@ class InboundPaneTest(ChangelistTestCase):
         row = self.row_with(self.page, 'Interactions', 'id', 'i-anna-in')
         self.assertEqual(
             self.cell('Interactions', row, 'person_name'),
-            'Анна Петрова',
+            'Anna Petrova',
             'the reply must say who wrote it, not which id wrote it',
         )
         self.assertEqual(
@@ -773,8 +773,8 @@ class InboundPaneTest(ChangelistTestCase):
 
     def test_the_person_shown_is_the_resolved_name_rather_than_the_stored_id(self):
         names = {self.cell('Interactions', r, 'person_name') for r in self.page['rows']}
-        self.assertIn('Анна Петрова', names)
-        self.assertIn('Борис Смирнов', names)
+        self.assertIn('Anna Petrova', names)
+        self.assertIn('Boris Smirnov', names)
         self.assertNotIn('li:anna', names, 'the raw id must not be shown for a known person')
 
     def test_an_id_with_no_people_row_falls_back_to_the_stored_id(self):
@@ -796,14 +796,14 @@ class InboundPaneTest(ChangelistTestCase):
     def test_the_direction_filter_narrows_the_list_to_the_replies_to_us(self):
         inbound = self.changelist('Interactions', '?direction=in')
         directions = {self.cell('Interactions', r, 'direction') for r in inbound['rows']}
-        self.assertEqual(directions, {'нам'}, 'one click must leave only the inbound replies')
+        self.assertEqual(directions, {'to us'}, 'one click must leave only the inbound replies')
         self.assertEqual(len(inbound['rows']), 4)
         texts = {self.cell('Interactions', r, 'text_preview') for r in inbound['rows']}
         self.assertNotIn(OUT_TEXT, texts, 'our own comment is not an answer to us')
 
 
 class QuestionsPaneTest(ChangelistTestCase):
-    """«Вопросы рынка»: the question and what we have to say about it."""
+    """Market questions": the question and what we have to say about it."""
 
     def setUp(self):
         super().setUp()
@@ -827,7 +827,7 @@ class QuestionsPaneTest(ChangelistTestCase):
         # Loading the person with the question moves no content: the column
         # still renders the person's own label.
         asked = self.row_with(self.page, 'Questions', 'id', 'q-roi')
-        self.assertEqual(self.cell('Questions', asked, 'asker_or_role'), 'Анна Петрова (linkedin)')
+        self.assertEqual(self.cell('Questions', asked, 'asker_or_role'), 'Anna Petrova (linkedin)')
 
     def test_a_question_with_no_asker_falls_back_to_the_stored_role(self):
         # `q.asker_name || q.asker_role` on the Node pane: a question asked by
@@ -857,7 +857,7 @@ class QuestionsPaneTest(ChangelistTestCase):
 
 
 class PeoplePaneTest(ChangelistTestCase):
-    """«Люди»: the headline and the message count the Node pane calls `n`."""
+    """People": the headline and the message count the Node pane calls `n`."""
 
     def setUp(self):
         super().setUp()
@@ -906,25 +906,25 @@ class PeoplePaneTest(ChangelistTestCase):
 
 
 class LeadsPaneTest(ChangelistTestCase):
-    """«Лиды»: who they are and the pain in their own words."""
+    """Leads": who they are and the pain in their own words."""
 
     def setUp(self):
         super().setUp()
         self.page = self.changelist('Leads')
 
     def test_the_headline_and_the_pain_are_cells_of_the_leads_changelist(self):
-        row = self.row_with(self.page, 'Leads', 'person', 'Анна Петрова (linkedin)')
+        row = self.row_with(self.page, 'Leads', 'person', 'Anna Petrova (linkedin)')
         self.assertEqual(self.cell('Leads', row, 'person_headline'), ANNA_HEADLINE)
         self.assertEqual(self.cell('Leads', row, 'pain_preview'), PAIN_TEXT)
 
     def test_a_lead_with_no_pain_and_no_headline_shows_the_empty_marker(self):
-        row = self.row_with(self.page, 'Leads', 'person', 'Вера Кузнецова (x)')
+        row = self.row_with(self.page, 'Leads', 'person', 'Vera Kuznetsova (x)')
         self.assertEqual(self.cell('Leads', row, 'person_headline'), '-')
         self.assertEqual(self.cell('Leads', row, 'pain_preview'), '-')
 
 
 class LedgerPaneTest(ChangelistTestCase):
-    """«Ушло»: the pane's four values, beside the topic's link in `url_link`."""
+    """Sent": the pane's four values, beside the topic's link in `url_link`."""
 
     def test_the_ledger_changelist_still_shows_the_four_columns_the_pane_shows(self):
         page = self.changelist('Ledger')
@@ -936,7 +936,7 @@ class LedgerPaneTest(ChangelistTestCase):
 
 
 class DraftsPaneTest(ChangelistTestCase):
-    """«Ждёт тебя» lives at `/queue/`: this listing is for inspection only."""
+    """Waiting on you" lives at `/queue/`: this listing is for inspection only."""
 
     def test_the_target_person_is_the_person_or_the_empty_marker(self):
         # Loading the person with the draft moves no content: the column still
@@ -945,7 +945,7 @@ class DraftsPaneTest(ChangelistTestCase):
         page = self.changelist('Drafts')
         addressed = self.row_with(page, 'Drafts', 'id', str(targeted_draft_id))
         self.assertEqual(
-            self.cell('Drafts', addressed, 'target_person'), 'Анна Петрова (linkedin)'
+            self.cell('Drafts', addressed, 'target_person'), 'Anna Petrova (linkedin)'
         )
         unaddressed = self.row_with(page, 'Drafts', 'id', str(draft_id))
         self.assertEqual(self.cell('Drafts', unaddressed, 'target_person'), '-')
@@ -955,10 +955,10 @@ class DraftsPaneTest(ChangelistTestCase):
 # tables this admin owns: the model, the column that carries the link, the row
 # to read it from (a column and the value that identifies that row), and the
 # URL the anchor must open. The parity reference's sixth `href` is the drafts
-# pane's «куда», which `/queue/` already serves.
+# pane's "where to", which `/queue/` already serves.
 ANCHORS = [
     ('People', 'profile_link', ('id', 'li:anna'), ANNA_PROFILE),
-    ('Leads', 'person_profile_link', ('person', 'Анна Петрова (linkedin)'), ANNA_PROFILE),
+    ('Leads', 'person_profile_link', ('person', 'Anna Petrova (linkedin)'), ANNA_PROFILE),
     ('Questions', 'url_link', ('id', 'q-roi'), QUESTION_URL),
     ('Interactions', 'post_url_link', ('id', 'i-anna-in'), THREAD_URL),
     ('Ledger', 'url_link', ('at', LEDGER[0]), LEDGER_URL),
@@ -967,7 +967,7 @@ ANCHORS = [
 # The same five columns, on a row with nothing stored in them.
 MISSING_URL_ROWS = [
     ('People', 'profile_link', ('id', 'x:vera')),
-    ('Leads', 'person_profile_link', ('person', 'Вера Кузнецова (x)')),
+    ('Leads', 'person_profile_link', ('person', 'Vera Kuznetsova (x)')),
     ('Questions', 'url_link', ('id', 'q-anon')),
     ('Interactions', 'post_url_link', ('id', 'i-anon-in')),
     ('Ledger', 'url_link', ('at', LEDGER_NO_URL[0])),
@@ -1051,7 +1051,7 @@ class ClickThroughTest(ChangelistTestCase):
                 )
 
     def test_each_anchor_opens_in_a_new_tab_without_handing_over_the_window(self):
-        # The shape `/queue/`'s own template already uses for «куда».
+        # The shape `/queue/`'s own template already uses for "where to".
         for model, column, locator, _url in ANCHORS:
             with self.subTest(model=model, column=column):
                 markup = self.markup_of(model, column, locator)
@@ -1116,7 +1116,7 @@ class ClickThroughTest(ChangelistTestCase):
             'an embedded quote must not be able to open an event handler',
         )
         row = self.text_row('People', 'id', 'li:quoted')
-        self.assertEqual(self.cell('People', row, 'profile_link'), 'профиль')
+        self.assertEqual(self.cell('People', row, 'profile_link'), 'profile')
 
 
 class SortableColumnsTest(ChangelistTestCase):
@@ -1136,8 +1136,8 @@ class SortableColumnsTest(ChangelistTestCase):
                         f'sorting {model} by {column} must not break the page',
                     )
                     self.assertTrue(
-                        CYRILLIC.intersection(header['label']),
-                        f'{model}.{column} header is not Russian: {header["label"]!r}',
+                        LATIN.intersection(header['label']),
+                        f'{model}.{column} header is not English: {header["label"]!r}',
                     )
 
 

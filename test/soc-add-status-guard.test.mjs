@@ -8,9 +8,9 @@
 // `soc add … --status approved` minted an approved draft outright, and `soc sent`'s own
 // guard is provenance-blind (`d.status !== 'approved'`): the phantom row passed it and
 // got a ledger row plus an interactions out-row — a recorded send that Roman never
-// approved, while the web «Отправляй» button is the documented sole entry to approved.
+// approved, while the web "Approve" button is the documented sole entry to approved.
 // `--status sent` was worse in the other direction: it fabricated send history (a row in
-// the «Ушло» feed with sent_at NULL, no sent_url, no ledger row) that `soc sent` then
+// the "sent" feed with sent_at NULL, no sent_url, no ledger row) that `soc sent` then
 // refuses to complete, because it is no longer approved.
 //
 // Nothing in the database enforces this: drafts.status is a plain CHECK over the five
@@ -20,7 +20,7 @@
 // drafts, so this guard is the only enforcement point for the path and is pinned here.
 //
 // draft stays legal on purpose: schema.sql names it a real creation status
-// («draft -> агент ещё пишет»), so the guard constrains the flag rather than removing it.
+// ("draft -> the agent is still writing"), so the guard constrains the flag rather than removing it.
 //
 // Runner — built-in node:test, no extra dependencies (the convention of
 // test/soc-cli.test.mjs, test/soc-revise-guard.test.mjs and test/lead-cli.test.mjs).
@@ -48,7 +48,7 @@ const socPath = path.join(repoRoot, 'bin', 'soc.mjs');
 // The statuses a draft must not be created in: the two that bypass or fabricate the send
 // record, the third terminal one, plus values that probe the check itself — the guard
 // compares the raw string, so a differently-cased legal value is not a legal value.
-const REFUSED = ['approved', 'sent', 'skipped', 'выдумка', 'Approved', 'WAITING', ''];
+const REFUSED = ['approved', 'sent', 'skipped', 'bogus', 'Approved', 'WAITING', ''];
 
 // --- discoverability and the refusal: no database ---------------------------
 
@@ -79,12 +79,12 @@ test('the usage comment above commands.add names the statuses too, so the source
 for (const status of REFUSED) {
   const shown = status === '' ? '(empty)' : status;
   test(`add --status ${shown} is refused with the value on stderr and exits 3 without reaching the database`, () => {
-    const r = socDummy('add', '--network', 'linkedin', '--kind', 'comment', '--body', 'проба', '--status', status);
+    const r = socDummy('add', '--network', 'linkedin', '--kind', 'comment', '--body', 'probe', '--status', status);
     assert.equal(r.status, 3, `a refused add must exit 3, got ${r.status}:\n${r.stdout}${r.stderr}`);
     assert.equal(r.stdout.toString(), '', 'a refusal prints nothing on stdout');
     assert.equal(
       r.stderr.toString(),
-      `статус «${status}» нельзя задать при создании — черновик создаётся в draft или waiting\n`,
+      `status "${status}" cannot be set on creation: a draft is created as draft or waiting\n`,
       'the refusal should name the status the operator typed');
   });
 }
@@ -92,16 +92,16 @@ for (const status of REFUSED) {
 test('the status guard runs before the --body guard, so a bad status is refused even with nothing to insert', () => {
   const r = socDummy('add', '--network', 'linkedin', '--kind', 'comment', '--status', 'approved');
   assert.equal(r.status, 3, 'the status refusal (exit 3) should win over the usage refusal (exit 2)');
-  assert.match(r.stderr.toString(), /нельзя задать при создании/);
+  assert.match(r.stderr.toString(), /cannot be set on creation/);
 });
 
 test('a trailing --status with no value is refused rather than falling back to waiting', () => {
   // makeFlag in lib/cli.mjs returns undefined (not the default) when --name is the last
   // token; the guard must refuse that rather than silently create a waiting draft.
-  const r = socDummy('add', '--network', 'linkedin', '--kind', 'comment', '--body', 'проба', '--status');
+  const r = socDummy('add', '--network', 'linkedin', '--kind', 'comment', '--body', 'probe', '--status');
   assert.equal(r.status, 3, `a valueless --status must be refused, got ${r.status}:\n${r.stdout}${r.stderr}`);
   assert.equal(r.stdout.toString(), '');
-  assert.match(r.stderr.toString(), /нельзя задать при создании/);
+  assert.match(r.stderr.toString(), /cannot be set on creation/);
 });
 
 // --- what gets stored, and what a refusal leaves behind: real Postgres -----
@@ -190,7 +190,7 @@ const dbNeeded = 'no live local Postgres (set TEST_DATABASE_URL) — row checks 
 
 test('add without --status stores the draft as waiting, exactly as before the guard', { timeout: 60_000 }, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
-  const r = await soc(['add', '--network', 'linkedin', '--kind', 'comment', '--body', 'без флага']);
+  const r = await soc(['add', '--network', 'linkedin', '--kind', 'comment', '--body', 'no flag']);
   assert.equal(r.code, 0, `soc add failed:\n${r.output}`);
   const created = JSON.parse(r.stdout);
   assert.equal(created.status, 'waiting');
@@ -201,7 +201,7 @@ test('add without --status stores the draft as waiting, exactly as before the gu
 
 test('add --status draft stores the draft as draft, so the agent can still compose one', { timeout: 60_000 }, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
-  const r = await soc(['add', '--network', 'x', '--kind', 'post', '--body', 'ещё пишется', '--status', 'draft']);
+  const r = await soc(['add', '--network', 'x', '--kind', 'post', '--body', 'still writing', '--status', 'draft']);
   assert.equal(r.code, 0, `soc add failed:\n${r.output}`);
   const created = JSON.parse(r.stdout);
   assert.equal(created.status, 'draft');
@@ -215,7 +215,7 @@ test('every refused --status writes no row at all', { timeout: 60_000 }, async t
   const before = await draftCount();
 
   for (const status of REFUSED) {
-    const r = await soc(['add', '--network', 'linkedin', '--kind', 'comment', '--body', `проба ${status}`, '--status', status]);
+    const r = await soc(['add', '--network', 'linkedin', '--kind', 'comment', '--body', `probe ${status}`, '--status', status]);
     assert.equal(r.code, 3, `add --status «${status}» must exit 3, got ${r.code}:\n${r.output}`);
   }
 

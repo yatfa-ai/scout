@@ -1,10 +1,10 @@
-"""The queue card's «куда»: an `href` only when `target_url` really is one.
+"""The queue card's «target»: an `href` only when `target_url` really is one.
 
 `drafts.target_url` is the column that answers "where does this comment go",
 and `schema.sql` declares it free-form `text` with no CHECK. Nothing narrows it
 on the way in either, and the project's own backup shows what it actually
 holds: three of its eleven drafts store a note such as
-`(ссылку достану при отправке)` there. The card used to mint its anchor from
+`(will find the link when sending)` there. The card used to mint its anchor from
 whatever was stored, so prose became a link that resolves inside the app and
 404s the operator away from the queue, and a `javascript:` value became a live
 `href` on the page whose forms carry the approval CSRF token.
@@ -88,7 +88,7 @@ SHAPES = {
     ),
     # Refused. The first is the value three of the eleven drafts in the
     # project's own backup actually store.
-    'prose': ('(ссылку достану при отправке через поиск)', None),
+    'prose': ('(will find the link via search when sending)', None),
     'script': ('javascript:alert(document.cookie)', None),
     'protocol_relative': ('//evil.example/steal', None),
     'mailto': ('mailto:roman@example.com', None),
@@ -105,7 +105,7 @@ TEXT_FALLBACK_KEYS = ('prose', 'script', 'protocol_relative', 'mailto', 'bare_ho
 
 # --- page extraction -------------------------------------------------------
 
-# One `<article class="card">` per draft; the meta row is where «куда» lives,
+# One `<article class="card">` per draft; the meta row is where «target» lives,
 # and the hidden id input is how a card is tied to its draft.
 CARD = re.compile(r'<article class="card.*?</article>', re.S)
 META = re.compile(r'<div class="meta">(.*?)</div>', re.S)
@@ -236,7 +236,7 @@ def _seed():
 
 def _body_for(key):
     """A unique body per card, so a card can be read back to its URL shape."""
-    return f'черновик для проверки ссылки: {key}'
+    return f'draft for link check: {key}'
 
 
 def _drafts():
@@ -291,7 +291,7 @@ class QueueCardLinkTestCase(unittest.TestCase):
         return self.cards()[key]
 
     def meta_of(self, key):
-        """The card's `.meta` row — where «куда» sits — as markup."""
+        """The card's `.meta` row — where «target» sits — as markup."""
         found = META.findall(self.card(key))
         self.assertEqual(len(found), 1, f'the {key} card must carry one meta row')
         return found[0]
@@ -311,7 +311,7 @@ class QueueCardLinkTest(QueueCardLinkTestCase):
             [SHAPES['http'][1]],
             'the card for a plain http target must carry exactly its own link',
         )
-        self.assertIn('куда', self.meta_of('http'))
+        self.assertIn('target', self.meta_of('http'))
 
     def test_only_an_http_or_https_target_url_becomes_an_href(self):
         for key, (stored, expected) in SHAPES.items():
@@ -336,7 +336,7 @@ class QueueCardLinkTest(QueueCardLinkTestCase):
 
     def test_no_href_on_the_page_carries_a_scheme_the_rule_refuses(self):
         # The page's own links are the nav's `{% url %}` paths plus the cards'
-        # «куда»: a relative path or one of the two accepted schemes, and
+        # «target»: a relative path or one of the two accepted schemes, and
         # nothing else. `javascript:` is named explicitly because it is the
         # one shape that is live rather than merely wrong.
         for href in self.hrefs_in(self.page()):
@@ -353,15 +353,15 @@ class QueueCardLinkTest(QueueCardLinkTestCase):
             with self.subTest(shape=key):
                 meta = self.meta_of(key)
                 self.assertIn(f'href="{SHAPES[key][1]}" target="_blank" rel="noopener"', meta)
-                self.assertIn('>куда</a>', meta)
+                self.assertIn('>target</a>', meta)
 
     def test_a_refused_value_is_shown_as_text_on_the_card_in_full(self):
-        # The approver still needs the note: «куда» is gone, the text is not.
+        # The approver still needs the note: «target» is gone, the text is not.
         # Asserted as the card's own text node rather than as "somewhere in the
         # markup" — on the unchecked page the value sits in the `href`, which
         # is exactly the shape this must not accept as "readable". In full,
         # unlike the admin's truncated cell: the card is a reading surface and
-        # `(ссылку достану при отправке)` is information, not noise.
+        # `(will find the link when sending)` is information, not noise.
         for key in TEXT_FALLBACK_KEYS:
             with self.subTest(shape=key):
                 stored = html.escape(SHAPES[key][0], quote=False)
@@ -384,7 +384,7 @@ class QueueCardLinkTest(QueueCardLinkTestCase):
     def test_nothing_is_rendered_for_a_draft_with_no_target_url(self):
         meta = self.meta_of('empty')
         self.assertEqual(self.hrefs_in(meta), [])
-        self.assertNotIn('куда', meta)
+        self.assertNotIn('target', meta)
         self.assertNotIn('None', meta, 'a NULL target_url must not print as "None"')
 
     def test_an_embedded_quote_cannot_open_an_event_handler(self):
@@ -395,7 +395,7 @@ class QueueCardLinkTest(QueueCardLinkTestCase):
         self.assertNotIn(
             'onmouseover="', markup, 'an embedded quote must not open an event handler'
         )
-        self.assertIn('>куда</a>', markup, 'and the value is still a link')
+        self.assertIn('>target</a>', markup, 'and the value is still a link')
 
 
 class QueueApprovalUnaffectedTest(QueueCardLinkTestCase):

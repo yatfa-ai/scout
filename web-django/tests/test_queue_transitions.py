@@ -51,23 +51,23 @@ DRAFT_COLUMNS = 'id, network, kind, status, body, approved_at, sent_at, sent_url
 
 OPERATOR = 'queue-tests-operator'
 
-NEW_BODY = 'переписанный оператором текст'
-SKIP_REASON = 'не сейчас — тон не тот'
+NEW_BODY = 'text rewritten by the operator'
+SKIP_REASON = 'not now — wrong tone'
 SENT_URL = 'https://linkedin.example/posts/sent-one'
 
 # One draft per status, plus a second `waiting` one: the sibling a mass update
 # would sweep along. The `waiting` row carries every optional field the page
 # renders, so the rendering example has something to find.
 FIXTURE = [
-    ('waiting', 'ожидает утверждения', 'Анна, CTO — про очередь утверждения'),
-    ('waiting', 'второй, ждёт своей очереди', 'Борис, инженер — второй черновик'),
-    ('draft', 'ещё пишется', 'черновик в работе'),
-    ('approved', 'утверждено оператором', 'Вера, основатель — утверждённый текст'),
-    ('skipped', 'отклонено ранее', 'Галина — отклонённый текст'),
-    ('sent', 'уже отправлено', 'Дмитрий — отправленный текст'),
+    ('waiting', 'awaiting approval', 'Anna, CTO — about the approval queue'),
+    ('waiting', 'second, waiting its turn', 'Boris, engineer — second draft'),
+    ('draft', 'still being written', 'draft in progress'),
+    ('approved', 'approved by operator', 'Vera, founder — approved text'),
+    ('skipped', 'rejected earlier', 'Galina — rejected text'),
+    ('sent', 'already sent', 'Dmitry — sent text'),
 ]
-FACTS = 'ссылка на код: lib/db.mjs'
-QUESTION = 'тон нормальный?'
+FACTS = 'link to code: lib/db.mjs'
+QUESTION = 'is the tone ok?'
 TARGET_URL = 'https://linkedin.example/posts/target-one'
 
 # Probes that only touch the ORM: `django.setup()` loads the models, and the
@@ -226,7 +226,7 @@ def _seed():
                 TARGET_URL if status == 'waiting' else None,
                 FACTS if status == 'waiting' else None,
                 QUESTION if status == 'waiting' else None,
-                'прошлая причина' if status == 'skipped' else None,
+                'previous reason' if status == 'skipped' else None,
             ),
         )[0]
         # The second `waiting` row is the sibling; the first keeps the name.
@@ -489,13 +489,13 @@ class QueuePageTest(QueueTransitionTestCase):
         for key in ('waiting', 'sibling', 'approved'):
             with self.subTest(draft=key):
                 self.assertIn(self.row(ids[key])['body'], self.html)
-        self.assertIn('Анна, CTO — про очередь утверждения', self.html, 'target_note is shown')
+        self.assertIn('Anna, CTO — about the approval queue', self.html, 'target_note is shown')
         self.assertIn(FACTS, self.html, 'the facts block is shown when present')
         self.assertIn(QUESTION, self.html, 'the question block is shown when present')
         self.assertIn(TARGET_URL, self.html, 'target_url is shown as a link')
-        self.assertIn('утверждено', self.html, 'an approved row carries its stamp')
+        self.assertIn('approved', self.html, 'an approved row carries its stamp')
         self.assertIn('LinkedIn', self.html, 'the network is shown')
-        self.assertIn('комментарий', self.html, 'the kind is shown')
+        self.assertIn('comment', self.html, 'the kind is shown')
 
     def test_no_draft_skipped_or_sent_row_appears(self):
         for status in ('draft', 'skipped', 'sent'):
@@ -503,13 +503,13 @@ class QueuePageTest(QueueTransitionTestCase):
                 self.assertNotIn(self.row(ids[status])['body'], self.html)
 
     def test_the_buttons_follow_the_status_of_the_card(self):
-        for label in ('Отправляй', 'Правка', 'Пропустить', 'Отозвать'):
+        for label in ('Approve', 'Edit', 'Skip', 'Return to waiting'):
             with self.subTest(label=label):
                 self.assertIn(label, self.html)
         # Two waiting drafts, each offering approve + edit + skip; one approved
         # draft offering unapprove.
-        self.assertEqual(self.html.count('Отправляй</button>'), 2)
-        self.assertEqual(self.html.count('Отозвать</button>'), 1)
+        self.assertEqual(self.html.count('Approve</button>'), 2)
+        self.assertEqual(self.html.count('Return to waiting</button>'), 1)
 
     def test_the_page_leaks_no_template_syntax(self):
         # A multi-line `{# ... #}` is not a Django comment and renders verbatim;
@@ -611,7 +611,7 @@ class QueueRoutesTest(QueueTransitionTestCase):
         self.assertEqual(result['status'], 302)
         self.assertEqual(self.row(ids['sent']), before, 'the refused approve changed no column')
         self.assertIn(
-            'ничего не изменилось (статус не тот)',
+            'nothing changed (wrong status)',
             result['html'],
             'a silent refusal would leave the operator pressing a dead button',
         )
@@ -622,7 +622,7 @@ class QueueRoutesTest(QueueTransitionTestCase):
         result = self.probe(POST_WRITE, PROBE_ROUTE='queue_approve', PROBE_ID='', PROBE_FOLLOW='1')
 
         self.assertEqual(result['status'], 302)
-        self.assertIn('ничего не изменилось (статус не тот)', result['html'])
+        self.assertIn('nothing changed (wrong status)', result['html'])
         self.assertEqual(_drafts(), before)
 
 

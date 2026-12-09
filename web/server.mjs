@@ -18,7 +18,7 @@ const readBody = req => new Promise((resolve, reject) => {
   let s = '';
   req.on('data', d => s += d);
   req.on('end', () => {
-    try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(new Error('тело запроса — не JSON')); }
+    try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(new Error('request body is not JSON')); }
   });
 });
 
@@ -54,9 +54,9 @@ http.createServer(async (req, res) => {
     const key = `${req.method} ${req.url.split('?')[0]}`;
     if (key === 'GET /') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(page); }
     const h = routes[key];
-    if (!h) return json(res, 404, { error: 'нет такого маршрута' });
+    if (!h) return json(res, 404, { error: 'no such route' });
     const result = await h(req.method === 'POST' ? await readBody(req) : {});
-    json(res, 200, result ?? { error: 'ничего не изменилось (статус не тот)' });
+    json(res, 200, result ?? { error: 'nothing changed (wrong status)' });
   } catch (e) {
     json(res, 500, { error: e.message });
   }

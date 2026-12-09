@@ -1,10 +1,10 @@
-// Пины HTTP-контракта web/server.mjs. Runner — встроенный node:test, ноль новых
-// зависимостей.
+// Pins the HTTP contract of web/server.mjs. Runner is the built-in node:test, zero new
+// dependencies.
 //
-// DB-free by design: сервер стартует как child process с фиктивным DATABASE_URL
-// на эфемерном порту, и любой маршрут, дошедший до Postgres, детерминированно
-// отвечает 500 JSON во всех трёх мирах — без базы, с базой без схемы и с целой
-// базой (pg отвергает не-integer bigint bind).
+// DB-free by design: the server starts as a child process with a dummy DATABASE_URL
+// on an ephemeral port, and any route that reaches Postgres deterministically
+// answers 500 JSON in all three worlds: no database, a database without the schema, and an intact
+// database (pg rejects a non-integer bigint bind).
 
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,13 +14,13 @@ import { fileURLToPath } from 'node:url';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.join(testDir, '..', 'web', 'server.mjs');
-const UNKNOWN_ROUTE_ENVELOPE = { error: 'нет такого маршрута' };
+const UNKNOWN_ROUTE_ENVELOPE = { error: 'no such route' };
 
 let child;
 let baseUrl;
 
-// Ждём строку загрузки «scout: http://127.0.0.1:<port>»; падаем, если процесс
-// умер раньше (например, EADDRINUSE) — тогда вызывающий код делает один повтор.
+// Wait for the startup line "scout: http://127.0.0.1:<port>"; fail if the process
+// died earlier (e.g. EADDRINUSE), in which case the caller retries once.
 function boot(port) {
   return new Promise((resolve, reject) => {
     const c = spawn(process.execPath, [serverPath], {
@@ -36,7 +36,7 @@ function boot(port) {
       reject(err);
     };
     const timer = setTimeout(
-      () => fail(new Error(`web/server.mjs не напечатал строку загрузки за 10с:\n${out}`)),
+      () => fail(new Error(`web/server.mjs did not print the startup line within 10s:\n${out}`)),
       10_000,
     );
     c.stdout.on('data', d => {
@@ -50,7 +50,7 @@ function boot(port) {
     });
     c.stderr.on('data', d => { out += d; });
     c.on('exit', (code, signal) =>
-      fail(new Error(`web/server.mjs завершился до строки загрузки (code=${code}, signal=${signal}):\n${out}`)));
+      fail(new Error(`web/server.mjs exited before the startup line (code=${code}, signal=${signal}):\n${out}`)));
   });
 }
 
@@ -63,7 +63,7 @@ before(async () => {
     } catch (e) {
       child = undefined;
       if (attempt === 2 || !String(e.message).includes('EADDRINUSE')) throw e;
-      port += 1; // один повтор при EADDRINUSE
+      port += 1; // one retry on EADDRINUSE
     }
   }
   baseUrl = `http://127.0.0.1:${port}`;
@@ -86,28 +86,28 @@ const request = async (method, urlPath, body) => {
 };
 const isJson = r => r.contentType.startsWith('application/json');
 
-test('GET / отвечает страницей интерфейса (200, text/html)', async () => {
+test('GET / serves the UI page (200, text/html)', async () => {
   const r = await request('GET', '/');
   assert.equal(r.status, 200);
   assert.ok(r.contentType.startsWith('text/html'), `content-type: ${r.contentType}`);
-  assert.ok(r.text.length > 0, 'страница не пуста');
+  assert.ok(r.text.length > 0, 'page is not empty');
 });
 
-test('неизвестный маршрут отвечает 404-конвертом { error: «нет такого маршрута» } с Cache-Control: no-store', async () => {
+test('an unknown route answers a 404 envelope { error: "no such route" } with Cache-Control: no-store', async () => {
   const r = await request('GET', '/definitely-not-a-route');
   assert.equal(r.status, 404);
   assert.ok(isJson(r), `content-type: ${r.contentType}`);
   assert.deepEqual(JSON.parse(r.text), UNKNOWN_ROUTE_ENVELOPE);
-  // no-store держит тексты черновиков и состояние утверждения вне промежуточных кэшей.
+  // no-store keeps draft texts and approval state out of intermediate caches.
   assert.equal(r.cacheControl, 'no-store');
 });
 
-// Поверхность паритета — ровно пять эндпоинтов API плюс GET / (инвариант 6, знание
-// scout-2), поэтому путь вне неё обязан отвечать 404-конвертом неизвестного маршрута.
-// /chart.png взят как путь-проба раздачи картинки: пин держит его вне маршрутной
-// таблицы, чтобы отдача файла (тем более из каталога за пределами репозитория) не
-// появилась молча и не разошлась с Django-версией v2.
-test('GET /chart.png не обслуживается: 404-конверт неизвестного маршрута, а не картинка', async () => {
+// The parity surface is exactly five API endpoints plus GET / (invariant 6, knowledge
+// scout-2), so a path outside it must answer the unknown-route 404 envelope.
+// /chart.png is a probe path for image serving: the pin keeps it out of the route
+// table so that file serving (let alone from a directory outside the repository) does not
+// appear silently and diverge from the Django v2 version.
+test('GET /chart.png is not served: the unknown-route 404 envelope, not an image', async () => {
   const r = await request('GET', '/chart.png');
   assert.equal(r.status, 404);
   assert.ok(isJson(r), `content-type: ${r.contentType}`);
@@ -115,7 +115,7 @@ test('GET /chart.png не обслуживается: 404-конверт неи�
   assert.ok(!r.contentType.startsWith('image/'), `content-type: ${r.contentType}`);
 });
 
-test('пять эндпоинтов API зарегистрированы: каждый отвечает JSON и никогда — 404-конвертом неизвестного маршрута', async () => {
+test('the five API endpoints are registered: each answers JSON and never the unknown-route 404 envelope', async () => {
   const probes = [
     ['GET', '/api/state', undefined],
     ['POST', '/api/approve', { id: 1 }],
@@ -126,20 +126,20 @@ test('пять эндпоинтов API зарегистрированы: каж
   for (const [method, url, body] of probes) {
     const r = await request(method, url, body);
     assert.ok(isJson(r), `${method} ${url}: content-type ${r.contentType}`);
-    assert.notEqual(r.status, 404, `${method} ${url}: попал в 404 неизвестного маршрута`);
+    assert.notEqual(r.status, 404, `${method} ${url}: hit the unknown-route 404`);
     assert.notDeepEqual(safeJson(r.text), UNKNOWN_ROUTE_ENVELOPE, `${method} ${url}`);
   }
 });
 
-test('падающий запрос возвращает 500-конверт JSON и не валит сервер', async () => {
-  // Валидный JSON с не-integer id: pg отвергает его детерминированно
-  // (без базы — ECONNREFUSED, с базой — invalid input syntax для bigint).
-  const r = await request('POST', '/api/approve', { id: 'не-число' });
+test('a failing request returns a 500 JSON envelope and does not crash the server', async () => {
+  // Valid JSON with a non-integer id: pg rejects it deterministically
+  // (no database: ECONNREFUSED; with a database: invalid input syntax for bigint).
+  const r = await request('POST', '/api/approve', { id: 'not-a-number' });
   assert.equal(r.status, 500);
   assert.ok(isJson(r), `content-type: ${r.contentType}`);
   const body = safeJson(r.text);
-  assert.ok(typeof body.error === 'string' && body.error.length > 0, `тело: ${r.text}`);
-  // Сервер пережил запрос: следующий запрос получает настоящий HTTP-ответ.
+  assert.ok(typeof body.error === 'string' && body.error.length > 0, `body: ${r.text}`);
+  // The server survived the request: the next request gets a real HTTP response.
   const next = await request('GET', '/definitely-not-a-route');
   assert.equal(next.status, 404);
   assert.deepEqual(JSON.parse(next.text), UNKNOWN_ROUTE_ENVELOPE);
@@ -149,16 +149,16 @@ function safeJson(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
-// Контракт разбора тела (readBody в web/server.mjs). Все четыре POST-маршрута
-// берут тело из одного readBody, поэтому пин идёт по всему набору, а не по
-// одному маршруту: ошибка разбора обязана ОТКЛОНИТЬ промис, чтобы её увидел
-// внешний catch маршрута, — иначе процесс либо падает, либо висит навсегда.
+// Body-parsing contract (readBody in web/server.mjs). All four POST routes
+// take their body from the same readBody, so the pin covers the whole set rather than
+// one route: a parse error must REJECT the promise so the route's outer catch
+// sees it; otherwise the process either crashes or hangs forever.
 const POST_ROUTES = ['/api/approve', '/api/unapprove', '/api/edit', '/api/skip'];
-const BODY_NOT_JSON_ENVELOPE = { error: 'тело запроса — не JSON' };
+const BODY_NOT_JSON_ENVELOPE = { error: 'request body is not JSON' };
 
-// Сырое тело: request() всегда отдаёт JSON.stringify, а здесь нужен именно не-JSON.
-// AbortSignal держит тест конечным: если readBody проглотит ошибку разбора, не
-// отклонив промис, ответ не придёт никогда — тогда падает тест, а не висит сьют.
+// Raw body: request() always sends JSON.stringify, but here non-JSON is exactly what is needed.
+// AbortSignal keeps the test finite: if readBody swallows the parse error without
+// rejecting the promise, no response ever arrives, and then the test fails instead of hanging the suite.
 const postRaw = async (urlPath, raw) => {
   const res = await fetch(`${baseUrl}${urlPath}`, {
     method: 'POST',
@@ -168,37 +168,37 @@ const postRaw = async (urlPath, raw) => {
   return { status: res.status, contentType: res.headers.get('content-type') || '', text: await res.text() };
 };
 
-test('каждый POST-маршрут на теле не-JSON отвечает 500-конвертом «тело запроса — не JSON» и не валит сервер', async () => {
+test('every POST route answers a non-JSON body with a 500 envelope "request body is not JSON" and does not crash the server', async () => {
   for (const urlPath of POST_ROUTES) {
-    for (const raw of ['garbage-not-json', '{"id":1,']) { // мусор и оборванный JSON
+    for (const raw of ['garbage-not-json', '{"id":1,']) { // garbage and truncated JSON
       const r = await postRaw(urlPath, raw);
-      assert.equal(r.status, 500, `${urlPath} (${raw}): статус`);
+      assert.equal(r.status, 500, `${urlPath} (${raw}): status`);
       assert.ok(isJson(r), `${urlPath} (${raw}): content-type ${r.contentType}`);
       assert.deepEqual(safeJson(r.text), BODY_NOT_JSON_ENVELOPE, `${urlPath} (${raw})`);
     }
   }
-  // Процесс пережил все восемь запросов: следующий запрос получает настоящий ответ.
-  assert.equal((await request('GET', '/')).status, 200, 'сервер должен продолжать отвечать');
+  // The process survived all eight requests: the next request gets a real response.
+  assert.equal((await request('GET', '/')).status, 200, 'the server must keep answering');
 });
 
-test('пустое тело проходит разбор как {}: ошибка приходит из базы, а не из readBody', async () => {
+test('an empty body parses as {}: the error comes from the database, not from readBody', async () => {
   const r = await postRaw('/api/approve', '');
   assert.equal(r.status, 500);
   assert.ok(isJson(r), `content-type: ${r.contentType}`);
-  // Маршруты деструктурируют { id } из результата readBody, поэтому пустое тело
-  // обязано разобраться в {} и дойти до запроса в базу — ошибка тогда не про разбор.
-  assert.notDeepEqual(safeJson(r.text), BODY_NOT_JSON_ENVELOPE, `тело: ${r.text}`);
+  // Routes destructure { id } from the readBody result, so an empty body
+  // must parse to {} and reach the database query; the error is then not about parsing.
+  assert.notDeepEqual(safeJson(r.text), BODY_NOT_JSON_ENVELOPE, `body: ${r.text}`);
 });
 
-test('валидный JSON сразу после тела не-JSON доходит до маршрута', async () => {
+test('valid JSON right after a non-JSON body reaches the route', async () => {
   assert.deepEqual(
     safeJson((await postRaw('/api/approve', 'garbage-not-json')).text),
     BODY_NOT_JSON_ENVELOPE,
-    'первый запрос должен быть отклонён разбором',
+    'the first request must be rejected by parsing',
   );
   const r = await request('POST', '/api/approve', { id: 1 });
   assert.equal(r.status, 500);
   assert.ok(isJson(r), `content-type: ${r.contentType}`);
-  // Прошёл readBody и упал уже на базе: разбор не «залип» после предыдущего тела.
-  assert.notDeepEqual(safeJson(r.text), BODY_NOT_JSON_ENVELOPE, `тело: ${r.text}`);
+  // Passed readBody and failed only at the database: parsing did not get stuck after the previous body.
+  assert.notDeepEqual(safeJson(r.text), BODY_NOT_JSON_ENVELOPE, `body: ${r.text}`);
 });

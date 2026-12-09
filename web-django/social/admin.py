@@ -8,20 +8,20 @@ custom UI, and it has one: `/queue/`. All six tables are registered here,
 The changelists carry the content the Node screen (`web/index.html`, the
 parity reference) puts in front of the operator, so each of its panes is
 readable here without opening a detail page: the reply text and the person's
-name for «Ответы нам», the question and our answer for «Вопросы рынка», the
-headline and the message count for «Люди», the headline and the pain for
-«Лиды». «Ушло» is `LedgerAdmin` and «Ждёт тебя» is the approval queue at
+name for 'Replies to us', the question and our answer for 'Market questions', the
+headline and the message count for 'People', the headline and the pain for
+'Leads'. 'Sent' is `LedgerAdmin` and 'Waiting on you' is the approval queue at
 `/queue/`.
 
 They also carry that screen's *click-through* (`_link`). The parity reference
 puts six anchors in front of the operator, and five of them belong to tables
-this admin owns: the person's profile in «Люди» and «Лиды», the question's
-source in «Вопросы рынка», the thread a reply sits in for «Ответы нам», and
-the publication in «Ушло». (The sixth, the drafts pane's «куда», is served by
+this admin owns: the person's profile in 'People' and 'Leads', the question's
+source in 'Market questions', the thread a reply sits in for 'Replies to us', and
+the publication in 'Sent'. (The sixth, the drafts pane's 'where to', is served by
 `/queue/`.) The lead funnel's whole action is "comment on their post, then
 connect with a note", so reaching the post or the profile must not cost a
 detail page — and a changelist renders a `TextField` as text, which is why
-`LedgerAdmin`'s plain `url` column was never clickable and why «Ушло» matched
+`LedgerAdmin`'s plain `url` column was never clickable and why 'Sent' matched
 that pane in its *values* rather than column for column.
 
 Long text is shown as one truncated line (`_preview`): a changelist cell is a
@@ -36,10 +36,10 @@ from django.utils.html import format_html
 from .links import web_href
 from .models import Drafts, Interactions, Leads, Ledger, People, Questions
 
-admin.site.site_header = 'Yatfa Scout — админка'
+admin.site.site_header = 'Yatfa Scout admin'
 admin.site.site_title = 'Yatfa Scout'
-admin.site.index_title = 'Данные социального присутствия'
-# «Открыть сайт» in the admin header, the one outbound link the admin offers.
+admin.site.index_title = 'Social presence data'
+# 'View site' in the admin header, the one outbound link the admin offers.
 # Unset, it defaults to `/`, which this project did not serve at all until the
 # root route landed beside this line — and even now `/` is only a redirect to
 # the queue, so pointing straight at the queue saves the hop and says where
@@ -80,7 +80,7 @@ def _link(url, label):
     "stored and clickable".
 
     Which values may become an `href` is `links.web_href`'s decision, not this
-    module's: the queue card's «куда» asks the same question about the same
+    module's: the queue card's 'where to' asks the same question about the same
     kind of free-form column, and the rule answering it twice is how the two
     surfaces drifted apart in the first place. That module's docstring carries
     the reason the check exists at all.
@@ -133,10 +133,10 @@ class EmptyTextIsNullAdmin(admin.ModelAdmin):
         in the backup, six have no segment; that filter returned six rows
         before an unedited save of one of them and five after — the saved
         person moved behind a second choice, `?segment=`, whose rendered label
-        is the empty string, an invisible link in the «сегмент» sidebar. An
-        operator filtering «сегмент: Пусто» to find the people still needing a
+        is the empty string, an invisible link in the 'segment' sidebar. An
+        operator filtering 'segment: Empty' to find the people still needing a
         segment silently stops seeing the ones they have already opened.
-      * Postgres sorts NULLs last and `''` first, so ascending by «сегмент»
+      * Postgres sorts NULLs last and `''` first, so ascending by 'segment'
         the saved row leads the changelist while the untouched ones sit at the
         bottom.
 
@@ -286,7 +286,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     ordering = ('-created_at',)
 
     def get_queryset(self, request):
-        """Annotate the message count the «Люди» pane shows as `n`.
+        """Annotate the message count the 'People' pane shows as `n`.
 
         `interactions.person` carries no foreign key in `schema.sql` (plain
         `text`), so there is no reverse relation to aggregate: this is the
@@ -311,21 +311,21 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
             )
         )
 
-    @admin.display(description='профиль', ordering='profile')
+    @admin.display(description='profile', ordering='profile')
     def profile_link(self, obj):
-        """«Люди» anchors the person's name to `p.profile`; this is that link.
+        """'People' anchors the person's name to `p.profile`; this is that link.
 
         A column of its own rather than the name turned into an anchor: the
         name stays a plain sortable cell, and the value is rendered once.
         `profile` is this row's own column, so the link costs no query.
         """
-        return _link(obj.profile, 'профиль')
+        return _link(obj.profile, 'profile')
 
-    @admin.display(description='заголовок', ordering='headline')
+    @admin.display(description='headline', ordering='headline')
     def headline_preview(self, obj):
         return _preview(obj.headline)
 
-    @admin.display(description='сообщений', ordering='interaction_total')
+    @admin.display(description='messages', ordering='interaction_total')
     def interaction_count(self, obj):
         return obj.interaction_total
 
@@ -380,7 +380,7 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'draft',
         'text_preview',
     )
-    # `direction` first: «Ответы нам» is `direction = 'in'`, so the pane the
+    # `direction` first: 'Replies to us' is `direction = 'in'`, so the pane the
     # Node screen gives its own tab is one click away here.
     list_filter = ('direction', 'network', 'kind')
     search_fields = ('id', 'person', 'text', 'post_url')
@@ -409,7 +409,7 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
             )
         )
 
-    @admin.display(description='человек', ordering='person_label')
+    @admin.display(description='person', ordering='person_label')
     def person_name(self, obj):
         """The `people` row's name, falling back to the stored id.
 
@@ -421,17 +421,17 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
             return obj.person
         return obj.person_label
 
-    @admin.display(description='ссылка', ordering='post_url')
+    @admin.display(description='link', ordering='post_url')
     def post_url_link(self, obj):
-        """«Ответы нам» renders «ветка» → `i.post_url`; this is that link.
+        """'Replies to us' renders 'thread' → `i.post_url`; this is that link.
 
         The pane's whole purpose is answering a reply, and answering it means
         opening the thread it sits in. `post_url` is this row's own column, so
         the link costs no query.
         """
-        return _link(obj.post_url, 'ссылка')
+        return _link(obj.post_url, 'link')
 
-    @admin.display(description='текст', ordering='text')
+    @admin.display(description='text', ordering='text')
     def text_preview(self, obj):
         return _preview(obj.text)
 
@@ -458,22 +458,22 @@ class QuestionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     list_select_related = ('asker',)
     ordering = ('-date',)
 
-    @admin.display(description='вопрос', ordering='question')
+    @admin.display(description='question', ordering='question')
     def question_preview(self, obj):
         return _preview(obj.question)
 
-    @admin.display(description='ссылка', ordering='url')
+    @admin.display(description='link', ordering='url')
     def url_link(self, obj):
-        """«Вопросы рынка» anchors the question to `q.url`; this is that link.
+        """'Market questions' anchors the question to `q.url`; this is that link.
 
         A column of its own rather than the question text turned into an
         anchor, for the same reason `PeopleAdmin.profile_link` is one: the
         question stays a plain sortable preview. `url` is this row's own
         column, so the link costs no query.
         """
-        return _link(obj.url, 'ссылка')
+        return _link(obj.url, 'link')
 
-    @admin.display(description='спросил', ordering='asker')
+    @admin.display(description='asked by', ordering='asker')
     def asker_or_role(self, obj):
         """The `people` row, falling back to the stored role.
 
@@ -493,7 +493,7 @@ class QuestionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
             return obj.asker
         return _preview(obj.asker_role)
 
-    @admin.display(description='наш ответ', ordering='yatfa_answer')
+    @admin.display(description='our answer', ordering='yatfa_answer')
     def answer_preview(self, obj):
         return _preview(obj.yatfa_answer)
 
@@ -501,7 +501,7 @@ class QuestionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
 @admin.register(Ledger)
 class LedgerAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     # `url_link` *replaces* the plain `url` column rather than sitting beside
-    # it: «Ушло» anchors the topic to `l.url`, and `Ledger.url` is a
+    # it: 'Sent' anchors the topic to `l.url`, and `Ledger.url` is a
     # `TextField`, so the column rendered the address as escaped text. The
     # accepted consequence is that the raw URL is no longer copyable out of a
     # changelist cell; it stays searchable below and on the detail page.
@@ -510,15 +510,15 @@ class LedgerAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     search_fields = ('topic', 'url', 'outcome')
     ordering = ('-at',)
 
-    @admin.display(description='ссылка', ordering='url')
+    @admin.display(description='link', ordering='url')
     def url_link(self, obj):
-        """The publication itself: «Ушло» anchors `l.topic` to `l.url`.
+        """The publication itself: 'Sent' anchors `l.topic` to `l.url`.
 
         `topic` is its own sortable column here, so the anchor is this cell
         rather than that one. `url` is this row's own column, so the link
         costs no query.
         """
-        return _link(obj.url, 'ссылка')
+        return _link(obj.url, 'link')
 
 
 @admin.register(Leads)
@@ -544,9 +544,9 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     # Stage is a filter and every column is sortable instead.
     ordering = ('-updated_at',)
 
-    @admin.display(description='профиль', ordering='person__profile')
+    @admin.display(description='profile', ordering='person__profile')
     def person_profile_link(self, obj):
-        """«Лиды» renders a «профиль» anchor → `l.profile`; this is that link.
+        """'Leads' renders a 'profile' anchor → `l.profile`; this is that link.
 
         The funnel's own action is "comment on their post, then connect with a
         note", and from this changelist the profile was three pages and a
@@ -556,15 +556,15 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         `list_select_related` already loads with the lead, so the link rides
         what is loaded rather than adding a fetch.
 
-        The lead's own `source_url` («где нашли») gets no anchor: the pane
+        The lead's own `source_url` ('found at') gets no anchor: the pane
         anchors the person's profile and nothing else.
         """
-        return _link(obj.person.profile, 'профиль')
+        return _link(obj.person.profile, 'profile')
 
-    @admin.display(description='заголовок', ordering='person__headline')
+    @admin.display(description='headline', ordering='person__headline')
     def person_headline(self, obj):
         return _preview(obj.person.headline)
 
-    @admin.display(description='боль', ordering='pain')
+    @admin.display(description='pain', ordering='pain')
     def pain_preview(self, obj):
         return _preview(obj.pain)

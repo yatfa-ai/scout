@@ -1,4 +1,4 @@
-"""The line endings «Правка» stores, pinned against a real database.
+"""The line endings «Edit» stores, pinned against a real database.
 
 `social/queue.edit` is the only write path to `drafts.body` in this app: the
 queue's `<textarea name="body">` is the one multi-line form input under
@@ -61,23 +61,23 @@ OPERATOR = 'queue-lf-tests-operator'
 # whitespace, so a `.strip()` added to the normaliser cannot be caught here —
 # that mutant is the whitespace control's job, and each mutant must be caught
 # by exactly one example set.
-THREAD_BODY = '1/ первый твит про очередь утверждения\n\n---\n\n2/ второй твит, с деталями'
+THREAD_BODY = '1/ first tweet about the approval queue\n\n---\n\n2/ second tweet, with details'
 
 # A single-line draft, used by the controls that do not need several lines.
-PLAIN_BODY = 'один абзац без переводов строк'
+PLAIN_BODY = 'one paragraph without line breaks'
 
-SKIP_REASON = 'не сейчас — тон не тот'
+SKIP_REASON = 'not now — wrong tone'
 SENT_URL = 'https://linkedin.example/posts/sent-one'
 
 FIXTURE = [
     ('thread', 'waiting', 'thread', THREAD_BODY),
     ('plain', 'waiting', 'comment', PLAIN_BODY),
-    ('sent', 'sent', 'comment', 'уже отправлено'),
+    ('sent', 'sent', 'comment', 'already sent'),
 ]
 
 # The textarea as the template renders it; sliced out of the page so the
 # unedited-save example submits what the operator was actually shown.
-TEXTAREA_OPEN = '<textarea name="body" aria-label="текст черновика">'
+TEXTAREA_OPEN = '<textarea name="body" aria-label="draft text">'
 TEXTAREA_CLOSE = '</textarea>'
 
 # The ORM probe: `django.setup()` loads the models, the transition is the only
@@ -179,7 +179,7 @@ def _seed():
             """insert into drafts (network, kind, status, body, target_note)
                values ('linkedin', %s, %s, %s, %s)
                returning id""",
-            (kind, status, body, f'черновик {key}'),
+            (kind, status, body, f'draft {key}'),
         )[0]
         ids[key] = row['id']
 
@@ -297,7 +297,7 @@ class CrlfPayloadIsNormalisedTest(QueueBodyLineEndingsTestCase):
         self.assertNotIn('\r', rendered, 'the page renders the body as stored, LF-only')
         # The one thing a browser adds, written in by hand: the form payload
         # rule rewrites every newline in a submitted textarea to CRLF, so this
-        # is an operator opening «Правка» and saving without typing anything.
+        # is an operator opening «Edit» and saving without typing anything.
         submitted = rendered.replace('\n', '\r\n')
         self.assertNotEqual(submitted, rendered, 'the fixture must carry the browser rule')
 
@@ -357,7 +357,7 @@ class NormalisationIsScopedTest(QueueBodyLineEndingsTestCase):
         # cannot carry a newline from a browser at all; a direct caller can
         # still pass one, and it is stored verbatim. Normalising it would be
         # scope this fix does not have.
-        reason = f'{SKIP_REASON}\r\nвторая строка'
+        reason = f'{SKIP_REASON}\r\nsecond line'
 
         result = self.apply(TRANSITION, 'skip', ids['plain'], reason)
 

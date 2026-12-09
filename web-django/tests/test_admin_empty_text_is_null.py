@@ -25,7 +25,7 @@ made it — `admin.utils.display_for_field` renders everything in
     and `segment` is in `PeopleAdmin.list_filter`. An unedited save moves the
     saved person out of that worklist and behind a second choice, `?segment=`,
     whose rendered label is the empty string — an invisible link in the
-    «сегмент» sidebar.
+    "segment" sidebar.
   * Postgres sorts NULLs last and `''` first, so the two halves land at
     opposite ends of an ascending sort.
 
@@ -48,7 +48,7 @@ Two halves, the convention of the sibling modules:
   2. rendered writes, against a scratch database built from `schema.sql` by
      `tests/_db.py` — the unedited save, the clearing arm, the whitespace-only
      arm, an ordinary edit, a required column left empty, the add form, and
-     the «сегмент» worklist the defect was measured on.
+     the "segment" worklist the defect was measured on.
 
 The write examples **submit what the page rendered** (`tests/_formfields.py`).
 A hand-built payload would be testing the test author's typing: the claim is
@@ -153,37 +153,37 @@ ANNA = 'li:anna'
 BORIS = 'li:boris'
 VERA = 'li:vera'
 
-ANNA_NAME = 'Анна Петрова'
+ANNA_NAME = 'Anna Petrova'
 ANNA_PROFILE = 'https://www.linkedin.com/in/anna-petrova'
-ANNA_HEADLINE = 'операционный директор'
+ANNA_HEADLINE = 'operations director'
 ANNA_FIRST_SEEN = '2026-10-01'
 
 # `segment` is the column the defect was measured on: two of the three people
-# have none, which is the «сегмент: Пусто» worklist.
+# have none, which is the "segment: Empty" worklist.
 BORIS_SEGMENT = 'ICP'
 WITHOUT_SEGMENT = (ANNA, VERA)
 
 I_ROW = 'li-20261023-01'
-I_TEXT = 'спасибо, разберём на следующей неделе'
+I_TEXT = 'thanks, we will look into it next week'
 I_POST_URL = 'https://www.linkedin.com/feed/update/urn:li:activity:1/'
 I_STATS = {'likes': 3}
 
 Q_ROW = 'q-003'
-Q_TEXT = 'как у вас устроено согласование постов?'
-Q_CONTEXT = 'спросили в комментариях под постом про очередь'
+Q_TEXT = 'how do you handle post approval?'
+Q_CONTEXT = 'asked in the comments under a post about the queue'
 Q_URL = 'https://www.linkedin.com/feed/update/urn:li:activity:2/'
-Q_TOPIC = 'процесс'
+Q_TOPIC = 'process'
 
-LEDGER_TOPIC = 'очередь согласований'
+LEDGER_TOPIC = 'approval queue'
 LEDGER_URL = 'https://www.linkedin.com/feed/update/urn:li:activity:3/'
 
 LEAD_SOURCE_URL = 'https://www.linkedin.com/feed/update/urn:li:activity:4/'
-LEAD_PAIN = 'каждое согласование — это переписка на три дня'
+LEAD_PAIN = 'every approval is a three-day email thread'
 
 # What an add form must be given before it will save at all. Every other field
 # comes off the page as it rendered, which is the point of the example.
 ADD_REQUIRED = {
-    'People': {'id': 'li:new-person', 'name': 'Новый человек', 'network': 'linkedin'},
+    'People': {'id': 'li:new-person', 'name': 'New person', 'network': 'linkedin'},
     'Interactions': {
         'id': 'li-20261126-09',
         'ts': '2026-11-26 10:00',
@@ -193,11 +193,11 @@ ADD_REQUIRED = {
     },
     'Questions': {
         'id': 'q-900',
-        'date': '26.11.2026',
+        'date': '2026-11-26',
         'network': 'linkedin',
-        'question': 'кто отвечает за тон голоса в ответах?',
+        'question': 'who owns the tone of voice in replies?',
     },
-    'Ledger': {'at': '2026-11-26 09:00', 'network': 'linkedin', 'topic': 'новая запись'},
+    'Ledger': {'at': '2026-11-26 09:00', 'network': 'linkedin', 'topic': 'new entry'},
     # `leads_person_uniq` is one lead per person, so the new lead names the
     # person who has none.
     'Leads': {'person': VERA},
@@ -208,7 +208,7 @@ ADDED_ROW_LOOKUP = {
     'People': ('people', 'id', 'li:new-person'),
     'Interactions': ('interactions', 'id', 'li-20261126-09'),
     'Questions': ('questions', 'id', 'q-900'),
-    'Ledger': ('ledger', 'topic', 'новая запись'),
+    'Ledger': ('ledger', 'topic', 'new entry'),
     'Leads': ('leads', 'person', VERA),
 }
 
@@ -343,7 +343,7 @@ TAG = re.compile(r'<[^>]+>')
 # quoted form (`li_3Aanna`).
 SELECTED_ACTION = re.compile(r'name="_selected_action" value="([^"]*)"')
 # One filter's block of the sidebar, selected by the header the operator sees.
-FILTER_BLOCK = re.compile(r'<details data-filter-title="сегмент".*?</details>', re.S)
+FILTER_BLOCK = re.compile(r'<details data-filter-title="segment".*?</details>', re.S)
 CHOICE = re.compile(r'<a href="([^"]*)"[^>]*>(.*?)</a>', re.S)
 
 
@@ -398,7 +398,7 @@ rendered = form_payload(body, os.environ['PROBE_FORM_ID'])
 payload = dict(rendered)
 payload.update(overrides)
 # A browser sends the name of the button the operator clicked, and no other.
-payload['_save'] = 'Сохранить'
+payload['_save'] = 'Save'
 
 response = client.post(url, payload)
 print(json.dumps({
@@ -412,7 +412,7 @@ print(json.dumps({
 }, ensure_ascii=False))
 """
 
-# The «сегмент» worklist: who the "no value" filter choice is showing, and
+# The "segment" worklist: who the "no value" filter choice is showing, and
 # which choices the sidebar offers at all.
 READ_SEGMENT_WORKLIST = HTTP_PRELUDE + """
 client = operator_client()
@@ -501,18 +501,18 @@ def _reseed():
     )
     database.sql(
         """insert into people (id, name, network, segment)
-           values (%s, 'Борис Смирнов', 'linkedin', %s)""",
+           values (%s, 'Boris Smirnov', 'linkedin', %s)""",
         (BORIS, BORIS_SEGMENT),
     )
     database.sql(
-        "insert into people (id, name, network) values (%s, 'Вера Ильина', 'linkedin')",
+        "insert into people (id, name, network) values (%s, 'Vera Ilyina', 'linkedin')",
         (VERA,),
     )
 
     draft_id = database.sql(
         """insert into drafts (network, kind, status, target_person, body)
            values ('linkedin', 'comment', 'waiting', %s, %s) returning id""",
-        (ANNA, 'ответ про очередь согласований'),
+        (ANNA, 'reply about the approval queue'),
     )[0]['id']
     database.sql(
         """insert into interactions (id, ts, network, direction, kind, person, post_url,
@@ -838,7 +838,7 @@ class ClearingAColumnStoresNothingTest(EmptyTextWriteTestCase):
 class AddedRowsAreBornWithoutEmptyStringsTest(EmptyTextWriteTestCase):
     def test_a_new_row_stores_null_in_every_column_the_operator_left_empty(self):
         # The add form submits every field too, so on origin/main a new person
-        # was born with all five optional columns `''` — outside the «Пусто»
+        # was born with all five optional columns `''` — outside the "Empty"
         # worklist from the moment it was created.
         for model, stem, form_id, _table in WRITABLE_ADMINS:
             with self.subTest(model=model):
@@ -862,11 +862,11 @@ class OrdinaryWritesStillBehaveTest(EmptyTextWriteTestCase):
         edits = (
             ('People', 'people', 'people_form', 'people', 'segment', 'ICP'),
             ('Interactions', 'interactions', 'interactions_form', 'interactions',
-             'note', 'ответили в тот же день'),
+             'note', 'replied the same day'),
             ('Questions', 'questions', 'questions_form', 'questions',
-             'yatfa_answer', 'показываем очередь согласований'),
-            ('Ledger', 'ledger', 'ledger_form', 'ledger', 'outcome', 'опубликовано'),
-            ('Leads', 'leads', 'leads_form', 'leads', 'next_step', 'созвон в четверг'),
+             'yatfa_answer', 'we show the approval queue'),
+            ('Ledger', 'ledger', 'ledger_form', 'ledger', 'outcome', 'published'),
+            ('Leads', 'leads', 'leads_form', 'leads', 'next_step', 'call on Thursday'),
         )
         for model, stem, form_id, table, column, value in edits:
             with self.subTest(model=model):
@@ -897,14 +897,14 @@ class OrdinaryWritesStillBehaveTest(EmptyTextWriteTestCase):
 
 
 class TheNoValueWorklistSurvivesASaveTest(EmptyTextWriteTestCase):
-    """«сегмент: Пусто» is the operator's worklist of people still to segment."""
+    """segment: Empty" is the operator's worklist of people still to segment."""
 
     def worklist(self):
         result = self.probe(READ_SEGMENT_WORKLIST)
         self.assertEqual(result['worklist_status'], 200, 'the worklist must render')
         self.assertTrue(
             result['segment_filter_found'],
-            'premise: «сегмент» is in PeopleAdmin.list_filter, which is what makes '
+            'premise: "segment" is in PeopleAdmin.list_filter, which is what makes '
             'the worklist reachable',
         )
         return result

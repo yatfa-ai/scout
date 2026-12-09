@@ -1,7 +1,7 @@
 // Pins the operator contract of bin/lead.mjs — the lead funnel console: the
 // `add` command binds the VALUE of --person (not the flag name), a missing
 // --person is refused before any SQL runs, every failure prints the
-// «ошибка: <message>» line with a non-zero exit instead of an unhandled
+// "error: <message>" line with a non-zero exit instead of an unhandled
 // rejection stack, and `list` / `stage` / the upsert leg keep their behaviour.
 //
 // The first property is the regression this suite exists for: `add` used to
@@ -63,17 +63,17 @@ test('bare invocation prints the usage line on stdout and exits 0', () => {
   }
 });
 
-test('add without --person refuses with «ошибка: нужно: --person» on stderr and exits non-zero without reaching the database', () => {
+test('add without --person refuses with "error: required: --person" on stderr and exits non-zero without reaching the database', () => {
   const r = leadWithoutDb('add', '--stage', 'talking');
   assert.notEqual(r.status, 0, 'a usage refusal must not exit 0');
-  assert.equal(r.stderr.toString(), 'ошибка: нужно: --person\n');
+  assert.equal(r.stderr.toString(), 'error: required: --person\n');
   assert.equal(r.stdout.toString(), '');
 });
 
-test('stage without an id refuses with «ошибка: нужно: id лида» on stderr and exits non-zero without reaching the database', () => {
+test('stage without an id refuses with "error: required: lead id" on stderr and exits non-zero without reaching the database', () => {
   const r = leadWithoutDb('stage');
   assert.notEqual(r.status, 0, 'a usage refusal must not exit 0');
-  assert.equal(r.stderr.toString(), 'ошибка: нужно: id лида\n');
+  assert.equal(r.stderr.toString(), 'error: required: lead id\n');
   assert.equal(r.stdout.toString(), '');
 });
 
@@ -154,7 +154,7 @@ before(async () => {
 
   // leads.person references people(id), so the funnel needs a contact first.
   const seeded = await runCli(socPath,
-    ['person', '--id', PERSON_ID, '--name', 'Тест', '--network', 'linkedin', '--segment', 'founder']);
+    ['person', '--id', PERSON_ID, '--name', 'Test', '--network', 'linkedin', '--segment', 'founder']);
   assert.equal(seeded.code, 0, `soc person failed:\n${seeded.output}`);
 });
 
@@ -170,7 +170,7 @@ const dbNeeded = 'no live local Postgres (set TEST_DATABASE_URL) — funnel chec
 
 test('add stores the --person flag VALUE, not the literal flag name', { timeout: 60_000 }, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
-  const r = await lead(['add', '--person', PERSON_ID, '--stage', 'talking', '--pain', 'дорого', '--next', 'написать']);
+  const r = await lead(['add', '--person', PERSON_ID, '--stage', 'talking', '--pain', 'too expensive', '--next', 'write']);
   assert.equal(r.code, 0, `lead add failed:\n${r.output}`);
 
   const rows = await leadRows();
@@ -178,8 +178,8 @@ test('add stores the --person flag VALUE, not the literal flag name', { timeout:
   assert.equal(rows[0].person, PERSON_ID,
     `the lead must point at the person given on the command line, got ${JSON.stringify(rows[0].person)}`);
   assert.equal(rows[0].stage, 'talking');
-  assert.equal(rows[0].pain, 'дорого');
-  assert.equal(rows[0].next_step, 'написать');
+  assert.equal(rows[0].pain, 'too expensive');
+  assert.equal(rows[0].next_step, 'write');
   assert.equal(JSON.parse(r.stdout).person, PERSON_ID, 'the printed row should name the same person');
 });
 
@@ -190,7 +190,7 @@ test('list shows the stored lead with its stage and the person it belongs to', {
   const listed = JSON.parse(r.stdout);
   assert.equal(listed.length, 1);
   assert.equal(listed[0].stage, 'talking');
-  assert.equal(listed[0].name, 'Тест', 'list joins people, so the contact name should come back');
+  assert.equal(listed[0].name, 'Test', 'list joins people, so the contact name should come back');
 });
 
 test('add for the same person updates the existing lead instead of inserting a second one (upsert)', { timeout: 60_000 }, async t => {
@@ -201,7 +201,7 @@ test('add for the same person updates the existing lead instead of inserting a s
   const rows = await leadRows();
   assert.equal(rows.length, 1, 'leads.person is unique: the second add must not insert a row');
   assert.equal(rows[0].stage, 'connected', 'the second add should move the stage');
-  assert.equal(rows[0].pain, 'дорого', 'omitted --pain must keep the stored value');
+  assert.equal(rows[0].pain, 'too expensive', 'omitted --pain must keep the stored value');
 });
 
 test('stage moves the lead to another stage', { timeout: 60_000 }, async t => {
@@ -221,17 +221,17 @@ test('add without --person touches no rows on a live database', { timeout: 60_00
   const before = await leadRows();
   const r = await lead(['add', '--stage', 'talking']);
   assert.notEqual(r.code, 0, 'a usage refusal must not exit 0');
-  assert.equal(r.stderr, 'ошибка: нужно: --person\n');
+  assert.equal(r.stderr, 'error: required: --person\n');
   assert.deepEqual(await leadRows(), before, 'the refused add must not change the leads table');
 });
 
-test('add for an unknown person prints one clean «ошибка:» line (no stack) and inserts nothing', { timeout: 60_000 }, async t => {
+test('add for an unknown person prints one clean "error:" line (no stack) and inserts nothing', { timeout: 60_000 }, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
   const before = await leadRows();
   const r = await lead(['add', '--person', MISSING_PERSON_ID, '--stage', 'talking']);
   assert.notEqual(r.code, 0, 'a foreign-key failure must not exit 0');
-  assert.match(r.stderr, /^ошибка: .*leads_person_fkey/m,
-    `the foreign-key failure should be reported as an «ошибка:» line, got:\n${r.stderr}`);
+  assert.match(r.stderr, /^error: .*leads_person_fkey/m,
+    `the foreign-key failure should be reported as an "error:" line, got:\n${r.stderr}`);
   assert.doesNotMatch(r.stderr, /^\s+at /m, 'the failure must not print a stack trace');
   assert.doesNotMatch(r.stderr, /unhandled|UnhandledPromiseRejection/i,
     'the failure must be caught, not surface as an unhandled rejection');

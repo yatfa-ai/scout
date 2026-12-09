@@ -20,10 +20,10 @@ try {
       [need(flag('person'), '--person'), flag('stage', 'candidate'), flag('url'), flag('pain'), flag('next')]);
     out(row);
   } else if (cmd === 'stage') {
-    const id = need(rest[0], 'id лида');
+    const id = need(rest[0], 'lead id');
     out(await one(`update leads set stage = $2, updated_at = now() where id = $1 returning id, stage`, [id, need(flag('stage', flag('to')), '--stage')]));
-  } else { out('node bin/lead.mjs list | add --person <id> [--stage --url --pain --next] | stage <id> --stage <стадия>'); }
+  } else { out('node bin/lead.mjs list | add --person <id> [--stage --url --pain --next] | stage <id> --stage <stage>'); }
 } catch (e) {
-  console.error('ошибка:', e.message);
+  console.error('error:', e.message);
   process.exitCode = 1;
 } finally { await close(); }

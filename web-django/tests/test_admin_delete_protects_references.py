@@ -209,7 +209,7 @@ else:
         'status': response.status_code,
         'exception': None,
         # The confirm button itself, read out of the rendered page: a page-level
-        # grep for the refusal's Russian text is not evidence, and the refusal
+        # grep for the refusal's text is not evidence, and the refusal
         # is worded two ways (protected objects vs. missing permissions).
         'confirm_button': 'name="post"' in body,
         'protected': context_list(response, 'protected'),
@@ -256,7 +256,7 @@ def tearDownModule():
 
 def _seed():
     global lead_id, draft_id
-    for person_id, name in ((ANNA, 'Анна Петрова'), (ZOYA, 'Зоя Одинокая')):
+    for person_id, name in ((ANNA, 'Anna Petrova'), (ZOYA, 'Zoya Lonely')):
         database.sql(
             'insert into people (id, name, network) values (%s, %s, %s)',
             (person_id, name, 'linkedin'),
@@ -267,22 +267,22 @@ def _seed():
     draft_id = database.sql(
         """insert into drafts (network, kind, status, target_person, body)
            values ('linkedin', 'comment', 'waiting', %s, %s) returning id""",
-        (ANNA, 'Анна, про очередь утверждения'),
+        (ANNA, 'Anna, about the approval queue'),
     )[0]['id']
     database.sql(
         """insert into interactions (id, ts, network, direction, kind, text)
            values (%s, '2026-11-20 10:00', 'linkedin', 'in', 'comment', %s)""",
-        (SOURCE_INTERACTION, 'а как вы это согласуете?'),
+        (SOURCE_INTERACTION, 'and how do you approve that?'),
     )
     database.sql(
         """insert into interactions (id, ts, network, direction, kind, in_reply_to, text)
            values (%s, '2026-11-21 09:30', 'linkedin', 'out', 'reply', %s, %s)""",
-        (REPLY_INTERACTION, SOURCE_INTERACTION, 'через очередь утверждения'),
+        (REPLY_INTERACTION, SOURCE_INTERACTION, 'through the approval queue'),
     )
     database.sql(
         """insert into questions (id, date, network, asker, source, question)
            values (%s, '2026-11-20', 'linkedin', %s, %s, %s)""",
-        (QUESTION, ANNA, SOURCE_INTERACTION, 'как вы согласуете ответы?'),
+        (QUESTION, ANNA, SOURCE_INTERACTION, 'how do you approve replies?'),
     )
     PROTECTING_URLS.update(
         lead=f'/admin/social/leads/{lead_id}/change/',
@@ -378,7 +378,7 @@ class AdminDeleteTestCase(unittest.TestCase):
         if ZOYA not in _ids('people'):
             database.sql(
                 'insert into people (id, name, network) values (%s, %s, %s)',
-                (ZOYA, 'Зоя Одинокая', 'linkedin'),
+                (ZOYA, 'Zoya Lonely', 'linkedin'),
             )
 
     # --- helpers ---------------------------------------------------------

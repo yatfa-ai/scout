@@ -10,7 +10,7 @@ Two decisions worth knowing, both reversible in one line:
 * **Server-rendered forms with a redirect**, not a JSON API consumed by
   JavaScript: `web/index.html` is a JS client against `/api/*`, and the v2
   conventions (knowledge scout-3) rule out JS frameworks. The consequence is
-  that «Правка» posts a textarea and re-renders the page instead of editing in
+  that «Edit» posts a textarea and re-renders the page instead of editing in
   place.
 * **The queue is staff-only.** `web/server.mjs` has no auth at all — its
   loopback binding is its whole boundary — but the other write surface in this
@@ -28,7 +28,7 @@ sentence — goes into `django.contrib.messages`, and `queue.html` renders the
 messages block. A silent refusal would leave the operator pressing a button
 that does nothing.
 
-One deliberate deviation from the parity reference: the card's «куда» anchor is
+One deliberate deviation from the parity reference: the card's «target» anchor is
 minted only from a `target_url` that `links.web_href` accepts as one, and the
 rejected value is shown as text instead. `web/index.html` escapes that column
 but does not check its scheme, and three of the eleven drafts in the project's
@@ -77,7 +77,7 @@ def queue_page(request):
     """
     drafts = list(Drafts.objects.filter(status__in=queue.OPEN_STATUSES).order_by('id'))
     for draft in drafts:
-        # The card's «куда» anchor, or None when the stored value must not
+        # The card's «target» anchor, or None when the stored value must not
         # become one — `links.web_href` carries the reason. Computed here
         # because a Django template cannot call a function with an argument,
         # and set on the already-materialised row, so it costs no query.

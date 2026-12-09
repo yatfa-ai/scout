@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS people (
   segment     text,          -- free-form audience segment, e.g. founder / eng-leader / engineer / researcher / vendor
   relevance   text,
   first_seen  date,
-  status      text NOT NULL DEFAULT 'наблюдаем',
+  status      text NOT NULL DEFAULT 'watching',
   created_at  timestamptz NOT NULL DEFAULT now()
 );
 
@@ -101,3 +101,9 @@ CREATE TABLE IF NOT EXISTS leads (
   updated_at  timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS leads_person_uniq ON leads(person);
+
+-- One-time data migration: the status literal used to be Russian ("watching" in Russian).
+-- Written with a Unicode escape so this file stays ASCII. Safe to repeat: it matches nothing once migrated.
+ALTER TABLE people ALTER COLUMN status SET DEFAULT 'watching';
+UPDATE people    SET status = 'watching' WHERE status = U&'\043d\0430\0431\043b\044e\0434\0430\0435\043c';
+UPDATE questions SET status = 'watching' WHERE status = U&'\043d\0430\0431\043b\044e\0434\0430\0435\043c';

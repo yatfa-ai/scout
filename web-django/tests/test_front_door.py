@@ -3,7 +3,7 @@
 `web/server.mjs` answers `GET /` with the whole screen (knowledge scout-2: the
 Node app is the parity reference), and `web/index.html` carries a six-tab nav
 over the panes. Before this slice the Django side had neither: `GET /` was a
-404 for every caller, the admin's «Открыть сайт» — the only outbound link the
+404 for every caller, the admin's "View site" — the only outbound link the
 admin offers — pointed at that 404, and `/queue/` linked nowhere. So the three
 claims pinned here are *navigation* claims: where a URL lands, and which
 targets the rendered pages actually offer.
@@ -44,22 +44,22 @@ ADMIN_INDEX = '/admin/'
 LOGIN_NEXT_QUEUE = f'/admin/login/?next={QUEUE_URL}'
 
 # The nav row of `web/index.html`, tab by tab, with the Django target each one
-# gets. «Ушло» is the ledger because `sent()` there renders `S.ledger`, and
-# «Ответы нам» carries the admin's own filter value so the tab lands on the
+# gets. "Sent" is the ledger because `sent()` there renders `S.ledger`, and
+# "Replies to us" carries the admin's own filter value so the tab lands on the
 # set that pane shows (`direction = 'in'`) rather than on every interaction.
 NAV = {
-    'Ушло': '/admin/social/ledger/',
-    'Лиды': '/admin/social/leads/',
-    'Вопросы рынка': '/admin/social/questions/',
-    'Ответы нам': '/admin/social/interactions/?direction__exact=in',
-    'Люди': '/admin/social/people/',
-    'Админка': ADMIN_INDEX,
+    'Sent': '/admin/social/ledger/',
+    'Leads': '/admin/social/leads/',
+    'Questions': '/admin/social/questions/',
+    'Inbound': '/admin/social/interactions/?direction__exact=in',
+    'People': '/admin/social/people/',
+    'Admin': ADMIN_INDEX,
 }
 
-# «Ждёт тебя» is this page: the current tab, and deliberately not a link.
-CURRENT_TAB = 'Ждёт тебя'
+# "Waiting on you" is this page: the current tab, and deliberately not a link.
+CURRENT_TAB = 'Waiting'
 
-INBOUND_TAB = 'Ответы нам'
+INBOUND_TAB = 'Inbound'
 INTERACTIONS_UNFILTERED = '/admin/social/interactions/'
 
 # Admin pages the site link must appear on — the index and one changelist, so
@@ -70,20 +70,20 @@ ADMIN_PAGES = [ADMIN_INDEX, '/admin/social/people/']
 
 # Two waiting and one approved draft: the badge must show the waiting ones, so
 # a badge rendering `drafts.count()` or `approved_count` cannot pass.
-WAITING_BODIES = ['первый черновик ждёт', 'второй черновик ждёт']
-APPROVED_BODY = 'этот уже утверждён'
+WAITING_BODIES = ['first draft is waiting', 'second draft is waiting']
+APPROVED_BODY = 'this one is already approved'
 EXPECTED_WAITING = len(WAITING_BODIES)
 
 PEOPLE = [
-    ('li:anna', 'Анна Петрова', 'linkedin'),
-    ('li:boris', 'Борис Смирнов', 'linkedin'),
+    ('li:anna', 'Anna Petrova', 'linkedin'),
+    ('li:boris', 'Boris Smirnov', 'linkedin'),
 ]
 
-# Two inbound, one outbound: the «Ответы нам» link must drop the outbound one.
+# Two inbound, one outbound: the "Replies to us" link must drop the outbound one.
 INTERACTIONS = [
-    ('i-anna-in', 'in', 'li:anna', 'нам ответили'),
-    ('i-boris-in', 'in', 'li:boris', 'и ещё один ответ'),
-    ('i-anna-out', 'out', 'li:anna', 'наш комментарий под их постом'),
+    ('i-anna-in', 'in', 'li:anna', 'they replied to us'),
+    ('i-boris-in', 'in', 'li:boris', 'and one more reply'),
+    ('i-anna-out', 'out', 'li:anna', 'our comment under their post'),
 ]
 EXPECTED_INBOUND = sum(1 for row in INTERACTIONS if row[1] == 'in')
 
@@ -289,15 +289,15 @@ def _seed():
     database.sql(
         """insert into questions (id, date, network, asker, to_us, question, status)
            values ('q-roi', '2026-11-20', 'linkedin', 'li:anna', true,
-                   'Как считать окупаемость агентов?', 'открыт')"""
+                   'How do you measure the payback of agents?', 'open')"""
     )
     database.sql(
-        "insert into leads (person, stage, next_step) values ('li:anna', 'talking', 'написать')"
+        "insert into leads (person, stage, next_step) values ('li:anna', 'talking', 'write')"
     )
     database.sql(
         """insert into ledger (at, network, topic, url, outcome)
-           values ('2026-11-19 12:00', 'linkedin', 'очередь утверждений',
-                   'https://example.test/post', 'отклик: три комментария')"""
+           values ('2026-11-19 12:00', 'linkedin', 'approval queue',
+                   'https://example.test/post', 'response: three comments')"""
     )
 
 
@@ -315,7 +315,7 @@ class RoutingMetadataTest(unittest.TestCase):
         self.routing = json.loads(result.stdout)
 
     def test_the_admin_site_link_points_at_the_queue(self):
-        # Unset, `site_url` defaults to '/', which is what made «Открыть сайт»
+        # Unset, `site_url` defaults to '/', which is what made "View site"
         # a link to a 404 on every admin page.
         self.assertEqual(self.routing['site_url'], QUEUE_URL)
 
@@ -385,7 +385,7 @@ class FrontDoorTest(RenderedTestCase):
 
 
 class AdminSiteLinkTest(RenderedTestCase):
-    """«Открыть сайт» is a working link on an admin page, not a 404."""
+    """View site" is a working link on an admin page, not a 404."""
 
     def setUp(self):
         super().setUp()
@@ -406,8 +406,8 @@ class AdminSiteLinkTest(RenderedTestCase):
         links = dict(
             (label, href) for href, label in self.pages[ADMIN_INDEX]['links'] if label
         )
-        self.assertIn('Открыть сайт', links)
-        self.assertEqual(links['Открыть сайт'], QUEUE_URL)
+        self.assertIn('View site', links)
+        self.assertEqual(links['View site'], QUEUE_URL)
 
 
 class QueueNavTest(RenderedTestCase):
@@ -421,8 +421,8 @@ class QueueNavTest(RenderedTestCase):
         self.links = dict((label, href) for href, label in self.nav['nav_links'])
 
     def test_the_nav_offers_exactly_the_tabs_with_exactly_their_targets(self):
-        # The mapping, not the count: «Ушло» must be the ledger and «Ответы
-        # нам» must carry its filter, or the tab lands on the wrong set.
+        # The mapping, not the count: "Sent" must be the ledger and "Replies
+        # to us" must carry its filter, or the tab lands on the wrong set.
         self.assertEqual(self.links, NAV)
 
     def test_the_current_tab_is_shown_but_is_not_a_link(self):

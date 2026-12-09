@@ -106,7 +106,7 @@ BORIS = 'li:boris'
 
 # The person the add example creates, and then removes again.
 PROBE_PERSON = 'li:timestamp-probe'
-PROBE_PERSON_NAME = 'Проба, человек без отметки времени'
+PROBE_PERSON_NAME = 'Probe, a person without a timestamp'
 
 # The lead under test: created and last touched a week before the control, with
 # sub-second precision — the digits the old form-rendered value truncated away.
@@ -118,8 +118,8 @@ CONTROL_UPDATED = '2026-11-22 09:15:00.123456+00'
 
 LEAD_COLUMNS = 'id, person, stage, source_url, pain, next_step, created_at, updated_at'
 
-PAIN_TEXT = 'каждое согласование — это переписка на три дня'
-NEXT_STEP = 'прислать разбор очереди'
+PAIN_TEXT = 'every approval is a three-day email thread'
+NEXT_STEP = 'send a queue review'
 
 # --- probes ----------------------------------------------------------------
 
@@ -248,7 +248,7 @@ print(json.dumps({
     'location': response.headers.get('Location'),
     # A required-field refusal is a 200 with the form re-rendered, not an
     # error status: the marker is what tells the two apart.
-    'required_field_error': 'Обязательное поле' in response.content.decode('utf-8'),
+    'required_field_error': 'This field is required.' in response.content.decode('utf-8'),
 }))
 """
 
@@ -279,7 +279,7 @@ from social.models import Leads, People
 out = {}
 with CaptureQueriesContext(connection) as captured:
     person = People.objects.create(
-        id='sql:probe', name='SQL-проба', network='linkedin'
+        id='sql:probe', name='SQL probe', network='linkedin'
     )
 out['people'] = [query['sql'] for query in captured.captured_queries]
 with CaptureQueriesContext(connection) as captured:
@@ -327,7 +327,7 @@ def tearDownModule():
 
 def _seed():
     global lead_id, control_id
-    for person_id, name in ((ANNA, 'Анна Петрова'), (BORIS, 'Борис Смирнов')):
+    for person_id, name in ((ANNA, 'Anna Petrova'), (BORIS, 'Boris Smirnov')):
         database.sql(
             'insert into people (id, name, network) values (%s, %s, %s)',
             (person_id, name, 'linkedin'),
@@ -341,7 +341,7 @@ def _seed():
     )[0]['id']
     control_id = database.sql(
         """insert into leads (person, stage, next_step, created_at, updated_at)
-           values (%s, 'talking', 'написать ещё раз', %s, %s) returning id""",
+           values (%s, 'talking', 'write again', %s, %s) returning id""",
         (BORIS, LEAD_CREATED, CONTROL_UPDATED),
     )[0]['id']
 
@@ -481,7 +481,7 @@ class AdminWriteTestCase(unittest.TestCase):
                 ),
             )
         database.sql(
-            'update people set name = %s where id = %s', ('Анна Петрова', ANNA)
+            'update people set name = %s where id = %s', ('Anna Petrova', ANNA)
         )
 
     # --- helpers ---------------------------------------------------------
@@ -516,7 +516,7 @@ class AdminWriteTestCase(unittest.TestCase):
             'source_url': '',
             'pain': PAIN_TEXT,
             'next_step': NEXT_STEP,
-            '_save': 'Сохранить',
+            '_save': 'Save',
         }
         payload.update(overrides)
         return payload
@@ -532,8 +532,8 @@ class AdminWriteTestCase(unittest.TestCase):
             'segment': '',
             'relevance': '',
             'first_seen': '',
-            'status': 'наблюдаем',
-            '_save': 'Сохранить',
+            'status': 'watching',
+            '_save': 'Save',
         }
         payload.update(overrides)
         return payload
@@ -648,7 +648,7 @@ class EditThroughTheAdminTest(AdminWriteTestCase):
 
     def test_editing_a_person_preserves_created_at(self):
         before = _person(ANNA)
-        new_name = 'Анна Петрова (исправлено)'
+        new_name = 'Anna Petrova (fixed)'
 
         result = self.post(
             'admin:social_people_change', self.person_payload(ANNA, new_name), args=[ANNA]

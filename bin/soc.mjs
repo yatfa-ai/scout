@@ -14,7 +14,7 @@ const commands = {
   async migrate() {
     const sql = fs.readFileSync(path.join(root, 'schema.sql'), 'utf8');
     await q(sql);
-    out('схема применена');
+    out('schema applied');
   },
 
   // soc queue [--status waiting|approved|sent|skipped|draft|all]
@@ -28,18 +28,18 @@ const commands = {
 
   // soc show <id>
   async show() {
-    out(await one('select * from drafts where id = $1', [need(rest[0], 'id черновика')]));
+    out(await one('select * from drafts where id = $1', [need(rest[0], 'draft id')]));
   },
 
   // soc add --network linkedin --kind comment --url ... --note ... --body-file f.txt [--facts ...] [--question ...] [--person id] [--status draft|waiting]
   async add() {
     const status = flag('status', 'waiting');
     if (!['draft', 'waiting'].includes(status)) {
-      console.error(`статус «${status}» нельзя задать при создании — черновик создаётся в draft или waiting`);
+      console.error(`status "${status}" cannot be set on creation: a draft is created as draft or waiting`);
       process.exit(3);
     }
     const bodyFile = flag('body-file');
-    const body = bodyFile ? fs.readFileSync(bodyFile, 'utf8').trim() : need(flag('body'), '--body или --body-file');
+    const body = bodyFile ? fs.readFileSync(bodyFile, 'utf8').trim() : need(flag('body'), '--body or --body-file');
     const row = await one(
       `insert into drafts (network, kind, status, target_person, target_url, target_note, body, facts, question)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id, status`,
@@ -52,16 +52,16 @@ const commands = {
   async revise() {
     const id = need(rest[0], 'id');
     const d = await one(`select * from drafts where id = $1`, [id]);
-    if (!d) return out('нет такого черновика');
+    if (!d) return out('no such draft');
     if (!['waiting', 'approved'].includes(d.status)) {
-      console.error(`черновик ${id} в статусе «${d.status}» — править можно только waiting или approved`);
+      console.error(`draft ${id} has status "${d.status}": only waiting or approved can be edited`);
       process.exit(3);
     }
     const bodyFile = flag('body-file');
-    const body = bodyFile ? fs.readFileSync(bodyFile, 'utf8').trim() : need(flag('body'), '--body или --body-file');
+    const body = bodyFile ? fs.readFileSync(bodyFile, 'utf8').trim() : need(flag('body'), '--body or --body-file');
     const row = await one(
       `update drafts set body = $2, status = 'waiting', approved_at = null where id = $1 returning id, status`, [id, body]);
-    out(row ?? 'нет такого черновика');
+    out(row ?? 'no such draft');
   },
 
   // soc approved — what may be sent right now (approved rows only, one at a time)
@@ -80,12 +80,12 @@ const commands = {
   async sent() {
     const id = need(rest[0], 'id');
     const d = await one(`select * from drafts where id = $1`, [id]);
-    if (!d) return out('нет такого черновика');
+    if (!d) return out('no such draft');
     if (d.status !== 'approved') {
-      console.error(`черновик ${id} в статусе «${d.status}», а не approved — отметить отправленным нельзя`);
+      console.error(`draft ${id} has status "${d.status}", not approved: it cannot be marked as sent`);
       process.exit(3);
     }
-    const url = need(flag('url'), '--url отправленного');
+    const url = need(flag('url'), '--url of what was sent');
     await q(`update drafts set status = 'sent', sent_at = now(), sent_url = $2 where id = $1`, [id, url]);
     const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
     await q(`insert into ledger (at, network, topic, url, outcome) values ($1,$2,$3,$4,$5)`,
@@ -115,18 +115,18 @@ const commands = {
              values ($1, coalesce($2::date, current_date), $3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
       [id, flag('date'), need(flag('network'), '--network'), flag('asker'), flag('role'), flag('to-us') === 'true',
        need(flag('question'), '--question'), flag('context'), flag('source'), flag('url'), flag('topic'),
-       flag('answer'), flag('status', 'наблюдаем')]);
+       flag('answer'), flag('status', 'watching')]);
     out({ id });
   },
 
   // soc person --id x --name ... --network ...
-  // upsert: у существующего человека обновятся только --status (всегда; без него сбросится в «наблюдаем») и --relevance (только если задан); --name и остальные поля не меняются
+  // upsert: for an existing person only --status (always; without it the status resets to "watching") and --relevance (only if given); --name and the other fields are left unchanged
   async person() {
     await q(`insert into people (id, name, network, profile, headline, followers, segment, relevance, first_seen, status)
              values ($1,$2,$3,$4,$5,$6,$7,$8, current_date, $9)
              on conflict (id) do update set status = excluded.status, relevance = coalesce(excluded.relevance, people.relevance)`,
       [need(flag('id'), '--id'), need(flag('name'), '--name'), need(flag('network'), '--network'), flag('profile'),
-       flag('headline'), flag('followers'), flag('segment'), flag('relevance'), flag('status', 'наблюдаем')]);
+       flag('headline'), flag('followers'), flag('segment'), flag('relevance'), flag('status', 'watching')]);
     out('ok');
   },
 
@@ -138,32 +138,32 @@ const commands = {
       const rows = await q(`select * from ${t} order by ${order}`);
       fs.writeFileSync(path.join(dir, t + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
     }
-    out('выгружено в ' + dir);
+    out('exported to ' + dir);
   },
 
   async help() {
-    out(`soc <команда>
-  migrate                       применить схему
+    out(`soc <command>
+  migrate                       apply the schema
   queue [--status waiting|approved|sent|skipped|draft|all]
   show <id>
   add --network --kind --url --note --body-file|--body [--facts --question --person] [--status draft|waiting]
-  revise <id> --body-file|--body   (только waiting|approved — sent/skipped/draft править нельзя)
-  approved                      что утверждено и ждёт отправки
-  pace [--network <сеть>]       время последней отправки и число отправок за 24 часа
-  sent <id> --url <ссылка> [--outcome ...]   только для approved
+  revise <id> --body-file|--body   (waiting|approved only; sent/skipped/draft cannot be edited)
+  approved                      what is approved and waiting to be sent
+  pace [--network <network>]   time of the last send and number of sends in the last 24 hours
+  sent <id> --url <url> [--outcome ...]   approved only
   inbound --network --text [--person --url --reply-to --kind --ts]
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
-  person --id --name --network [...]   upsert: у существующего обновятся только --status и --relevance (relevance — только если задан); --name не меняется; без --status статус сбросится в «наблюдаем»
-  export [--dir <путь>]         JSONL-копия в ./data (или SCOUT_DATA_DIR)`);
+  person --id --name --network [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching"
+  export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);
   },
 };
 
 try {
   const fn = commands[cmd ?? 'help'];
-  if (!fn) { console.error('неизвестная команда: ' + cmd); await commands.help(); process.exitCode = 2; }
+  if (!fn) { console.error('unknown command: ' + cmd); await commands.help(); process.exitCode = 2; }
   else await fn();
 } catch (e) {
-  console.error('ошибка:', e.message);
+  console.error('error:', e.message);
   process.exitCode = 1;
 } finally {
   await close();

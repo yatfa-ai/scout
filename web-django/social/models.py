@@ -4,7 +4,7 @@ Generated with `python manage.py inspectdb` against a database built from
 `schema.sql` (the schema source of truth) and then hand-cleaned: explicit
 `db_column` on the foreign keys, choices and defaults mirroring the CHECK
 constraints and DEFAULTs in `schema.sql`, `on_delete` mirroring the foreign
-keys' delete behaviour there, Russian verbose names for the admin, and
+keys' delete behaviour there, English verbose names for the admin, and
 `__str__` for readable rows.
 
 Every model is `managed = False`. Django owns no DDL here: `schema.sql` plus
@@ -25,34 +25,34 @@ NETWORK_CHOICES = [
 ]
 
 DRAFT_KIND_CHOICES = [
-    ('post', 'пост'),
-    ('comment', 'комментарий'),
-    ('reply', 'ответ'),
-    ('thread', 'тред'),
-    ('connect', 'запрос в контакты'),
-    ('dm', 'личное сообщение'),
+    ('post', 'post'),
+    ('comment', 'comment'),
+    ('reply', 'reply'),
+    ('thread', 'thread'),
+    ('connect', 'connection request'),
+    ('dm', 'direct message'),
 ]
 
 DRAFT_STATUS_CHOICES = [
-    ('draft', 'черновик'),
-    ('waiting', 'ждёт решения'),
-    ('approved', 'одобрено'),
-    ('sent', 'отправлено'),
-    ('skipped', 'отклонено'),
+    ('draft', 'draft'),
+    ('waiting', 'awaiting decision'),
+    ('approved', 'approved'),
+    ('sent', 'sent'),
+    ('skipped', 'rejected'),
 ]
 
 INTERACTION_DIRECTION_CHOICES = [
-    ('out', 'от нас'),
-    ('in', 'нам'),
+    ('out', 'from us'),
+    ('in', 'to us'),
 ]
 
 LEAD_STAGE_CHOICES = [
-    ('candidate', 'кандидат'),
-    ('commented', 'прокомментировали'),
-    ('connected', 'в контактах'),
-    ('talking', 'общаемся'),
-    ('client', 'клиент'),
-    ('dead', 'не сложилось'),
+    ('candidate', 'candidate'),
+    ('commented', 'commented'),
+    ('connected', 'connected'),
+    ('talking', 'talking'),
+    ('client', 'client'),
+    ('dead', 'did not work out'),
 ]
 
 # Mirrors of the four `DEFAULT now()` columns in schema.sql: `people
@@ -86,22 +86,22 @@ LEAD_STAGE_CHOICES = [
 
 class People(models.Model):
     id = models.TextField(primary_key=True)
-    name = models.TextField(verbose_name='имя')
-    network = models.TextField(choices=NETWORK_CHOICES, verbose_name='сеть')
-    profile = models.TextField(blank=True, null=True, verbose_name='профиль')
-    headline = models.TextField(blank=True, null=True, verbose_name='заголовок')
-    followers = models.TextField(blank=True, null=True, verbose_name='подписчики')
-    segment = models.TextField(blank=True, null=True, verbose_name='сегмент')
-    relevance = models.TextField(blank=True, null=True, verbose_name='релевантность')
-    first_seen = models.DateField(blank=True, null=True, verbose_name='впервые замечен')
-    status = models.TextField(default='наблюдаем', verbose_name='статус')
-    created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='создан')
+    name = models.TextField(verbose_name='name')
+    network = models.TextField(choices=NETWORK_CHOICES, verbose_name='network')
+    profile = models.TextField(blank=True, null=True, verbose_name='profile')
+    headline = models.TextField(blank=True, null=True, verbose_name='headline')
+    followers = models.TextField(blank=True, null=True, verbose_name='followers')
+    segment = models.TextField(blank=True, null=True, verbose_name='segment')
+    relevance = models.TextField(blank=True, null=True, verbose_name='relevance')
+    first_seen = models.DateField(blank=True, null=True, verbose_name='first seen')
+    status = models.TextField(default='watching', verbose_name='status')
+    created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
 
     class Meta:
         managed = False
         db_table = 'people'
-        verbose_name = 'человек'
-        verbose_name_plural = 'люди'
+        verbose_name = 'person'
+        verbose_name_plural = 'people'
 
     def __str__(self):
         return f'{self.name} ({self.network})'
@@ -109,10 +109,10 @@ class People(models.Model):
 
 class Drafts(models.Model):
     id = models.BigAutoField(primary_key=True)
-    network = models.TextField(choices=NETWORK_CHOICES, verbose_name='сеть')
-    kind = models.TextField(choices=DRAFT_KIND_CHOICES, verbose_name='тип')
+    network = models.TextField(choices=NETWORK_CHOICES, verbose_name='network')
+    kind = models.TextField(choices=DRAFT_KIND_CHOICES, verbose_name='type')
     status = models.TextField(
-        choices=DRAFT_STATUS_CHOICES, default='waiting', verbose_name='статус'
+        choices=DRAFT_STATUS_CHOICES, default='waiting', verbose_name='status'
     )
     # `models.PROTECT` on this and the five foreign keys below is the mirror of
     # what `schema.sql` does: none of its six `REFERENCES` clauses carries an
@@ -134,24 +134,24 @@ class Drafts(models.Model):
         db_column='target_person',
         blank=True,
         null=True,
-        verbose_name='адресат',
+        verbose_name='recipient',
     )
-    target_url = models.TextField(blank=True, null=True, verbose_name='куда публиковать')
-    target_note = models.TextField(blank=True, null=True, verbose_name='о чём и для кого')
-    body = models.TextField(verbose_name='текст')
-    facts = models.TextField(blank=True, null=True, verbose_name='факты и источники')
-    question = models.TextField(blank=True, null=True, verbose_name='вопрос approver-у')
-    created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='создан')
-    approved_at = models.DateTimeField(blank=True, null=True, verbose_name='одобрен')
-    sent_at = models.DateTimeField(blank=True, null=True, verbose_name='отправлен')
-    sent_url = models.TextField(blank=True, null=True, verbose_name='ссылка на публикацию')
-    skip_reason = models.TextField(blank=True, null=True, verbose_name='причина отказа')
+    target_url = models.TextField(blank=True, null=True, verbose_name='where to publish')
+    target_note = models.TextField(blank=True, null=True, verbose_name='what it is about and for whom')
+    body = models.TextField(verbose_name='text')
+    facts = models.TextField(blank=True, null=True, verbose_name='facts and sources')
+    question = models.TextField(blank=True, null=True, verbose_name='question for the approver')
+    created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
+    approved_at = models.DateTimeField(blank=True, null=True, verbose_name='approved')
+    sent_at = models.DateTimeField(blank=True, null=True, verbose_name='sent')
+    sent_url = models.TextField(blank=True, null=True, verbose_name='link to the publication')
+    skip_reason = models.TextField(blank=True, null=True, verbose_name='rejection reason')
 
     class Meta:
         managed = False
         db_table = 'drafts'
-        verbose_name = 'черновик'
-        verbose_name_plural = 'черновики'
+        verbose_name = 'draft'
+        verbose_name_plural = 'drafts'
 
     def __str__(self):
         return f'#{self.id} {self.network}/{self.kind} [{self.status}]'
@@ -160,43 +160,43 @@ class Drafts(models.Model):
 class Interactions(models.Model):
     id = models.TextField(primary_key=True)
     # Kept as text: timestamps here are sometimes approximate (a leading "~").
-    ts = models.TextField(verbose_name='когда')
-    network = models.TextField(choices=NETWORK_CHOICES, verbose_name='сеть')
+    ts = models.TextField(verbose_name='when')
+    network = models.TextField(choices=NETWORK_CHOICES, verbose_name='network')
     direction = models.TextField(
-        choices=INTERACTION_DIRECTION_CHOICES, verbose_name='направление'
+        choices=INTERACTION_DIRECTION_CHOICES, verbose_name='direction'
     )
-    kind = models.TextField(verbose_name='тип')
+    kind = models.TextField(verbose_name='type')
     # No foreign key in schema.sql: this column is free-form in the database.
-    person = models.TextField(blank=True, null=True, verbose_name='человек')
-    post_url = models.TextField(blank=True, null=True, verbose_name='ссылка')
-    parent_url = models.TextField(blank=True, null=True, verbose_name='родительская ссылка')
+    person = models.TextField(blank=True, null=True, verbose_name='person')
+    post_url = models.TextField(blank=True, null=True, verbose_name='link')
+    parent_url = models.TextField(blank=True, null=True, verbose_name='parent link')
     in_reply_to = models.ForeignKey(
         'self',
         models.PROTECT,
         db_column='in_reply_to',
         blank=True,
         null=True,
-        verbose_name='в ответ на',
+        verbose_name='in reply to',
     )
-    text = models.TextField(blank=True, null=True, verbose_name='текст')
+    text = models.TextField(blank=True, null=True, verbose_name='text')
     draft = models.ForeignKey(
         Drafts,
         models.PROTECT,
         db_column='draft_id',
         blank=True,
         null=True,
-        verbose_name='черновик',
+        verbose_name='draft',
     )
     # Legacy reference to a draft file, kept for history only.
-    draft_ref = models.TextField(blank=True, null=True, verbose_name='старая ссылка на черновик')
-    stats = models.JSONField(blank=True, null=True, verbose_name='статистика')
-    note = models.TextField(blank=True, null=True, verbose_name='заметка')
+    draft_ref = models.TextField(blank=True, null=True, verbose_name='old draft link')
+    stats = models.JSONField(blank=True, null=True, verbose_name='stats')
+    note = models.TextField(blank=True, null=True, verbose_name='note')
 
     class Meta:
         managed = False
         db_table = 'interactions'
-        verbose_name = 'взаимодействие'
-        verbose_name_plural = 'взаимодействия'
+        verbose_name = 'interaction'
+        verbose_name_plural = 'interactions'
 
     def __str__(self):
         return f'{self.ts} {self.network} {self.direction}/{self.kind}'
@@ -204,39 +204,39 @@ class Interactions(models.Model):
 
 class Questions(models.Model):
     id = models.TextField(primary_key=True)
-    date = models.DateField(verbose_name='дата')
+    date = models.DateField(verbose_name='date')
     # No CHECK on questions.network in schema.sql, so no choices here either.
-    network = models.TextField(verbose_name='сеть')
+    network = models.TextField(verbose_name='network')
     asker = models.ForeignKey(
         People,
         models.PROTECT,
         db_column='asker',
         blank=True,
         null=True,
-        verbose_name='спросил',
+        verbose_name='asked by',
     )
-    asker_role = models.TextField(blank=True, null=True, verbose_name='роль спросившего')
-    to_us = models.BooleanField(default=False, verbose_name='спросили нас напрямую')
-    question = models.TextField(verbose_name='вопрос')
-    context = models.TextField(blank=True, null=True, verbose_name='контекст')
+    asker_role = models.TextField(blank=True, null=True, verbose_name='asker role')
+    to_us = models.BooleanField(default=False, verbose_name='asked us directly')
+    question = models.TextField(verbose_name='question')
+    context = models.TextField(blank=True, null=True, verbose_name='context')
     source = models.ForeignKey(
         Interactions,
         models.PROTECT,
         db_column='source',
         blank=True,
         null=True,
-        verbose_name='источник',
+        verbose_name='source',
     )
-    url = models.TextField(blank=True, null=True, verbose_name='ссылка')
-    topic = models.TextField(blank=True, null=True, verbose_name='тема')
-    yatfa_answer = models.TextField(blank=True, null=True, verbose_name='наш ответ')
-    status = models.TextField(blank=True, null=True, verbose_name='статус')
+    url = models.TextField(blank=True, null=True, verbose_name='link')
+    topic = models.TextField(blank=True, null=True, verbose_name='topic')
+    yatfa_answer = models.TextField(blank=True, null=True, verbose_name='our answer')
+    status = models.TextField(blank=True, null=True, verbose_name='status')
 
     class Meta:
         managed = False
         db_table = 'questions'
-        verbose_name = 'вопрос'
-        verbose_name_plural = 'вопросы'
+        verbose_name = 'question'
+        verbose_name_plural = 'questions'
 
     def __str__(self):
         return f'{self.date} {self.network}: {self.question[:60]}'
@@ -245,18 +245,18 @@ class Questions(models.Model):
 class Ledger(models.Model):
     id = models.BigAutoField(primary_key=True)
     # Kept as text, like interactions.ts.
-    at = models.TextField(verbose_name='когда')
+    at = models.TextField(verbose_name='when')
     # No CHECK on ledger.network in schema.sql, so no choices here either.
-    network = models.TextField(verbose_name='сеть')
-    topic = models.TextField(verbose_name='тема')
-    url = models.TextField(blank=True, null=True, verbose_name='ссылка')
-    outcome = models.TextField(blank=True, null=True, verbose_name='результат')
+    network = models.TextField(verbose_name='network')
+    topic = models.TextField(verbose_name='topic')
+    url = models.TextField(blank=True, null=True, verbose_name='link')
+    outcome = models.TextField(blank=True, null=True, verbose_name='outcome')
 
     class Meta:
         managed = False
         db_table = 'ledger'
-        verbose_name = 'запись журнала'
-        verbose_name_plural = 'журнал отправок'
+        verbose_name = 'log entry'
+        verbose_name_plural = 'send log'
 
     def __str__(self):
         return f'{self.at} {self.network}: {self.topic}'
@@ -267,22 +267,22 @@ class Leads(models.Model):
     # OneToOne, not ForeignKey: schema.sql carries a unique index
     # (leads_person_uniq) over leads(person), so one person has one lead row.
     person = models.OneToOneField(
-        People, models.PROTECT, db_column='person', verbose_name='человек'
+        People, models.PROTECT, db_column='person', verbose_name='person'
     )
     stage = models.TextField(
-        choices=LEAD_STAGE_CHOICES, default='candidate', verbose_name='этап'
+        choices=LEAD_STAGE_CHOICES, default='candidate', verbose_name='stage'
     )
-    source_url = models.TextField(blank=True, null=True, verbose_name='где нашли')
-    pain = models.TextField(blank=True, null=True, verbose_name='боль, их словами')
-    next_step = models.TextField(blank=True, null=True, verbose_name='следующий шаг')
-    created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='создан')
-    updated_at = models.DateTimeField(auto_now=True, verbose_name='обновлён')
+    source_url = models.TextField(blank=True, null=True, verbose_name='found at')
+    pain = models.TextField(blank=True, null=True, verbose_name='pain, in their words')
+    next_step = models.TextField(blank=True, null=True, verbose_name='next step')
+    created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
+    updated_at = models.DateTimeField(auto_now=True, verbose_name='updated')
 
     class Meta:
         managed = False
         db_table = 'leads'
-        verbose_name = 'лид'
-        verbose_name_plural = 'лиды'
+        verbose_name = 'lead'
+        verbose_name_plural = 'leads'
 
     def __str__(self):
         return f'{self.person_id} [{self.stage}]'

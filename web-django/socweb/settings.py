@@ -87,8 +87,8 @@ AUTH_PASSWORD_VALIDATORS = [
     {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
 ]
 
-# The operator-facing UI is in Russian; code and comments stay English.
-LANGUAGE_CODE = 'ru-ru'
+# The operator-facing UI is in English.
+LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'UTC'
 USE_I18N = True
 USE_TZ = True
@@ -106,7 +106,7 @@ STATIC_URL = 'static/'
 # a 500 and nothing named the exception. Failing loudly on the console is the
 # project's convention anyway: `web/server.mjs` answers
 # `json(res, 500, { error: e.message })` and `bin/soc.mjs` ends with
-# `console.error('ошибка:', e.message)`.
+# `console.error('error:', e.message)`.
 #
 # Four choices here are load-bearing:
 #

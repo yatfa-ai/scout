@@ -76,31 +76,31 @@ DATABASE_GENERATED_KEY = ('Drafts', 'Ledger', 'Leads')
 # --- fixture ---------------------------------------------------------------
 
 ANNA = 'li:anna'
-ANNA_NAME = 'Анна Петрова'
+ANNA_NAME = 'Anna Petrova'
 BORIS = 'li:boris'
-BORIS_NAME = 'Борис Смирнов'
+BORIS_NAME = 'Boris Smirnov'
 
 # The slug an operator would "correct" to. On origin/main this is the id the
 # copy is written under.
 ANNA_CORRECTED = 'li:anna-petrova'
-ANNA_NEW_NAME = 'Анна Петрова (Yatfa)'
+ANNA_NEW_NAME = 'Anna Petrova (Yatfa)'
 
 # Two questions one keystroke apart, which is this project's real id scheme
 # (`q-001`…`q-007`).
 Q_EDITED = 'q-003'
 Q_NEIGHBOUR = 'q-004'
-Q_EDITED_TEXT = 'как у вас устроено согласование постов?'
-Q_NEIGHBOUR_TEXT = 'сколько стоит внедрение и кто его ведёт?'
+Q_EDITED_TEXT = 'how do you handle post approval?'
+Q_NEIGHBOUR_TEXT = 'how much does onboarding cost and who runs it?'
 Q_NEW = 'q-900'
-Q_NEW_TEXT = 'кто отвечает за тон голоса в ответах?'
+Q_NEW_TEXT = 'who owns the tone of voice in replies?'
 
 # The same shape one table over: hand-minted sequentials.
 I_EDITED = 'li-20261023-01'
 I_NEIGHBOUR = 'li-20261023-02'
-I_EDITED_TEXT = 'спасибо, разберём на следующей неделе'
-I_NEIGHBOUR_TEXT = 'а можно пример по нашей отрасли?'
+I_EDITED_TEXT = 'thanks, we will look into it next week'
+I_NEIGHBOUR_TEXT = 'can we get an example for our industry?'
 
-LEDGER_TOPIC = 'очередь согласований'
+LEDGER_TOPIC = 'approval queue'
 
 # --- probes ----------------------------------------------------------------
 
@@ -257,7 +257,7 @@ rendered = form_payload(body, os.environ['PROBE_FORM_ID'])
 payload = dict(rendered)
 payload.update(overrides)
 # A browser sends the name of the button the operator clicked, and no other.
-payload['_save'] = 'Сохранить'
+payload['_save'] = 'Save'
 
 response = client.post(url, payload)
 print(json.dumps({
@@ -328,8 +328,8 @@ def _reseed():
         database.sql(f'delete from {table}')
 
     for person_id, name, headline in (
-        (ANNA, ANNA_NAME, 'операционный директор'),
-        (BORIS, BORIS_NAME, 'руководитель продукта'),
+        (ANNA, ANNA_NAME, 'operations director'),
+        (BORIS, BORIS_NAME, 'head of product'),
     ):
         database.sql(
             'insert into people (id, name, network, profile, headline) values '
@@ -342,7 +342,7 @@ def _reseed():
     draft_id = database.sql(
         """insert into drafts (network, kind, status, target_person, body)
            values ('linkedin', 'comment', 'waiting', %s, %s) returning id""",
-        (ANNA, 'ответ про очередь согласований'),
+        (ANNA, 'reply about the approval queue'),
     )[0]['id']
     for interaction_id, text in ((I_EDITED, I_EDITED_TEXT), (I_NEIGHBOUR, I_NEIGHBOUR_TEXT)):
         database.sql(
@@ -353,17 +353,17 @@ def _reseed():
     for question_id, text in ((Q_EDITED, Q_EDITED_TEXT), (Q_NEIGHBOUR, Q_NEIGHBOUR_TEXT)):
         database.sql(
             """insert into questions (id, date, network, asker, question, topic)
-               values (%s, %s, 'linkedin', %s, %s, 'процесс')""",
+               values (%s, %s, 'linkedin', %s, %s, 'process')""",
             (question_id, '2026-11-01', ANNA, text),
         )
     lead_id = database.sql(
         """insert into leads (person, stage, pain, next_step)
-           values (%s, 'candidate', %s, 'прислать разбор очереди') returning id""",
-        (ANNA, 'каждое согласование — это переписка на три дня'),
+           values (%s, 'candidate', %s, 'send a queue review') returning id""",
+        (ANNA, 'every approval is a three-day email thread'),
     )[0]['id']
     ledger_id = database.sql(
         """insert into ledger (at, network, topic, outcome)
-           values ('2026-11-02 09:00', 'linkedin', %s, 'опубликовано') returning id""",
+           values ('2026-11-02 09:00', 'linkedin', %s, 'published') returning id""",
         (LEDGER_TOPIC,),
     )[0]['id']
 
@@ -644,7 +644,7 @@ class AddFormStillTakesTheKeyTest(AdminKeyWriteTestCase):
             'questions_form',
             {
                 'id': Q_NEW,
-                'date': '15.11.2026',
+                'date': '2026-11-15',
                 'network': 'linkedin',
                 'question': Q_NEW_TEXT,
             },
@@ -663,7 +663,7 @@ class AddFormStillTakesTheKeyTest(AdminKeyWriteTestCase):
             'questions_form',
             {
                 'id': Q_EDITED,
-                'date': '15.11.2026',
+                'date': '2026-11-15',
                 'network': 'linkedin',
                 'question': Q_NEW_TEXT,
             },
@@ -687,16 +687,16 @@ class OrdinaryEditsStillSaveTest(AdminKeyWriteTestCase):
         edits = (
             # model, admin route, form id, table, row key, column, new value
             ('People', 'admin:social_people_change', 'people_form',
-             'people', ANNA, 'headline', 'операционный директор, Yatfa'),
+             'people', ANNA, 'headline', 'operations director, Yatfa'),
             ('Interactions', 'admin:social_interactions_change', 'interactions_form',
-             'interactions', I_EDITED, 'note', 'ответили в тот же день'),
+             'interactions', I_EDITED, 'note', 'replied the same day'),
             ('Questions', 'admin:social_questions_change', 'questions_form',
-             'questions', Q_EDITED, 'yatfa_answer', 'показываем очередь согласований'),
+             'questions', Q_EDITED, 'yatfa_answer', 'we show the approval queue'),
             # The two generated keys are only known once the fixture exists.
             ('Ledger', 'admin:social_ledger_change', 'ledger_form',
-             'ledger', ledger_id, 'outcome', 'опубликовано, 12 реакций'),
+             'ledger', ledger_id, 'outcome', 'published, 12 reactions'),
             ('Leads', 'admin:social_leads_change', 'leads_form',
-             'leads', lead_id, 'next_step', 'созвон в четверг'),
+             'leads', lead_id, 'next_step', 'call on Thursday'),
         )
         for model, route, form_id, table, key, column, value in edits:
             with self.subTest(model=model):

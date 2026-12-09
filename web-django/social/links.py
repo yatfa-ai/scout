@@ -6,7 +6,7 @@ Every "where" column in `schema.sql` is free-form `text` with no CHECK —
 `--url` into its `drafts` INSERT with no `need()`, and `bin/import.mjs` copies
 whatever the backup carries. So the stored value is not trusted to be a URL at
 all, and the project's own backup proves it is often not one: three of its
-eleven drafts store a note such as `(ссылку достану при отправке)` in
+eleven drafts store a note such as `(will find the link when sending)` in
 `target_url`.
 
 Rendered unchecked, such a value becomes a live attribute: a `javascript:`
@@ -17,7 +17,7 @@ away from the queue, and a whitespace-only value links to the current page.
 The rule itself is older than this module — `social/admin.py`'s `_link`
 (slice 10) has applied it to the five admin link columns all along. It lived
 *inside* that module, so the queue page, written before it existed, had nothing
-to import and kept minting «куда» from the raw column: one rule, two render
+to import and kept minting «target» from the raw column: one rule, two render
 sites, applied in one of them. It lives here so a third site cannot drift the
 same way.
 

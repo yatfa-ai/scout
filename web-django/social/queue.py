@@ -28,7 +28,7 @@ Three details below are parity with the Node routes rather than style:
 One deviation from a literal reading of the Node routes, and the reason it is
 parity rather than a departure: `edit` normalises the submitted body's line
 endings to LF before storing it. `web/index.html` posts `textarea.value` — the
-DOM getter, which is LF-only — while this app's «Правка» posts the textarea
+DOM getter, which is LF-only — while this app's «Edit» posts the textarea
 through a real form submission, and the HTML form payload rule rewrites every
 newline to CRLF. Storing the payload raw therefore rewrites a draft on a save
 that edited nothing, and the stored convention everywhere else in the project
@@ -46,7 +46,7 @@ from .models import Drafts
 
 # The gate's own answer to a write its status precondition refused, verbatim
 # from `web/server.mjs`: a refusal is not an error, it is "nothing changed".
-NO_CHANGE = 'ничего не изменилось (статус не тот)'
+NO_CHANGE = 'nothing changed (wrong status)'
 
 # The statuses an operator can still act on: `edit` and `skip` accept both,
 # mirroring `status in ('waiting','approved')` in the two Node routes.

@@ -2,7 +2,7 @@
 
 `social/templates/social/queue.html` carries the draft body twice: in the
 `<pre class="text">` the approver reads, and in the `<textarea name="body">`
-«Правка» hands back. HTML tree construction drops a single newline immediately
+«Edit» hands back. HTML tree construction drops a single newline immediately
 after the start tag of a `pre` or a `textarea`, so with the body written flush
 against either start tag a body whose own first character is a newline loses it
 *in the parser*: the card shows a text that is not the stored one, the editor
@@ -12,7 +12,7 @@ closed for line endings — a save that edited nothing rewrites the draft —
 arriving from the render side instead of the submit side.
 
 The trigger is one ordinary gesture: an operator who types a blank line above
-the text in «Правка» and saves stores a body beginning with exactly one LF
+the text in «Edit» and saves stores a body beginning with exactly one LF
 (`queue._lf` collapses the payload's CRLF and is deliberately not `.strip()`).
 From that moment the blank line is invisible on the page and the next save
 deletes it. The fix is Django's own widget shape — one newline between the
@@ -75,15 +75,15 @@ OPERATOR = 'queue-leading-newline-tests-operator'
 
 # The body an operator produces by typing a blank line above the text: exactly
 # one LF, which is the one character HTML drops after a start tag.
-LEADING_BODY = '\nпервая строка пустая, текст идёт ниже'
+LEADING_BODY = '\nfirst line is blank, text follows below'
 
 # Two LFs, so "the parser drops one" is told apart from "the template drops
 # them all": a fix that swallowed the whole run would pass with one newline.
-DOUBLE_BODY = '\n\nдве пустые строки сверху, потом текст'
+DOUBLE_BODY = '\n\ntwo blank lines on top, then text'
 
 # An ordinary multi-line body, no leading whitespace: the shape every control
 # protects, and the one a second newline in the template would damage.
-PLAIN_BODY = 'обычный черновик\n\nсо вторым абзацем'
+PLAIN_BODY = 'plain draft\n\nwith a second paragraph'
 
 SENT_URL = 'https://linkedin.example/posts/sent-one'
 
@@ -93,7 +93,7 @@ FIXTURE = {
     'double': ('waiting', 'comment', DOUBLE_BODY),
     'plain': ('waiting', 'comment', PLAIN_BODY),
     'empty': ('waiting', 'connect', ''),
-    'sent': ('sent', 'comment', 'уже отправлено'),
+    'sent': ('sent', 'comment', 'already sent'),
 }
 
 # The card and the two elements that carry the body, as the template renders
@@ -102,7 +102,7 @@ FIXTURE = {
 CARD_OPEN = '<article class="card'
 PRE_OPEN = '<pre class="text">'
 PRE_CLOSE = '</pre>'
-TEXTAREA_OPEN = '<textarea name="body" aria-label="текст черновика">'
+TEXTAREA_OPEN = '<textarea name="body" aria-label="draft text">'
 TEXTAREA_CLOSE = '</textarea>'
 
 # The hidden field every card's forms carry; the only way to identify a card
@@ -206,7 +206,7 @@ def _seed():
             """insert into drafts (network, kind, status, body, target_note)
                values ('linkedin', %s, %s, %s, %s)
                returning id""",
-            (kind, status, body, f'черновик {key}'),
+            (kind, status, body, f'draft {key}'),
         )[0]
         ids[key] = row['id']
 
@@ -309,11 +309,11 @@ class QueueBodyLeadingNewlineTestCase(unittest.TestCase):
         return _element_value(self.card(key), PRE_OPEN, PRE_CLOSE)
 
     def handed_back(self, key):
-        """The text «Правка» hands back for `key`'s draft."""
+        """The text «Edit» hands back for `key`'s draft."""
         return _element_value(self.card(key), TEXTAREA_OPEN, TEXTAREA_CLOSE)
 
     def save_unchanged(self, key):
-        """Open «Правка» and save without typing; return the row afterwards.
+        """Open «Edit» and save without typing; return the row afterwards.
 
         The one thing a browser adds is written in by hand: the HTML form
         payload rule rewrites every newline in a submitted textarea to CRLF,
@@ -344,7 +344,7 @@ class BlankFirstLineSurvivesTest(QueueBodyLeadingNewlineTestCase):
 
         self.assertEqual(handed_back, LEADING_BODY)
         self.assertTrue(
-            handed_back.startswith('\n'), '«Правка» must hand back the blank first line'
+            handed_back.startswith('\n'), '«Edit» must hand back the blank first line'
         )
 
     def test_a_body_beginning_with_two_newlines_is_shown_with_both(self):
@@ -386,7 +386,7 @@ class OrdinaryBodyIsUntouchedTest(QueueBodyLeadingNewlineTestCase):
 
         self.assertEqual(handed_back, PLAIN_BODY)
         self.assertFalse(
-            handed_back.startswith('\n'), '«Правка» must not invent a blank first line'
+            handed_back.startswith('\n'), '«Edit» must not invent a blank first line'
         )
 
     def test_saving_an_ordinary_body_unchanged_leaves_it_byte_identical(self):

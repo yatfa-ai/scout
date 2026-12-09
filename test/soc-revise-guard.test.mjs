@@ -78,7 +78,7 @@ let adminClient = null; // kept open: create/drop the database
 const ids = {}; // status -> draft id, filled by before()
 
 const SENT_URL = 'https://linkedin.example/posts/sent-one';
-const NEW_BODY = 'переписанный текст';
+const NEW_BODY = 'rewritten text';
 
 function connectOnce(connectionString) {
   const c = new pg.Client({ connectionString });
@@ -154,18 +154,18 @@ before(async () => {
   assert.equal(migrated.code, 0, `soc migrate failed:\n${migrated.output}`);
 
   // One draft per status. `add` can only create draft or waiting rows.
-  ids.waiting = await addDraft('waiting', 'ожидает утверждения');
-  ids.draft = await addDraft('draft', 'ещё пишется');
+  ids.waiting = await addDraft('waiting', 'awaiting approval');
+  ids.draft = await addDraft('draft', 'still writing');
 
   // Approving is the web surface's job, so these two statuses are set directly.
-  ids.approved = await addDraft('waiting', 'утверждено');
+  ids.approved = await addDraft('waiting', 'approved');
   await sql(`update drafts set status = 'approved', approved_at = now() where id = $1`, [ids.approved]);
 
-  ids.skipped = await addDraft('waiting', 'отклонено');
-  await sql(`update drafts set status = 'skipped', skip_reason = 'не сейчас' where id = $1`, [ids.skipped]);
+  ids.skipped = await addDraft('waiting', 'rejected');
+  await sql(`update drafts set status = 'skipped', skip_reason = 'not now' where id = $1`, [ids.skipped]);
 
   // The sent row is reached the real way, so its ledger and interactions rows exist.
-  ids.sent = await addDraft('waiting', 'уже отправлено');
+  ids.sent = await addDraft('waiting', 'already sent');
   await sql(`update drafts set status = 'approved', approved_at = now() where id = $1`, [ids.sent]);
   const sent = await soc(['sent', String(ids.sent), '--url', SENT_URL]);
   assert.equal(sent.code, 0, `soc sent failed:\n${sent.output}`);
@@ -215,7 +215,7 @@ test('revise on a sent draft is refused with its status on stderr, exits 3 and c
   assert.equal(r.code, 3, `a refused revise must exit 3, got ${r.code}:\n${r.output}`);
   assert.equal(r.stdout, '', 'a refusal prints nothing on stdout');
   assert.match(r.stderr, /sent/, 'the refusal should name the status the draft is actually in');
-  assert.doesNotMatch(r.stderr, /нет такого черновика/,
+  assert.doesNotMatch(r.stderr, /no such draft/,
     'an existing draft in the wrong status must not be reported as missing');
 
   assert.deepEqual(await draft(ids.sent), before, 'the refused revise must not change the row');
@@ -264,10 +264,10 @@ test('revise on a draft still being written is refused and changes no column of 
   assert.deepEqual(await draft(ids.draft), before, 'the refused revise must not change the row');
 });
 
-test('revise on an id no draft has prints «нет такого черновика» on stdout and exits 0', { timeout: 60_000 }, async t => {
+test('revise on an id no draft has prints "no such draft" on stdout and exits 0', { timeout: 60_000 }, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
   const r = await soc(['revise', '999999', '--body', NEW_BODY]);
   assert.equal(r.code, 0, `a missing draft is not an error:\n${r.output}`);
-  assert.equal(r.stdout, 'нет такого черновика\n');
+  assert.equal(r.stdout, 'no such draft\n');
   assert.equal(r.stderr, '', 'the missing-id case must not take the wrong-status branch');
 });

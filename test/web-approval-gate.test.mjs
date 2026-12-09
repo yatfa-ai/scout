@@ -10,8 +10,8 @@
 //   1. the per-route status precondition — approve only from `waiting`, unapprove only
 //      from `approved`, edit and skip only from `waiting` or `approved`;
 //   2. the no-change envelope — a refused write is NOT an error: `one()` returns null,
-//      so the server answers HTTP 200 with { error: 'ничего не изменилось (статус не
-//      тот)' }, and the row must be byte-for-byte unchanged;
+//      so the server answers HTTP 200 with { error: 'nothing changed (wrong
+//      status)' }, and the row must be byte-for-byte unchanged;
 //   3. exactly one row — the targeted draft changes and nothing else does: no sibling
 //      row is swept along, and no row is inserted or deleted.
 //
@@ -57,7 +57,7 @@ const serverPath = path.join(repoRoot, 'web', 'server.mjs');
 
 // The gate's own answer to a write its status precondition refused. Verbatim from
 // web/server.mjs: a refusal is a 200, not an error status.
-const NO_CHANGE_ENVELOPE = { error: 'ничего не изменилось (статус не тот)' };
+const NO_CHANGE_ENVELOPE = { error: 'nothing changed (wrong status)' };
 
 const SCRATCH_DB = `scout_web_gate_test_${process.pid}`;
 const CANDIDATE_DSN = [
@@ -77,8 +77,8 @@ const ids = {};         // status -> draft id, filled by before()
 let baseline = [];      // the seeded rows as before() left them, restored after each test
 
 const SENT_URL = 'https://linkedin.example/posts/sent-one';
-const NEW_BODY = 'переписанный оператором текст';
-const SKIP_REASON = 'не сейчас — тон не тот';
+const NEW_BODY = 'text rewritten by the operator';
+const SKIP_REASON = 'not now - wrong tone';
 
 // --- harness ----------------------------------------------------------------
 
@@ -200,18 +200,18 @@ before(async () => {
   assert.equal(migrated.code, 0, `soc migrate failed:\n${migrated.output}`);
 
   // `add` can only create draft or waiting rows.
-  ids.waiting = await addDraft('waiting', 'ожидает утверждения');
-  ids.sibling = await addDraft('waiting', 'второй, ждёт своей очереди');
-  ids.draft = await addDraft('draft', 'ещё пишется');
+  ids.waiting = await addDraft('waiting', 'awaiting approval');
+  ids.sibling = await addDraft('waiting', 'the second, waiting its turn');
+  ids.draft = await addDraft('draft', 'still writing');
 
-  ids.approved = await addDraft('waiting', 'утверждено');
+  ids.approved = await addDraft('waiting', 'approved');
   await sql(`update drafts set status = 'approved', approved_at = now() where id = $1`, [ids.approved]);
 
-  ids.skipped = await addDraft('waiting', 'отклонено');
-  await sql(`update drafts set status = 'skipped', skip_reason = 'прошлая причина' where id = $1`, [ids.skipped]);
+  ids.skipped = await addDraft('waiting', 'rejected');
+  await sql(`update drafts set status = 'skipped', skip_reason = 'earlier reason' where id = $1`, [ids.skipped]);
 
   // The sent row is reached the real way, so its ledger and interactions rows exist.
-  ids.sent = await addDraft('waiting', 'уже отправлено');
+  ids.sent = await addDraft('waiting', 'already sent');
   await sql(`update drafts set status = 'approved', approved_at = now() where id = $1`, [ids.sent]);
   const sent = await soc(['sent', String(ids.sent), '--url', SENT_URL]);
   assert.equal(sent.code, 0, `soc sent failed:\n${sent.output}`);

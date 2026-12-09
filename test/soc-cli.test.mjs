@@ -38,37 +38,37 @@ test('bare invocation prints help (all command names) on stdout and exits 0', ()
   }
 });
 
-test('unknown command prints «неизвестная команда: X» on stderr, help on stdout, exits 2', () => {
+test('unknown command prints "unknown command: X" on stderr, help on stdout, exits 2', () => {
   const r = soc('frobnicate');
   assert.equal(r.status, 2);
-  assert.match(r.stderr.toString(), /^неизвестная команда: frobnicate/m);
-  assert.ok(r.stdout.toString().includes('soc <команда>'), 'help should still print on stdout');
+  assert.match(r.stderr.toString(), /^unknown command: frobnicate/m);
+  assert.ok(r.stdout.toString().includes('soc <command>'), 'help should still print on stdout');
 });
 
-test('soc sent without an id refuses with «нужно: id» on stderr and exits 2 without reaching the database', () => {
+test('soc sent without an id refuses with "required: id" on stderr and exits 2 without reaching the database', () => {
   const r = soc('sent');
   assert.equal(r.status, 2);
-  assert.equal(r.stderr.toString(), 'нужно: id\n');
+  assert.equal(r.stderr.toString(), 'required: id\n');
   assert.equal(r.stdout.toString(), '');
 });
 
-test('soc show without an id refuses with «нужно: id черновика» on stderr and exits 2 without reaching the database', () => {
+test('soc show without an id refuses with "required: draft id" on stderr and exits 2 without reaching the database', () => {
   const r = soc('show');
   assert.equal(r.status, 2);
-  assert.equal(r.stderr.toString(), 'нужно: id черновика\n');
+  assert.equal(r.stderr.toString(), 'required: draft id\n');
   assert.equal(r.stdout.toString(), '');
 });
 
-test('soc add without --body or --body-file refuses with «нужно: --body или --body-file» and exits 2 without reaching the database', () => {
+test('soc add without --body or --body-file refuses with "required: --body or --body-file" and exits 2 without reaching the database', () => {
   const r = soc('add', '--network', 'linkedin', '--kind', 'comment');
   assert.equal(r.status, 2);
-  assert.equal(r.stderr.toString(), 'нужно: --body или --body-file\n');
+  assert.equal(r.stderr.toString(), 'required: --body or --body-file\n');
   assert.equal(r.stdout.toString(), '');
 });
 
-test('soc inbound without --network refuses with «нужно: --network» and exits 2 without reaching the database', () => {
+test('soc inbound without --network refuses with "required: --network" and exits 2 without reaching the database', () => {
   const r = soc('inbound');
   assert.equal(r.status, 2);
-  assert.equal(r.stderr.toString(), 'нужно: --network\n');
+  assert.equal(r.stderr.toString(), 'required: --network\n');
   assert.equal(r.stdout.toString(), '');
 });

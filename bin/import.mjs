@@ -9,7 +9,7 @@ const dir = i >= 0 ? process.argv[i + 1] : dataDir;
 
 const read = f => {
   const file = path.join(dir, f + '.jsonl');
-  if (!fs.existsSync(file)) { console.error(`нет файла ${file}, пропускаю`); return []; }
+  if (!fs.existsSync(file)) { console.error(`no file ${file}, skipping`); return []; }
   const text = fs.readFileSync(file, 'utf8').trim();
   return text ? text.split('\n').map(l => JSON.parse(l)) : [];
 };
@@ -75,10 +75,10 @@ try {
   const c = await q(`select (select count(*) from people) p, (select count(*) from interactions) i,
                             (select count(*) from questions) qn, (select count(*) from ledger) l,
                             (select count(*) from drafts) d, (select count(*) from leads) ld`);
-  console.log('перенесено:', JSON.stringify(c[0]));
+  console.log('imported:', JSON.stringify(c[0]));
 } catch (e) {
   await cli.query('rollback');
-  console.error('откат:', e.message);
+  console.error('rolled back:', e.message);
   process.exitCode = 1;
 } finally {
   cli.release();

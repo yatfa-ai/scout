@@ -2,12 +2,12 @@
 The approval queue, server-rendered. No JavaScript: the v2 anti-goals
 (knowledge scout-3) rule out a JS framework, so every action is a form POST
 that redirects back here. The card fields and the button split mirror
-`waiting()` in `web/index.html`: «Отправляй / Правка / Пропустить» on a
-`waiting` draft, «Отозвать» on an approved one.
+`waiting()` in `web/index.html`: «Approve / Edit / Skip» on a
+`waiting` draft, «Return to waiting» on an approved one.
 
 The nav row mirrors `TABS` in `web/index.html`, with the five panes the Node
 screen renders from `/api/state` pointing at the admin changelists that carry
-the same content. «Ждёт тебя» is this page, so it is the current tab and not a
+the same content. «Waiting» is this page, so it is the current tab and not a
 link; its badge is the `waiting_count` the header already shows, so the nav
 costs no extra query.
 {% endcomment %}<!doctype html>
@@ -15,7 +15,7 @@ costs no extra query.
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Scout — очередь</title>
+<title>Scout — queue</title>
 <style>
   :root { --bg:#f6f6f3; --card:#fff; --ink:#161614; --mute:#6b6b64; --line:#e3e2da; --accent:#2a78d6; --ok:#0a7a2f; --warn:#b45309; --bad:#b42318; }
   @media (prefers-color-scheme: dark) { :root { --bg:#141413; --card:#1d1d1b; --ink:#ecebe6; --mute:#9a9a92; --line:#2e2e2b; --accent:#6aa8ff; --ok:#4cc77a; --warn:#e0a24a; --bad:#ff7a6e; } }
@@ -60,22 +60,22 @@ costs no extra query.
 </head>
 <body>
 <header>
-  <h1>Scout — очередь утверждения</h1>
-  <span class="sub">{{ waiting_count }} ждёт · {{ approved_count }} утверждено</span>
+  <h1>Scout — approval queue</h1>
+  <span class="sub">{{ waiting_count }} waiting · {{ approved_count }} approved</span>
 </header>
 
 <nav>
-  <span class="on">Ждёт тебя{% if waiting_count %}<span class="badge">{{ waiting_count }}</span>{% endif %}</span>
-  {% comment %} «Ушло» is the ledger, not a `sent` listing: `sent()` in
-  web/index.html renders `S.ledger`. «Ответы нам» carries the admin's own
+  <span class="on">Waiting{% if waiting_count %}<span class="badge">{{ waiting_count }}</span>{% endif %}</span>
+  {% comment %} «Sent» is the ledger, not a `sent` listing: `sent()` in
+  web/index.html renders `S.ledger`. «Inbound» carries the admin's own
   filter value, so the tab lands on `direction = 'in'` — the set that pane
   shows — rather than on every interaction. {% endcomment %}
-  <a href="{% url 'admin:social_ledger_changelist' %}">Ушло</a>
-  <a href="{% url 'admin:social_leads_changelist' %}">Лиды</a>
-  <a href="{% url 'admin:social_questions_changelist' %}">Вопросы рынка</a>
-  <a href="{% url 'admin:social_interactions_changelist' %}?direction__exact=in">Ответы нам</a>
-  <a href="{% url 'admin:social_people_changelist' %}">Люди</a>
-  <a href="{% url 'admin:index' %}">Админка</a>
+  <a href="{% url 'admin:social_ledger_changelist' %}">Sent</a>
+  <a href="{% url 'admin:social_leads_changelist' %}">Leads</a>
+  <a href="{% url 'admin:social_questions_changelist' %}">Questions</a>
+  <a href="{% url 'admin:social_interactions_changelist' %}?direction__exact=in">Inbound</a>
+  <a href="{% url 'admin:social_people_changelist' %}">People</a>
+  <a href="{% url 'admin:index' %}">Admin</a>
 </nav>
 
 {% if messages %}
@@ -85,20 +85,20 @@ costs no extra query.
 {% endif %}
 
 <main>
-<p class="help">«Отправляй» относится только к этой карточке: другие черновики не трогаются. После нажатия агент отправит текст и перенесёт карточку в «Ушло». «Правка» возвращает карточку в ожидание: утверждать придётся заново.</p>
+<p class="help">«Approve» applies to this card only: other drafts are not touched. After you press it, the agent sends the text and moves the card to «Sent». «Edit» returns the card to waiting: you will have to approve it again.</p>
 {% for draft in drafts %}
 <article class="card{% if draft.status == 'approved' %} approved{% endif %}">
   <div class="meta">
     <span class="tag">{{ draft.get_network_display }}</span>
     <span class="tag">{{ draft.get_kind_display }}</span>
-    {% comment %} «куда» is an anchor only when `target_href` is set — the view
+    {% comment %} «target» is an anchor only when `target_href` is set — the view
     puts the scheme-checked value there (`social/links.py`). A `target_url`
     the check rejects is prose, not an address, so it reads as itself: in
     full, unlike the admin's truncated cell, because the card is a reading
-    surface and `(ссылку достану при отправке)` is information the approver
+    surface and `(will find the link when sending)` is information the approver
     wants intact. `.tag` is the same span the two labels above use. {% endcomment %}
-    {% if draft.target_href %}<a href="{{ draft.target_href }}" target="_blank" rel="noopener">куда</a>{% elif draft.target_url %}<span class="tag">{{ draft.target_url }}</span>{% endif %}
-    {% if draft.status == 'approved' %}<span class="stamp">утверждено {{ draft.approved_at|date:"d.m H:i" }} — агент отправит</span>{% endif %}
+    {% if draft.target_href %}<a href="{{ draft.target_href }}" target="_blank" rel="noopener">target</a>{% elif draft.target_url %}<span class="tag">{{ draft.target_url }}</span>{% endif %}
+    {% if draft.status == 'approved' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — agent will send</span>{% endif %}
   </div>
   {% if draft.target_note %}<div class="note">{{ draft.target_note }}</div>{% endif %}
   {% comment %} The newline between the start tag and the body is load-bearing,
@@ -110,45 +110,45 @@ costs no extra query.
   invent a blank first line on every ordinary body. {% endcomment %}
   <pre class="text">
 {{ draft.body }}</pre>
-  {% if draft.facts %}<div class="facts"><b>Факты:</b> {{ draft.facts }}</div>{% endif %}
-  {% if draft.question %}<div class="ask"><b>Вопрос к тебе:</b> {{ draft.question }}</div>{% endif %}
+  {% if draft.facts %}<div class="facts"><b>Facts:</b> {{ draft.facts }}</div>{% endif %}
+  {% if draft.question %}<div class="ask"><b>Question for you:</b> {{ draft.question }}</div>{% endif %}
   <div class="actions">
     {% if draft.status == 'waiting' %}
       <form method="post" action="{% url 'queue_approve' %}">
         {% csrf_token %}<input type="hidden" name="id" value="{{ draft.id }}">
-        <button class="btn go" type="submit">Отправляй</button>
+        <button class="btn go" type="submit">Approve</button>
       </form>
       <form method="post" action="{% url 'queue_skip' %}">
         {% csrf_token %}<input type="hidden" name="id" value="{{ draft.id }}">
-        <input type="text" name="reason" placeholder="почему пропускаем (можно пусто)">
-        <button class="btn" type="submit">Пропустить</button>
+        <input type="text" name="reason" placeholder="why skip (optional)">
+        <button class="btn" type="submit">Skip</button>
       </form>
       {% comment %} The editor is collapsed, so the body is not shown twice.
       `details` opens it with no JavaScript, the way `edit()` does in
       web/index.html. {% endcomment %}
       <details class="edit">
-        <summary class="btn">Правка</summary>
+        <summary class="btn">Edit</summary>
         <form method="post" action="{% url 'queue_edit' %}">
           {% csrf_token %}<input type="hidden" name="id" value="{{ draft.id }}">
           {% comment %} One newline after the start tag, exactly as above and
           as Django's own `textarea.html` widget does: the parser drops it, so
           this is what hands a body back unchanged when its first character is
           a newline. Never two. {% endcomment %}
-          <textarea name="body" aria-label="текст черновика">
+          <textarea name="body" aria-label="draft text">
 {{ draft.body }}</textarea>
-          <button class="btn go" type="submit">Сохранить правку</button>
+          <button class="btn go" type="submit">Save edit</button>
         </form>
       </details>
     {% else %}
       <form method="post" action="{% url 'queue_unapprove' %}">
         {% csrf_token %}<input type="hidden" name="id" value="{{ draft.id }}">
-        <button class="btn" type="submit">Отозвать</button>
+        <button class="btn" type="submit">Return to waiting</button>
       </form>
     {% endif %}
   </div>
 </article>
 {% empty %}
-<div class="empty">Ничего не ждёт. Агент принесёт новое сюда.</div>
+<div class="empty">Nothing waiting. The agent will bring new items here.</div>
 {% endfor %}
 </main>
 </body>

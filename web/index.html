@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -48,12 +48,12 @@
 <main id="view"></main>
 
 <script>
-const TABS = [['waiting','Ждёт тебя'],['sent','Ушло'],['leads','Лиды'],['questions','Вопросы рынка'],['inbound','Ответы нам'],['people','Люди']];
+const TABS = [['waiting','waiting'],['sent','sent'],['leads','leads'],['questions','questions'],['inbound','inbound'],['people','people']];
 let S = null, tab = 'waiting', onlyUs = false;
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const when = s => s ? new Date(s).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
+const when = s => s ? new Date(s).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
 const NET = { linkedin:'LinkedIn', x:'X', reddit:'Reddit' };
-const KIND = { post:'пост', comment:'комментарий', reply:'ответ', thread:'тред' };
+const KIND = { post:'post', comment:'comment', reply:'reply', thread:'thread' };
 
 async function api(path, body) {
   const r = await fetch(path, body ? { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) } : {});
@@ -63,7 +63,7 @@ async function load() { S = await api('/api/state'); render(); }
 
 function render() {
   const waitingN = S.waiting.filter(d => d.status === 'waiting').length;
-  document.getElementById('sub').textContent = `${waitingN} ждёт · ${S.waiting.length - waitingN} утверждено · ${S.sent.length} отправлено`;
+  document.getElementById('sub').textContent = `${waitingN} waiting · ${S.waiting.length - waitingN} approved · ${S.sent.length} sent`;
   document.getElementById('tabs').innerHTML = TABS.map(([k, t]) =>
     `<button class="${k===tab?'on':''}" onclick="go('${k}')">${t}${k==='waiting'&&waitingN?`<span class="badge">${waitingN}</span>`:''}</button>`).join('');
   document.getElementById('view').innerHTML = ({ waiting, sent, leads, questions, inbound, people })[tab]();
@@ -71,79 +71,79 @@ function render() {
 function go(t) { tab = t; render(); }
 
 function waiting() {
-  if (!S.waiting.length) return '<div class="empty">Ничего не ждёт. Агент принесёт новое сюда.</div>';
-  return '<p class="help">«Отправляй» относится только к этой карточке: другие черновики не трогаются. После нажатия агент отправит текст и перенесёт карточку в «Ушло».</p>' +
+  if (!S.waiting.length) return '<div class="empty">Nothing is waiting. The agent will bring new items here.</div>';
+  return '<p class="help">"Approve" applies to this card only; other drafts are not touched. After you click it, the agent sends the text and moves the card to "sent".</p>' +
     S.waiting.map(d => `
     <div class="card ${d.status==='approved'?'approved':''}" id="d${d.id}">
       <div class="meta"><span class="tag">${NET[d.network]}</span><span class="tag">${KIND[d.kind]}</span>
-        ${d.target_url ? `<a href="${esc(d.target_url)}" target="_blank" rel="noopener">куда</a>` : ''}
-        ${d.status==='approved' ? `<span class="stamp">утверждено ${when(d.approved_at)} — агент отправит</span>` : ''}</div>
+        ${d.target_url ? `<a href="${esc(d.target_url)}" target="_blank" rel="noopener">target</a>` : ''}
+        ${d.status==='approved' ? `<span class="stamp">approved ${when(d.approved_at)} - the agent will send it</span>` : ''}</div>
       <div class="note">${esc(d.target_note)}</div>
       <pre class="text" id="t${d.id}">${esc(d.body)}</pre>
-      ${d.facts ? `<div class="facts"><b>Факты:</b> ${esc(d.facts)}</div>` : ''}
-      ${d.question ? `<div class="ask"><b>Вопрос к тебе:</b> ${esc(d.question)}</div>` : ''}
+      ${d.facts ? `<div class="facts"><b>Facts:</b> ${esc(d.facts)}</div>` : ''}
+      ${d.question ? `<div class="ask"><b>Question for you:</b> ${esc(d.question)}</div>` : ''}
       <div class="row" id="r${d.id}">
         ${d.status==='waiting'
-          ? `<button class="btn go" onclick="approve(${d.id})">Отправляй</button>
-             <button class="btn" onclick="edit(${d.id})">Правка</button>
-             <button class="btn" onclick="skip(${d.id})">Пропустить</button>`
-          : `<button class="btn" onclick="unapprove(${d.id})">Отозвать</button>`}
+          ? `<button class="btn go" onclick="approve(${d.id})">Approve</button>
+             <button class="btn" onclick="edit(${d.id})">Edit</button>
+             <button class="btn" onclick="skip(${d.id})">Skip</button>`
+          : `<button class="btn" onclick="unapprove(${d.id})">Return to waiting</button>`}
       </div>
     </div>`).join('');
 }
 
 async function approve(id) {
-  if (!confirm('Утвердить к отправке именно этот текст?')) return;
+  if (!confirm('Approve exactly this text for sending?')) return;
   await api('/api/approve', { id }); load();
 }
 async function unapprove(id) { await api('/api/unapprove', { id }); load(); }
 async function skip(id) {
-  const reason = prompt('Почему пропускаем? (можно пусто)'); if (reason === null) return;
+  const reason = prompt('Why skip? (may be empty)'); if (reason === null) return;
   await api('/api/skip', { id, reason }); load();
 }
 function edit(id) {
   const d = S.waiting.find(x => x.id == id);
   document.getElementById('t'+id).outerHTML = `<textarea id="e${id}">${esc(d.body)}</textarea>`;
   document.getElementById('r'+id).innerHTML =
-    `<button class="btn go" onclick="saveEdit(${id})">Сохранить правку</button><button class="btn" onclick="load()">Отмена</button>`;
+    `<button class="btn go" onclick="saveEdit(${id})">Save edit</button><button class="btn" onclick="load()">Cancel</button>`;
 }
 async function saveEdit(id) { await api('/api/edit', { id, body: document.getElementById('e'+id).value }); load(); }
 
 function sent() {
-  if (!S.sent.length && !S.ledger.length) return '<div class="empty">Пока ничего.</div>';
-  return `<table><tr><th>Когда</th><th>Сеть</th><th>Что</th><th>Итог</th></tr>` +
+  if (!S.sent.length && !S.ledger.length) return '<div class="empty">Nothing yet.</div>';
+  return `<table><tr><th>When</th><th>Network</th><th>What</th><th>Outcome</th></tr>` +
     S.ledger.map(l => `<tr><td>${esc(l.at)}</td><td>${esc(l.network)}</td>
       <td>${l.url ? `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.topic)}</a>` : esc(l.topic)}</td><td>${esc(l.outcome)}</td></tr>`).join('') + '</table>';
 }
 
 function questions() {
   const rows = S.questions.filter(q => !onlyUs || q.to_us);
-  return `<div class="filter"><label><input type="checkbox" ${onlyUs?'checked':''} onchange="onlyUs=this.checked;render()"> только те, что спросили нас</label>
-    <span class="meta">${rows.length} из ${S.questions.length}</span></div>
-    <table><tr><th>Дата</th><th>Вопрос</th><th>Кто</th><th>Тема</th><th>Что у нас есть</th></tr>` +
+  return `<div class="filter"><label><input type="checkbox" ${onlyUs?'checked':''} onchange="onlyUs=this.checked;render()"> only those asked to us</label>
+    <span class="meta">${rows.length} of ${S.questions.length}</span></div>
+    <table><tr><th>Date</th><th>Question</th><th>Who</th><th>Topic</th><th>What we have</th></tr>` +
     rows.map(q => `<tr><td>${esc(String(q.date).slice(0,10))}</td>
-      <td>${q.to_us?'<span class="us">нас · </span>':''}${q.url?`<a href="${esc(q.url)}" target="_blank" rel="noopener">${esc(q.question)}</a>`:esc(q.question)}</td>
+      <td>${q.to_us?'<span class="us">us · </span>':''}${q.url?`<a href="${esc(q.url)}" target="_blank" rel="noopener">${esc(q.question)}</a>`:esc(q.question)}</td>
       <td>${esc(q.asker_name || q.asker_role)}</td><td>${esc(q.topic)}</td><td>${esc(q.yatfa_answer)}</td></tr>`).join('') + '</table>';
 }
 
-const STAGE = {candidate:'кандидат',commented:'прокомментировали (ждём их хода)',connected:'коннект принят',talking:'сами написали',client:'клиент',dead:'закрыт'};
+const STAGE = {candidate:'candidate',commented:'commented (waiting for their move)',connected:'connection accepted',talking:'they wrote first',client:'client',dead:'closed'};
 function leads() {
-  if (!S.leads.length) return '<div class="empty">Лидов пока нет — агент приносит кандидатов, ты решаешь, с кем знакомиться.</div>';
-  return '<p class="help">Цель — чтобы они написали сами: комментируем их посты и ждём ответа; если тред затух — коннект с запиской; личка — только если коннект приняли. Никаких массовых личок.</p>' +
+  if (!S.leads.length) return '<div class="empty">No leads yet. The agent brings candidates; you decide whom to approach.</div>';
+  return '<p class="help">The goal is for them to write first: we comment on their posts and wait for a reply; if the thread fades, a connection request with a note; a DM only after the connection is accepted. No mass DMs.</p>' +
     S.leads.map(l => '<div class="card"><div class="meta"><span class="tag">' + (STAGE[l.stage]||l.stage) + '</span><span>' + esc(l.name) + ' · ' + NET[l.network] + '</span>' +
-      (l.profile ? '<a href="' + esc(l.profile) + '" target="_blank" rel="noopener">профиль</a>' : '') + '</div>' +
+      (l.profile ? '<a href="' + esc(l.profile) + '" target="_blank" rel="noopener">profile</a>' : '') + '</div>' +
       '<div class="note">' + esc(l.headline) + '</div>' +
-      (l.pain ? '<div class="facts"><b>Их боль:</b> ' + esc(l.pain) + '</div>' : '') +
-      (l.next_step ? '<div class="ask"><b>Следующий шаг:</b> ' + esc(l.next_step) + '</div>' : '') + '</div>').join('');
+      (l.pain ? '<div class="facts"><b>Their pain:</b> ' + esc(l.pain) + '</div>' : '') +
+      (l.next_step ? '<div class="ask"><b>Next step:</b> ' + esc(l.next_step) + '</div>' : '') + '</div>').join('');
 }
 function inbound() {
-  if (!S.inbound.length) return '<div class="empty">Ответов нам пока нет.</div>';
+  if (!S.inbound.length) return '<div class="empty">No replies to us yet.</div>';
   return S.inbound.map(i => `<div class="card"><div class="meta"><span class="tag">${NET[i.network]}</span><span>${esc(i.person_name || i.person)}</span><span>${esc(i.ts)}</span>
-    ${i.post_url?`<a href="${esc(i.post_url)}" target="_blank" rel="noopener">ветка</a>`:''}</div><pre class="text">${esc(i.text)}</pre></div>`).join('');
+    ${i.post_url?`<a href="${esc(i.post_url)}" target="_blank" rel="noopener">thread</a>`:''}</div><pre class="text">${esc(i.text)}</pre></div>`).join('');
 }
 
 function people() {
-  return `<table><tr><th>Имя</th><th>Сеть</th><th>Кто</th><th>Статус</th><th>Сообщений</th></tr>` +
+  return `<table><tr><th>Name</th><th>Network</th><th>Who</th><th>Status</th><th>Messages</th></tr>` +
     S.people.map(p => `<tr><td>${p.profile?`<a href="${esc(p.profile)}" target="_blank" rel="noopener">${esc(p.name)}</a>`:esc(p.name)}</td>
       <td>${esc(p.network)}</td><td>${esc(p.headline)}</td><td>${esc(p.status)}</td><td>${p.n}</td></tr>`).join('') + '</table>';
 }

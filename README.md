@@ -76,7 +76,7 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   unapprove, edit and skip, each a form POST through the same guarded transitions as the Node
   web app (`web/server.mjs`, the parity reference). `/` redirects there, and for a visitor who
   is not logged in it ends at the admin login and comes back to the queue afterwards.
-- **The admin over the six tables**, reachable from the queue's tab row: the send log («Ушло»),
+- **The admin over the six tables**, reachable from the queue's tab row: the send log (*Sent*),
   leads, market questions, the replies to us (`direction = in`) and people. Its changelists
   carry the content the Node screen puts in front of the operator, so each pane is readable
   without opening a detail page. `drafts` is listed there too, but view-only — the queue owns
@@ -136,7 +136,7 @@ every model stays unmanaged, that no HTTP client is imported anywhere under `web
 admin, that the admin's add forms ask for no machine timestamp while the three operator-supplied
 ones stay required, that the admin's own CSS and JS answer 200 with `DEBUG` off while nothing
 outside Django's admin asset directory is reachable through that route, and the front door: `/`
-goes to the queue, «Открыть сайт» in the admin goes there too, and the queue's tab row goes to
+goes to the queue, "View site" in the admin goes there too, and the queue's tab row goes to
 the right admin pane. The configuration half of all
 that needs neither a database nor a configured variable. The half that renders pages — the
 queue's transitions, the changelist columns, what an admin add or edit does to the timestamps and
@@ -160,7 +160,7 @@ this repository. Keep backups somewhere private.
 `people` holds contacts; `leads` holds one row per person (`leads.person` is unique) with a
 stage, in order: `candidate` → `commented` (we commented, waiting for their move) → `connected`
 (connection accepted) → `talking` (they wrote first) → `client` | `dead`. The web screen shows
-them on the *Лиды* tab.
+them on the *Leads* tab.
 
 ```sh
 node bin/lead.mjs list                                      # leads by funnel stage
