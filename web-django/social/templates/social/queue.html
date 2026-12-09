@@ -112,6 +112,13 @@ costs no extra query.
 {{ draft.body }}</pre>
   {% if draft.facts %}<div class="facts"><b>Facts:</b> {{ draft.facts }}</div>{% endif %}
   {% if draft.question %}<div class="ask"><b>Question for you:</b> {{ draft.question }}</div>{% endif %}
+  {% comment %} The last send attempt that did not go out (`soc failed`). The draft
+  is back in `waiting`, so this sits beside the Approve / Edit / Skip row: the
+  approver's two existing answers — Approve to let it be tried again, Skip to give
+  up — are exactly the decision this reason is asking for. Labelled "last" because
+  nothing clears it on re-approval, so a reason can outlive the attempt that wrote
+  it; `.ask` is the same block the question above uses. {% endcomment %}
+  {% if draft.fail_reason %}<div class="ask"><b>Last send attempt failed:</b> {{ draft.fail_reason }}</div>{% endif %}
   <div class="actions">
     {% if draft.status == 'waiting' %}
       <form method="post" action="{% url 'queue_approve' %}">

@@ -42,6 +42,23 @@ ALTER TABLE drafts DROP CONSTRAINT IF EXISTS drafts_kind_check;
 ALTER TABLE drafts ADD CONSTRAINT drafts_kind_check
   CHECK (kind IN ('post','comment','reply','thread','connect','dm'));
 
+-- A send attempt that did not go out. Written by `soc failed <id> --reason "..."`:
+-- the draft goes back to `waiting` (the same "this needs the approver again" state
+-- `soc revise` and both edit routes already use), and these two columns say why the
+-- last attempt failed and when. Nullable with no default -- an adoption, so every
+-- draft written before this existed reads exactly as it did.
+--
+-- Deliberately NOT a sixth `status` value and deliberately not `skip_reason`:
+-- `drafts_status_check` is unchanged, so nothing that branches on status has to
+-- learn a new one, and `skipped`/`skip_reason` is the approver's own decline,
+-- written only by the two human queue routes. A failed attempt is not a decline.
+--
+-- Two columns rather than one: the stamp is what makes a reason that is still
+-- here after a re-approval read as history ("last send attempt failed") rather
+-- than as a live state. Nothing clears them -- that is out of scope by decision.
+ALTER TABLE drafts ADD COLUMN IF NOT EXISTS fail_reason text;
+ALTER TABLE drafts ADD COLUMN IF NOT EXISTS failed_at timestamptz;
+
 -- Campaigns: the outreach a draft belongs to. One row per campaign, named once
 -- (campaigns_name_uniq) so an operator can say "which campaign" about a draft.
 -- The key is a surrogate `bigserial`, not the name: a name is exactly the value

@@ -192,8 +192,9 @@ same `waiting → approved` cycle. Scout has no bulk-messaging feature.
 
 Scout stays a queue and a record. Anything that connects to a platform lives in a separate add-on
 outside this repository: it reads approved drafts from the same database and records the outcome
-with `soc sent <id> --url <link>`. Each add-on follows the terms of the platforms it connects to and
-is maintained by whoever runs it.
+with `soc sent <id> --url <link>`, or — when the attempt did not go out — `soc failed <id> --reason
+"..."`, which hands the draft back to the approver with the reason on it. Each add-on follows the
+terms of the platforms it connects to and is maintained by whoever runs it.
 
 ## Layout
 
