@@ -162,7 +162,28 @@ const commands = {
     out(row);
   },
 
-  // soc sent <id> --url <url of what was sent> [--outcome "..."]
+  // soc sent <id> --url <url of what was sent> [--outcome "..."] [--addon <name>]
+  //
+  // `--addon` attributes the report: the name is written onto BOTH rows the report creates (the
+  // ledger row and the out-interaction), which is what makes `select addon, count(*) from ledger
+  // group by addon` answerable -- the query a per-add-on limit needs. Optional by the same decision
+  // as on commands.approved: bare `soc sent` is byte-identical to what it has always been and
+  // stores NULL, which is what keeps the existing add-on working (scout-ext/lib/scout.mjs#markSent
+  // calls `soc(['sent', id, '--url', url, '--outcome', outcome])` and names nobody).
+  //
+  // An UNREGISTERED name is refused with exit 3 and nothing written: a typo must never be stored as
+  // an identity, and refusing is safe here only BECAUSE this report is a transaction -- the rollback
+  // leaves the draft `approved`, so the add-on's retry succeeds once it registers. A PAUSED add-on
+  // is NOT refused: it may already have published the message, and refusing the report would lose a
+  // send from the ledger for good (it cannot retry while paused). That is slice 4's own decision --
+  // the registry gate sits on the hand-out path, not on the reporting path.
+  //
+  // The lookup is cli.query, not one(): q()/one() go to the POOL, i.e. outside this transaction, and
+  // the refusal must `rollback` before exiting or the draft stays locked until the connection drops.
+  // ⚠️ `rest.includes('--addon')` and not `flag('addon')` alone -- lib/cli.mjs#makeFlag returns
+  // undefined for a trailing flag, so the naive form silently stores NULL for `soc sent 1 --url x
+  // --addon`. Resolved where `need(flag('url'), …)` sits: after the status check, before the writes,
+  // so a usage refusal exits 2 with nothing committed.
   //
   // One report is one transaction on one connection (the frame of bin/import.mjs): connect, begin, the
   // guard SELECT with `for update`, the three writes, commit. Both status refusals roll back before they
@@ -193,14 +214,23 @@ const commands = {
         process.exit(3);
       }
       const url = need(flag('url'), '--url of what was sent');
+      const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
+      if (addon !== null) {
+        const a = (await cli.query(`select name from addons where name = $1`, [addon])).rows[0] ?? null;
+        if (!a) {
+          await cli.query('rollback');
+          console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
+          process.exit(3);
+        }
+      }
       await cli.query(`update drafts set status = 'sent', sent_at = now(), sent_url = $2 where id = $1`, [id, url]);
       const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-      await cli.query(`insert into ledger (at, network, topic, url, outcome) values ($1,$2,$3,$4,$5)`,
-        [stamp, d.network, (d.target_note || d.body).slice(0, 140), url, flag('outcome')]);
+      await cli.query(`insert into ledger (at, network, topic, url, outcome, addon) values ($1,$2,$3,$4,$5,$6)`,
+        [stamp, d.network, (d.target_note || d.body).slice(0, 140), url, flag('outcome'), addon]);
       const iid = `${d.network.slice(0, 2)}-${stamp.slice(0, 10).replaceAll('-', '')}-d${id}`;
-      await cli.query(`insert into interactions (id, ts, network, direction, kind, person, post_url, parent_url, text, draft_id)
-               values ($1,$2,$3,'out',$4,$5,$6,$7,$8,$9) on conflict (id) do nothing`,
-        [iid, stamp, d.network, d.kind, d.target_person, url, d.target_url, d.body, id]);
+      await cli.query(`insert into interactions (id, ts, network, direction, kind, person, post_url, parent_url, text, draft_id, addon)
+               values ($1,$2,$3,'out',$4,$5,$6,$7,$8,$9,$10) on conflict (id) do nothing`,
+        [iid, stamp, d.network, d.kind, d.target_person, url, d.target_url, d.body, id, addon]);
       await cli.query('commit');
       out({ id: Number(id), status: 'sent', interaction: iid });
     } catch (e) {
@@ -265,7 +295,7 @@ const commands = {
     }
   },
 
-  // soc inbound --network linkedin --person id --text "..." --url ... [--id key] [--reply-to interaction_id] [--kind ...] [--ts ...] [--note ...]
+  // soc inbound --network linkedin --person id --text "..." --url ... [--id key] [--reply-to interaction_id] [--kind ...] [--ts ...] [--note ...] [--addon <name>]
   //
   // The reply-received report, and the one report of the three an add-on genuinely retries: a network
   // read that saw the same reply twice, a crashed run resumed, an operator re-running the line by hand.
@@ -287,6 +317,16 @@ const commands = {
   // tell a repeated report from a repeated message without a platform id — so the default is
   // conservative in the direction that never loses a real reply. `--id` is the caller's own idempotency
   // key and closes the window for good.
+  //
+  // `--addon` attributes the in-interaction, on the same terms as commands.sent: optional (bare
+  // `inbound` stores NULL), an unregistered name refused with exit 3 and no row, a PAUSED add-on
+  // accepted and attributed. ⚠️ The guard here is NOT commands.sent's code: this command is a
+  // single pooled insert, with no transaction, no `cli` and nothing to roll back, so the lookup is
+  // a plain one() and the refusal is the message plus process.exit(3). It is resolved before the
+  // insert, so a refusal -- usage (exit 2, trailing `--addon`) or registry (exit 3) -- writes
+  // nothing. `addon` is deliberately NOT part of the id digest: who reported a reply does not make
+  // it a different reply, so a retry naming the add-on is still the same row and still answers
+  // `inserted: false` with its first report's attribution intact (`do nothing` updates no column).
   async inbound() {
     const ts = flag('ts', new Date().toISOString().slice(0, 16).replace('T', ' '));
     const network = need(flag('network'), '--network');
@@ -296,14 +336,19 @@ const commands = {
     const replyTo = flag('reply-to');
     const text = need(flag('text'), '--text');
     const note = flag('note');
+    const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
+    if (addon !== null && !await one(`select name from addons where name = $1`, [addon])) {
+      console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
+      process.exit(3);
+    }
     const digest = createHash('sha256')
       .update([network, ts, kind, person, url, replyTo, text].map(v => v ?? '').join('\0'))
       .digest('hex').slice(0, 12);
     const id = flag('id', `${network.slice(0, 2)}-in-${ts.replace(/\D/g, '').slice(0, 12)}-${digest}`);
     const rows = await q(
-      `insert into interactions (id, ts, network, direction, kind, person, post_url, in_reply_to, text, note)
-             values ($1,$2,$3,'in',$4,$5,$6,$7,$8,$9) on conflict (id) do nothing returning id`,
-      [id, ts, network, kind, person, url, replyTo, text, note]);
+      `insert into interactions (id, ts, network, direction, kind, person, post_url, in_reply_to, text, note, addon)
+             values ($1,$2,$3,'in',$4,$5,$6,$7,$8,$9,$10) on conflict (id) do nothing returning id`,
+      [id, ts, network, kind, person, url, replyTo, text, note, addon]);
     out({ id, inserted: rows.length === 1 });
   },
 
@@ -351,9 +396,9 @@ const commands = {
   addons                        the add-on registry: name, enabled, note, and why a paused one is paused
   addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."]   register an add-on or pause/resume it; --enabled false records the reason, --enabled true clears it, omitting --enabled leaves the flag unchanged
   pace [--network <network>]   time of the last send and number of sends in the last 24 hours
-  sent <id> --url <url> [--outcome ...]   approved only
+  sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered)
   failed <id> --reason "..."    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out)
-  inbound --network --text [--id --person --url --reply-to --kind --ts --note]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key)
+  inbound --network --text [--id --person --url --reply-to --kind --ts --note --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching"
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);

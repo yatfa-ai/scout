@@ -67,10 +67,11 @@ try {
   const inter = read('interactions');
   for (const r of inter) {           // insert without in_reply_to first, so row order does not matter
     await cli.query(
-      `insert into interactions (id,ts,network,direction,kind,person,post_url,parent_url,text,draft_id,draft_ref,stats,note)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) on conflict (id) do nothing`,
+      `insert into interactions (id,ts,network,direction,kind,person,post_url,parent_url,text,draft_id,draft_ref,stats,note,addon)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) on conflict (id) do nothing`,
       [r.id, r.ts, r.network, r.direction, r.kind, r.person, r.post_url, r.parent_url ?? null, r.text,
-       r.draft_id ?? null, r.draft_ref ?? r.draft ?? null, r.stats ? JSON.stringify(r.stats) : null, r.note ?? null]);
+       r.draft_id ?? null, r.draft_ref ?? r.draft ?? null, r.stats ? JSON.stringify(r.stats) : null, r.note ?? null,
+       r.addon ?? null]);
   }
   for (const r of inter.filter(x => x.in_reply_to)) {
     await cli.query(`update interactions set in_reply_to = $2 where id = $1`, [r.id, r.in_reply_to]);
@@ -83,11 +84,15 @@ try {
       [r.id, r.date, r.network, r.asker, r.asker_role, r.to_us, r.question, r.context, r.source, r.url, r.topic, r.yatfa_answer, r.status]);
   }
 
-  // ledger rows keep their ids; the serial sequence is moved past them so the next `soc sent` does not collide
+  // ledger rows keep their ids; the serial sequence is moved past them so the next `soc sent` does not collide.
+  // `addon` rides in both column lists here and above: both legs are EXPLICIT, so a column left out of
+  // them is dropped on restore with exit 0 and no warning — the class this project has paid for five
+  // times (scout-20/34 ledger, scout-57/62 drafts, scout-14/61 leads, scout-99 campaigns, scout-110).
+  // The `addons` leg above runs first, so the foreign key on the name is already satisfied.
   for (const r of read('ledger')) {
     await cli.query(
-      `insert into ledger (id,at,network,topic,url,outcome) values ($1,$2,$3,$4,$5,$6) on conflict (id) do nothing`,
-      [r.id, r.at, r.network, r.topic, r.url, r.outcome]);
+      `insert into ledger (id,at,network,topic,url,outcome,addon) values ($1,$2,$3,$4,$5,$6,$7) on conflict (id) do nothing`,
+      [r.id, r.at, r.network, r.topic, r.url, r.outcome, r.addon ?? null]);
   }
   await cli.query(`select setval(pg_get_serial_sequence('ledger','id'), max(id)) from ledger having max(id) is not null`);
 
