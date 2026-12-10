@@ -150,11 +150,13 @@ const commands = {
   },
   // soc approved [--addon <name>]
   //
-  // The ONLY path that hands approved work to an add-on, and therefore the one place the add-on
-  // registry is enforced: a registered add-on gets the queue, a paused one gets nothing, and one
-  // over its own daily cap or inside its own minimum gap gets nothing either. The
-  // operator's central stop for a misbehaving add-on is `soc addon --name x --enabled false
-  // --reason "..."`, and this is where that flag takes effect.
+  // The ONLY path that hands approved work to an add-on, and therefore the one place BOTH stops an
+  // operator has are enforced: the add-on registry (a registered add-on gets the queue, a paused
+  // one gets nothing, and one over its own daily cap or inside its own minimum gap gets nothing
+  // either) and the campaign's own lifecycle (a draft whose campaign is paused or done is withheld
+  // -- see the clause at the final select). The operator's central stop for a misbehaving add-on is
+  // `soc addon --name x --enabled false --reason "..."`, and this is where that flag takes effect;
+  // the stop for one campaign's outreach is that campaign's `status`.
   //
   // `--addon` is OPTIONAL by decision (the registry is cooperative, in line with the roadmap's
   // "add-ons run at their own responsibility"): with no flag the command is byte-identical to what
@@ -213,7 +215,32 @@ const commands = {
         }
       }
     }
-    out(await q(`select id, network, kind, target_url, body from drafts where status = 'approved' order by approved_at`));
+    // THE CAMPAIGN'S OWN LIFECYCLE, read per DRAFT rather than per caller. `campaigns.status` is
+    // CHECK-constrained to active/paused/done and an operator who pauses a campaign means its
+    // outreach to stop -- so a draft whose campaign is `paused` or `done` is removed from the
+    // hand-out here, at the one path that gives approved work to an add-on. The two gates compose
+    // and do not overlap: the add-on gate above refuses the WHOLE call (exit 3) for a fact about
+    // the caller, this clause drops rows for a fact about each draft. Nothing is written either
+    // way, so this can only ever WITHHOLD work.
+    //
+    // ⚠️ `left join` with the `c.id is null` arm is load-bearing, not defensive. `drafts.campaign_id`
+    // is nullable with no default by the adoption decision in schema.sql, and the drafts written
+    // before campaigns existed -- today, every draft in the operator's own data -- name no
+    // campaign. An inner join, or dropping that arm, would hand out NOTHING and stop the pipeline.
+    //
+    // `c.status = 'active'` rather than `c.status <> 'done'`: both non-active states withhold, the
+    // conservative reading of a three-value lifecycle. Resuming a campaign returns its approved
+    // drafts to the hand-out with no other write, which is what makes the lever reversible.
+    //
+    // Withholding everything is an EMPTY QUEUE, never a refusal: this still exits 0 with a JSON
+    // array, so a caller parsing stdout as JSON is unaffected. Reporting is deliberately NOT gated
+    // -- `soc sent` / `soc failed` / `soc inbound` accept a report for a draft in a paused campaign,
+    // because a send that already happened in the world must stay recordable or the ledger loses
+    // it -- and neither is `soc queue`, so held work stays visible to the operator.
+    out(await q(`select d.id, d.network, d.kind, d.target_url, d.body
+                   from drafts d left join campaigns c on c.id = d.campaign_id
+                  where d.status = 'approved' and (c.id is null or c.status = 'active')
+                  order by d.approved_at`));
   },
 
   // soc addons — the registry, ordered by name
