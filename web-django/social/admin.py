@@ -29,9 +29,11 @@ Long text is shown as one truncated line (`_preview`): a changelist cell is a
 scanning surface, and the full value is one click away on the detail page.
 """
 
+from datetime import timedelta
+
 from django.contrib import admin
-from django.db.models import Count, IntegerField, OuterRef, Q, Subquery, TextField
-from django.db.models.functions import Coalesce
+from django.db.models import Count, IntegerField, Max, OuterRef, Q, Subquery, TextField
+from django.db.models.functions import Coalesce, Now
 from django.utils.html import format_html
 
 from .links import web_href
@@ -347,14 +349,18 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     `purpose` is the one or two lines saying what the campaign is for. Its two
     sending limits are set here too — `daily_cap` and `min_gap_min`, the
     campaign's own sending policy, which `bin/soc.mjs#commands.approved`
-    enforces where approved work is handed out.
+    enforces where approved work is handed out. Both limits are columns here
+    too, beside the send figures: `soc approved` refuses a campaign at its cap
+    or inside its gap without saying so on any other surface, so the two
+    numbers and the rolling 24h send count are what make that refusal
+    readable.
 
     It is also where a campaign's *progress* is read. The three draft-first
     surfaces (the queue card, the drafts and interactions changelists) answer
     "which campaign is this draft part of?"; standing on a campaign, the
     reverse question is how much work it holds and how much of that waits on a
-    person, and the three figures beside `purpose` answer it — see
-    `get_queryset`, which pays one query for all three.
+    person, and the figures beside `purpose` answer it — see `get_queryset`,
+    which pays one query for all of them.
 
     `FrozenPrimaryKeyAdmin` is deliberately *not* inherited: its discriminator
     is `pk.formfield() is None`, which is true of a `BigAutoField`, so on a
@@ -372,6 +378,10 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         'draft_count',
         'awaiting_decision_count',
         'sent_count',
+        'daily_cap',
+        'min_gap_min',
+        'sent_24h',
+        'last_sent',
         'created_at',
     )
     list_filter = ('status',)
@@ -379,26 +389,35 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     ordering = ('-created_at',)
 
     def get_queryset(self, request):
-        """Annotate how much work the campaign holds, in one query.
+        """Annotate the campaign's figures, in one query.
 
-        Standing on a campaign, the three questions are how much work it is,
-        how much of it needs a person next, and how much has gone out. All
-        three are counts over the ONE reverse relation `drafts` (the query
+        Standing on a campaign, the questions are how much work it is, how
+        much of it needs a person next, how much has gone out, how much of
+        that went out in the last day, and when the last of it left. All five
+        are aggregates over the ONE reverse relation `drafts` (the query
         name: `Drafts.campaign` declares no `related_name`), so Django reuses
         a single join and a campaign with three drafts reads 3 rather than 9.
 
-        Annotated rather than read per row: three `obj.drafts_set.count()`
-        calls cost three queries per row, and the count then grows with the
-        page — the `scout-78`/`scout-79` defect class, whose fix covered the
-        questions and drafts changelists only. Measured on a 61-row page: 5
-        queries before these columns and 5 with them annotated; read per row
-        the same three figures cost 188.
+        Annotated rather than read per row: per-row reads cost a query per
+        figure per row, and the count then grows with the page — the
+        `scout-78`/`scout-79` defect class, whose fix covered the questions
+        and drafts changelists only. Measured on a 61-row page: 5 queries
+        before these columns and 5 with all five annotated; read per row the
+        first three figures cost 188.
 
         No `Coalesce`, unlike `PeopleAdmin` above: `Count` of an empty
         relation is already 0, so a campaign nobody has written a draft for
         renders a real `0` rather than the admin's empty marker. (Its
         correlated `Subquery` is forced by `interactions.person` carrying no
         foreign key; this relation is a real one.)
+
+        ⚠️ The 24h window's clock is the DATABASE's, not Django's: `Now()`
+        renders as `STATEMENT_TIMESTAMP()` on PostgreSQL, which is what
+        `bin/soc.mjs#commands.approved` reads too (`now()` against
+        `drafts.sent_at`). Using the Django host clock (`timezone.now()`)
+        would drift from the hand-out's decision whenever the two hosts
+        disagree, and the text stamps on `ledger`/`interactions` are not
+        `drafts.sent_at` at all.
         """
         return (
             super()
@@ -407,6 +426,14 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
                 drafts_total=Count('drafts'),
                 waiting_total=Count('drafts', filter=Q(drafts__status='waiting')),
                 sent_total=Count('drafts', filter=Q(drafts__status='sent')),
+                sent_24h_total=Count(
+                    'drafts',
+                    filter=Q(
+                        drafts__status='sent',
+                        drafts__sent_at__gt=Now() - timedelta(hours=24),
+                    ),
+                ),
+                last_sent_at=Max('drafts__sent_at', filter=Q(drafts__status='sent')),
             )
         )
 
@@ -438,6 +465,26 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         `ledger`, neither of which carries a campaign of its own.
         """
         return obj.sent_total
+
+    @admin.display(description='sent, last 24h', ordering='sent_24h_total')
+    def sent_24h(self, obj):
+        """Drafts sent in the last 24 hours — the figure a daily cap counts.
+
+        The same window and the same clock as the hand-out's own count
+        (`bin/soc.mjs#commands.approved`), so the number the operator reads
+        here is the number `soc approved` will compare against `daily_cap`.
+        """
+        return obj.sent_24h_total
+
+    @admin.display(description='last sent', ordering='last_sent_at')
+    def last_sent(self, obj):
+        """When this campaign last sent a draft, or the empty marker if never.
+
+        Shown whether the campaign is paused or not: the hand-out's minimum
+        gap is measured back from this instant (`min_gap_min`), so it stays
+        readable exactly when an operator is wondering why nothing went out.
+        """
+        return obj.last_sent_at
 
 
 @admin.register(Drafts)

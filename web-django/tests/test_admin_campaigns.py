@@ -10,7 +10,7 @@ whole of the campaign ops surface (knowledge scout-3 decision 3), and the
 question the spine exists to answer — "which campaign is this draft part of?" —
 is answered on the drafts changelist.
 
-Six claims, each the behaviour rather than a configuration tuple:
+Seven claims, each the behaviour rather than a configuration tuple:
 
   1. the campaigns changelist renders a campaign's own columns, and its
      `status` filter narrows to one lifecycle state — the operator's way to
@@ -35,7 +35,16 @@ Six claims, each the behaviour rather than a configuration tuple:
   6. the two sending-policy fields are on the change form, a negative or
      non-numeric limit is refused as a FORM error (so the database's CHECK is
      never reached as an `IntegrityError` page), and a blank stores NULL
-     rather than `0` — the three states the two columns are built on.
+     rather than `0` — the three states the two columns are built on;
+  7. the same two limits are COLUMNS on the pane, beside a rolling 24h send
+     count and the last send's stamp: a cap of `0` reads `0` while no limit
+     reads the admin's empty marker; the 24h figure counts only `sent` drafts
+     inside the window (the lifetime `Sent` counts all of them), and the
+     window is cut on the database's clock; 'last sent' is the newest `sent`
+     draft's stamp, or the empty marker for a campaign that never sent; and
+     the whole set costs no query per campaign — the same one-join claim as
+     the progress figures, re-measured because these two ride a filtered
+     aggregate.
 
 Claim 4 is asserted here on the rendered form, and `campaigns.purpose` is also
 in the whole-set census of `tests/test_admin_empty_text_is_null.py`, which is
@@ -91,6 +100,10 @@ CAMPAIGNS_LISTING = {
         'draft_count',
         'awaiting_decision_count',
         'sent_count',
+        'daily_cap',
+        'min_gap_min',
+        'sent_24h',
+        'last_sent',
         'created_at',
     ],
     'list_filter': ['status'],
@@ -177,6 +190,14 @@ print(json.dumps({
     'purpose_preview': {
         'description': getattr(column, 'short_description', None),
         'ordering': getattr(column, 'admin_order_field', None),
+    },
+    'sent_24h': {
+        'description': getattr(model_admin.sent_24h, 'short_description', None),
+        'ordering': getattr(model_admin.sent_24h, 'admin_order_field', None),
+    },
+    'last_sent': {
+        'description': getattr(model_admin.last_sent, 'short_description', None),
+        'ordering': getattr(model_admin.last_sent, 'admin_order_field', None),
     },
 }))
 """
@@ -271,6 +292,63 @@ for header in re.findall(r'<th[^>]*>.*?</th>', head, re.S):
         'status': client.get(url + entities.unescape(link.group(1))).status_code if link else None,
     }
 print(json.dumps({'order': order, 'headers': headers}, ensure_ascii=False))
+"""
+
+# The statements one campaigns-page request costs, after a warm-up request:
+# the session and user lookups are the same at both volumes, so what is left
+# to vary with the page is the changelist's own work. `NoQueryPerRowTest` in
+# `tests/test_admin_read_surface.py` makes the same comparison for its seven
+# changelists; this one states the absolute count too, because the sending
+# columns are a *filtered* aggregate and must ride the join already paid for.
+QUERY_COUNT = HTTP_PRELUDE + """
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+
+client = operator_client()
+url = reverse('admin:social_campaigns_changelist')
+client.get(url)  # warm-up
+with CaptureQueriesContext(connection) as captured:
+    response = client.get(url)
+print(json.dumps({
+    'status': response.status_code,
+    'queries': len(captured.captured_queries),
+    'rows': len(rows_of(response.content.decode('utf-8'))),
+}, ensure_ascii=False))
+"""
+
+# The text the 'last sent' cell must read for one campaign: the newest
+# `sent_at` among that campaign's `sent` drafts, rendered the way the admin
+# renders a datetime. Derived from `drafts` by its own query — never from the
+# annotation under test — so the page cell is compared with the instant the
+# column claims to show, and not with itself; the rendering is the admin's own
+# so the comparison is about WHICH stamp, not about date formatting.
+NEWEST_SENT_STAMP = HTTP_PRELUDE + """
+from django.contrib.admin.utils import display_for_value
+from django.db.models import Max
+from social.models import Drafts
+
+newest = Drafts.objects.filter(
+    campaign_id=int(os.environ['PROBE_CAMPAIGN']), status='sent'
+).aggregate(newest=Max('sent_at'))['newest']
+print(json.dumps(display_for_value(newest, '-'), ensure_ascii=False))
+"""
+
+# Every statement one campaigns-page request issues, verbatim as the driver
+# sent it: the clock behind the 24h window is a fact about the SQL, and a
+# behaviour-level example cannot see it — on one host the database's clock and
+# Django's agree.
+PAGE_STATEMENTS = HTTP_PRELUDE + """
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+
+client = operator_client()
+url = reverse('admin:social_campaigns_changelist')
+with CaptureQueriesContext(connection) as captured:
+    response = client.get(url)
+print(json.dumps({
+    'status': response.status_code,
+    'statements': [query['sql'] for query in captured.captured_queries],
+}, ensure_ascii=False))
 """
 
 # One admin request, GET or POST. An IntegrityError is caught and reported as
@@ -475,6 +553,23 @@ class CampaignsAdminIsRegisteredTest(unittest.TestCase):
         # has neither unless the display decorator gives it both.
         self.assertEqual(self.admin['purpose_preview']['description'], 'purpose')
         self.assertEqual(self.admin['purpose_preview']['ordering'], 'purpose')
+
+    def test_the_rolling_figures_carry_headers_and_sort_by_their_annotations(self):
+        # A callable column has neither unless `@admin.display` gives it both,
+        # and the ordering must name the annotation rather than a neighbour:
+        # sorting 'last sent' by `sent_24h_total` would order campaigns by how
+        # much they sent, not by when.
+        for column, label, ordering in (
+            ('sent_24h', 'sent, last 24h', 'sent_24h_total'),
+            ('last_sent', 'last sent', 'last_sent_at'),
+        ):
+            with self.subTest(column=column):
+                self.assertEqual(self.admin[column]['description'], label)
+                self.assertEqual(
+                    self.admin[column]['ordering'],
+                    ordering,
+                    f'{column} must sort by its own annotation',
+                )
 
     def test_it_inherits_the_empty_text_guard_and_not_the_frozen_key_one(self):
         # `purpose` is nullable, so an emptied textarea must store NULL; the
@@ -682,6 +777,291 @@ class CampaignProgressFiguresTest(CampaignChangelistTestCase):
                 self.assertEqual(
                     header['status'], 200, f'sorting by {column} must not break the page'
                 )
+
+
+class CampaignSendingColumnsTest(CampaignChangelistTestCase):
+    """Claim 7: the sending limits and the rolling send figures are columns.
+
+    `bin/soc.mjs#commands.approved` withholds approved work once a campaign is
+    at `daily_cap` sends in 24 hours or inside `min_gap_min` of its last send,
+    and before this slice none of that was readable here: the pane carried the
+    two limits nowhere and its `sent` figure was a lifetime count, so a
+    campaign capped at 5 with 5 sends today looked exactly like an unlimited
+    one while `soc approved` quietly held its drafts.
+
+    ⚠️ Updating the `CAMPAIGNS_LISTING` pin makes room for these cells and
+    proves nothing about them: with it alone, a column counting every draft
+    that ever carried a `sent_at` — the whole history instead of the window —
+    passes the suite, because nothing else reads a campaign with sends on both
+    sides of the line; and so does a `last sent` that answers None for every
+    campaign, because the empty marker is the right cell for one that never
+    sent. So each example seeds its own campaign around the distinction the
+    cell must draw — the window's edge, the newest stamp, a stamp on a draft
+    that is not `sent` — and reads the cell, never the page text. The one
+    claim no cell can carry is WHICH clock cuts the window, the database's and
+    Django's agreeing on one host; that one is read off the SQL the page sent.
+
+    Seeded per example rather than in `_seed`, like the progress figures: the
+    pane and drafts examples above keep reading the two-campaign fixture they
+    assert on whole.
+    """
+
+    def campaign(self, name, **limits):
+        """A campaign called `name` carrying `limits`, removed afterwards."""
+        campaign_id = database.sql(
+            """insert into campaigns (name, purpose, daily_cap, min_gap_min)
+               values (%s, %s, %s, %s) returning id""",
+            (name, f'the {name} campaign', limits.get('daily_cap'), limits.get('min_gap_min')),
+        )[0]['id']
+        self.addCleanup(self._remove_campaign, campaign_id)
+        return campaign_id
+
+    def draft(self, campaign_id, status, sent_ago=None):
+        """A `status` draft of `campaign_id`, sent `sent_ago` before now.
+
+        `sent_ago` is an interval the DATABASE subtracts (`now() - interval`),
+        not a Python timestamp: both surfaces measure `drafts.sent_at` against
+        the database's own clock, and a hand-set offset keeps the seeded send
+        on the intended side of the 24h line however long the suite runs.
+        """
+        body = f'a {status} draft'
+        if sent_ago is None:
+            database.sql(
+                """insert into drafts (network, kind, status, campaign_id, body)
+                   values ('linkedin', 'comment', %s, %s, %s)""",
+                (status, campaign_id, body),
+            )
+        else:
+            database.sql(
+                """insert into drafts (network, kind, status, campaign_id, body, sent_at)
+                   values ('linkedin', 'comment', %s, %s, %s, now() - %s::interval)""",
+                (status, campaign_id, body, sent_ago),
+            )
+
+    def _remove_campaign(self, campaign_id):
+        # Drafts first: `campaign_id` is `PROTECT`ed, which is claim 3.
+        database.sql('delete from drafts where campaign_id = %s', (campaign_id,))
+        database.sql('delete from campaigns where id = %s', (campaign_id,))
+
+    def row_of(self, name):
+        return next(row for row in self.campaign_rows() if self.campaign_cell(row, 'name') == name)
+
+    def newest_sent_stamp(self, campaign_id):
+        """The text the 'last sent' cell must read for this campaign.
+
+        `max(sent_at)` over the campaign's `sent` rows, straight from
+        `drafts` and rendered as the admin renders a datetime (the
+        `NEWEST_SENT_STAMP` probe) — a different query than the annotation
+        under test, so the cell is compared with the instant the column
+        claims to show rather than with itself.
+        """
+        return self.probe(NEWEST_SENT_STAMP, PROBE_CAMPAIGN=str(campaign_id))
+
+    def test_the_24h_figure_counts_only_the_sends_inside_the_last_day(self):
+        campaign_id = self.campaign('Sends on both sides of the window')
+        self.draft(campaign_id, 'sent', '1 hour')
+        self.draft(campaign_id, 'sent', '25 hours')
+        row = self.row_of('Sends on both sides of the window')
+        self.assertEqual(
+            self.campaign_cell(row, 'sent_24h'),
+            '1',
+            'the 24h figure must count the hour-old send and not the day-old one: '
+            'a window of `sent_at IS NOT NULL` would read 2 here',
+        )
+        self.assertEqual(
+            self.campaign_cell(row, 'sent_count'),
+            '2',
+            'while the lifetime figure keeps counting both',
+        )
+        # The stamp beside those two figures, in its FILLED state. The
+        # never-sent example below reads only the empty marker, which a
+        # column answering None for every campaign — sent or not — satisfies
+        # just as well.
+        last_sent = self.campaign_cell(row, 'last_sent')
+        self.assertNotEqual(
+            last_sent,
+            '-',
+            'a campaign that sent must show its last send, not the never-sent marker',
+        )
+        self.assertEqual(
+            last_sent,
+            self.newest_sent_stamp(campaign_id),
+            "and it must be the NEWEST send's stamp, the instant the minimum gap "
+            'is measured back from — not the older one, and not another row\'s',
+        )
+
+    def test_only_sent_drafts_count_even_when_an_unsent_draft_carries_a_stamp(self):
+        # Both new aggregates look at `sent_at` on `sent` rows only — the same
+        # `where status = 'sent'` the hand-out reads its two figures through
+        # (`bin/soc.mjs#commands.approved`). Nothing in `schema.sql` ties the
+        # status to the stamp, so a row may carry a `sent_at` without being a
+        # send, and that stamp must neither count toward the cap nor stand in
+        # as the last send. No other example notices either `filter=` gone:
+        # every unsent draft it seeds has a NULL `sent_at`, which `Max` skips
+        # and a filtered `Count` never sees. Drop the `Count`'s and the 24h
+        # figure reads 2; drop the `Max`'s and the half-hour-old stamp stands
+        # in as the last send.
+        campaign_id = self.campaign('A stamp without a send')
+        self.draft(campaign_id, 'sent', '2 hours')
+        self.draft(campaign_id, 'skipped', '30 minutes')
+        row = self.row_of('A stamp without a send')
+        self.assertEqual(
+            self.campaign_cell(row, 'sent_24h'),
+            '1',
+            'the 24h figure counts sends, not stamps: the unsent draft is inside '
+            'the window and must stay out of the figure',
+        )
+        self.assertEqual(
+            self.campaign_cell(row, 'sent_count'), '1', 'and out of the lifetime figure'
+        )
+        self.assertEqual(
+            self.campaign_cell(row, 'last_sent'),
+            self.newest_sent_stamp(campaign_id),
+            'the last send is the two-hour-old `sent` draft, not the newer stamp on '
+            'a draft that never went out',
+        )
+
+    def test_the_window_is_cut_on_the_databases_clock_not_the_django_hosts(self):
+        # The hand-out compares `drafts.sent_at` with the database's `now()`
+        # (`bin/soc.mjs#commands.approved`), so the window here must be cut by
+        # the same clock: `Now()`, which renders as the statement's own
+        # `STATEMENT_TIMESTAMP()`. `timezone.now()` would render as a
+        # timestamp literal computed in the web process — indistinguishable
+        # from the right clock in a test, where the two hosts share one, and
+        # wrong wherever they drift. So the claim is read off the SQL the page
+        # sent, the way `tests/test_queue_transitions.py::OneGuardedStatementTest`
+        # reads the clock `approved_at` is stamped with.
+        page = self.probe(PAGE_STATEMENTS)
+        self.assertEqual(page['status'], 200)
+        self.assertTrue(page['statements'], 'the changelist must issue statements')
+        window = [
+            statement for statement in page['statements'] if 'sent_24h_total' in statement
+        ]
+        self.assertEqual(
+            len(window),
+            1,
+            'exactly one statement must compute the 24h figure: '
+            f'{page["statements"]}',
+        )
+        statement = window[0]
+        self.assertTrue(
+            'STATEMENT_TIMESTAMP()' in statement.upper(),
+            'the window must be cut by the database\'s own clock, against the '
+            f'database\'s own `drafts.sent_at`: {statement}',
+        )
+        self.assertNotIn(
+            '+00:00',
+            statement,
+            'the window edge must not be a timestamp computed by Django: '
+            f'{statement}',
+        )
+
+    def test_a_campaign_that_never_sent_reads_zero_and_a_blank_last_sent(self):
+        campaign_id = self.campaign('Waiting room')
+        self.draft(campaign_id, 'waiting')
+        row = self.row_of('Waiting room')
+        self.assertEqual(
+            self.campaign_cell(row, 'sent_24h'),
+            '0',
+            'a campaign whose only draft is not sent has sent nothing in any window',
+        )
+        self.assertEqual(
+            self.campaign_cell(row, 'sent_count'), '0', 'and nothing at all, ever'
+        )
+        self.assertEqual(
+            self.campaign_cell(row, 'last_sent'),
+            '-',
+            '"never sent" must read as the admin\'s empty marker, not as a stamp',
+        )
+
+    def test_a_cap_of_zero_is_a_measurement_and_no_cap_is_the_empty_marker(self):
+        # NULL is "no limit of this kind" and 0 is "hand this campaign
+        # nothing"; the two must not collapse into one cell, and both campaigns
+        # are rendered on the same page so the two cells are one column's.
+        self.campaign('Cap measured at zero', daily_cap=0)
+        self.campaign('Gap measured at zero', min_gap_min=0)
+        cap_row = self.row_of('Cap measured at zero')
+        gap_row = self.row_of('Gap measured at zero')
+        self.assertEqual(self.campaign_cell(cap_row, 'daily_cap'), '0')
+        self.assertEqual(self.campaign_cell(cap_row, 'min_gap_min'), '-')
+        self.assertEqual(self.campaign_cell(gap_row, 'daily_cap'), '-')
+        self.assertEqual(self.campaign_cell(gap_row, 'min_gap_min'), '0')
+        self.assertNotEqual(
+            self.campaign_cell(cap_row, 'daily_cap'),
+            self.campaign_cell(gap_row, 'daily_cap'),
+            'a cap of 0 and no cap must not render the same',
+        )
+
+    def test_the_new_columns_are_english_headers_that_sort_and_render(self):
+        page = self.probe(SORT_EVERY_COLUMN)
+        for column, label in (
+            ('daily_cap', 'daily cap'),
+            ('min_gap_min', 'minimum gap (minutes)'),
+            ('sent_24h', 'sent, last 24h'),
+            ('last_sent', 'last sent'),
+        ):
+            with self.subTest(column=column):
+                header = page['headers'][column]
+                # The changelist template applies `capfirst` to every header —
+                # a model field's verbose_name ('daily cap') and a callable's
+                # `description` alike — so the rendered header is compared
+                # case-insensitively: the claim is that it is these English
+                # words and not the column's key.
+                self.assertEqual(header['label'].lower(), label)
+                self.assertTrue(
+                    header['sortable'],
+                    f'{column} must be sortable: an unordered limit cannot answer '
+                    f'"which campaign is capped most tightly?"',
+                )
+                self.assertEqual(
+                    header['status'], 200, f'sorting by {column} must not break the page'
+                )
+
+    def test_the_columns_cost_the_same_statements_at_a_page_of_campaigns(self):
+        # The cost half of claim 7: a filtered aggregate is a
+        # `FILTER (WHERE …)` on the join the progress figures already pay for,
+        # not a join of its own, so the statement count must not move with the
+        # page. 5 is what the page costs at any volume — session, user, the
+        # count, the count again and the page — and it is stated absolutely as
+        # well as compared, because a slice that pays for its own lookups
+        # would show the same before/after equality one statement higher.
+        before = self.probe(QUERY_COUNT)
+        self.assertEqual(before['status'], 200)
+        self.assertEqual(
+            before['queries'],
+            5,
+            'the campaigns changelist must cost the five statements the progress '
+            'figures were measured at, with the sending columns riding the same join',
+        )
+        ids = []
+        for index in range(8):
+            ids.append(
+                database.sql(
+                    'insert into campaigns (name) values (%s) returning id',
+                    (f'Volume campaign {index}',),
+                )[0]['id']
+            )
+        for campaign_id in ids:
+            self.draft(campaign_id, 'sent', '2 hours')
+        self.addCleanup(self._remove_campaigns, ids)
+
+        after = self.probe(QUERY_COUNT)
+        self.assertEqual(after['status'], 200)
+        self.assertGreater(
+            after['rows'],
+            before['rows'],
+            'the page must really hold more campaigns, or an equal count says nothing',
+        )
+        self.assertEqual(
+            after['queries'],
+            before['queries'],
+            f'the campaigns changelist grew a query per row: {before["queries"]} → '
+            f'{after["queries"]}',
+        )
+
+    def _remove_campaigns(self, campaign_ids):
+        database.sql('delete from drafts where campaign_id = any(%s)', (campaign_ids,))
+        database.sql('delete from campaigns where id = any(%s)', (campaign_ids,))
 
 
 class DraftsNameTheirCampaignTest(CampaignChangelistTestCase):
