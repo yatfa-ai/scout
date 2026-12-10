@@ -56,6 +56,8 @@ ALTER TABLE drafts ADD CONSTRAINT drafts_kind_check
 -- Two columns rather than one: the stamp is what makes a reason that is still
 -- here after a re-approval read as history ("last send attempt failed") rather
 -- than as a live state. Nothing clears them -- that is out of scope by decision.
+-- The trio's third column, who reported it, is `drafts.fail_addon`, declared
+-- after the `addons` table below because it references addons(name).
 ALTER TABLE drafts ADD COLUMN IF NOT EXISTS fail_reason text;
 ALTER TABLE drafts ADD COLUMN IF NOT EXISTS failed_at timestamptz;
 
@@ -198,15 +200,19 @@ CREATE TABLE IF NOT EXISTS addons (
 ALTER TABLE addons ADD COLUMN IF NOT EXISTS daily_cap   int CHECK (daily_cap >= 0);
 ALTER TABLE addons ADD COLUMN IF NOT EXISTS min_gap_min int CHECK (min_gap_min >= 0);
 
--- Who filed the report. Declared after `addons` because both columns reference it.
+-- Who filed the report. Declared after `addons` because all three columns reference it.
 -- One nullable column per report table: `interactions.addon` on the row a report
 -- creates (out for `soc sent`, in for `soc inbound`), `ledger.addon` on the send
--- log row. NULL is the honest reading twice over -- for every row written before
--- attribution existed, and for every report filed with no `--addon` (the flag is
--- optional, so the add-on that names nobody keeps working) -- and no backfill can
--- invent an identity Scout never recorded. The reference to addons(name) is what
--- makes a typo impossible to store as history; the refusal that keeps it from
--- being hit lives in bin/soc.mjs#commands.sent / #commands.inbound.
+-- log row -- and `drafts.fail_addon` for the third report, `soc failed`, which
+-- writes no row of its own at all: it un-approves the draft and stamps
+-- `fail_reason`/`failed_at`, so its author lives on the draft beside those two
+-- (the ALTER just below). NULL is the honest reading twice over -- for every row
+-- written before attribution existed, and for every report filed with no `--addon`
+-- (the flag is optional, so the add-on that names nobody keeps working) -- and no
+-- backfill can invent an identity Scout never recorded. The reference to
+-- addons(name) is what makes a typo impossible to store as history; the refusal
+-- that keeps it from being hit lives in bin/soc.mjs#commands.sent /
+-- #commands.inbound / #commands.failed.
 --
 -- This is what makes the per-day and per-gap limits above countable. The limits read
 -- `interactions.addon` and not `ledger.addon`, because the out-interaction carries
@@ -216,6 +222,12 @@ ALTER TABLE addons ADD COLUMN IF NOT EXISTS min_gap_min int CHECK (min_gap_min >
 -- name, exactly as on `soc approved --addon`. No credential enters this file.
 ALTER TABLE interactions ADD COLUMN IF NOT EXISTS addon text REFERENCES addons(name);
 ALTER TABLE ledger       ADD COLUMN IF NOT EXISTS addon text REFERENCES addons(name);
+
+-- Who reported the failed attempt. The third report the contract names writes no history row at
+-- all -- it un-approves the draft and stamps fail_reason/failed_at, a LAST-ATTEMPT record rather
+-- than history -- so its author belongs beside those two columns and not on a table of its own.
+-- Overwritten by the next attempt's report, exactly as fail_reason is.
+ALTER TABLE drafts ADD COLUMN IF NOT EXISTS fail_addon text REFERENCES addons(name);
 
 -- One-time data migration: the status literal used to be Russian ("watching" in Russian).
 -- Written with a Unicode escape so this file stays ASCII. Safe to repeat: it matches nothing once migrated.
