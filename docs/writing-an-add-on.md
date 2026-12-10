@@ -113,6 +113,8 @@ checked once per call, before the rows are handed out. Measured: with a cap of t
 three approved drafts all come out at exit 0, and all three can be sent before the next call is
 refused with exit 3. A program that loops over the hand-out must therefore do the arithmetic itself —
 `soc pace --addon <name>` for `sent_24h`, `soc addons` for the cap — and take at most the difference.
+The example leaves that arithmetic out, to stay one small file: it sends every row it is handed, and
+the comment at its loop says so.
 
 ## The example, line by line
 
@@ -138,6 +140,15 @@ $SCOUT_DIR/bin/soc.mjs` with the arguments, and reads the exit code three ways:
 `spawnSync` is called with no `env`, so it inherits the environment — which is how `DATABASE_URL`
 reaches `soc` without the example ever reading it.
 
+It is called with one more option, and the option is the lesson: `maxBuffer: 16 * 1024 * 1024`.
+`spawnSync` keeps at most 1 MiB of a child's output by default, and `soc approved` has no `LIMIT` —
+it prints the whole queue. Past the default the call does not fail loudly, it fails blankly:
+`status` comes back `null` with an empty `stderr` (`error` is `ENOBUFS`), so the throw above prints
+`soc approved … exited null:` and nothing else, and the run stops with no reason on the console.
+Measured with 700 approved drafts of a 1,600-character body, a 1.26 MB hand-out: the default
+answered `status=null` with `ENOBUFS`; 16 MiB answered exit 0 with all 700 rows, and the example
+then sent all 700. Raise the number if your own queue can outgrow it.
+
 **Step 1, the hand-out**: `soc(['approved', '--addon', ADDON_NAME])`. A `null` answer ends the run at
 exit 0 with nothing written, which is the paused case: the operator's pause is not a crash, and the
 program that treats it as one will page somebody at 3 a.m. for a flag they set themselves.
@@ -155,11 +166,18 @@ draft that is no longer `approved` — or no longer exists, which prints `null` 
   front of the approver, and the next run would write it a second time.
 
 **Step 3, the replies.** `REPLIES_CSV` is read whole, one report per line: `network,person,url,ts,text`,
-no header. The text is the **last** field and may contain commas, so the line is split without a
-limit and joined back — a limit would silently drop everything after the fifth comma. `--id` is
-`${ADDON_NAME}-` plus a hash of the line, so the same CSV read twice is the same report and stores
-one reply. `--ts` is passed through rather than left to default: the CSV carries the minute the
-reply was written, and the default would stamp Scout's own clock on it instead.
+no header. Before the lines are split, two things a spreadsheet writes by default are dropped: a
+UTF-8 byte-order mark at the start of the file (`.replace(/^\uFEFF/, '')`) and the `\r` of a CRLF
+line ending (the split is `/\r?\n/`). Both matter because the line is not only parsed, it is
+**hashed**: read naively, a CRLF file stored its `\r` as the last character of every text — nothing
+refused it and nothing on screen showed it — a BOM became part of the first line's `network`, which
+`soc inbound` refuses, and the same reply saved again with other line endings was a second reply,
+because its key had moved with the file. The text is the **last** field and may contain commas, so
+the line is split without a limit and joined back — a limit would silently drop everything after
+the fifth comma. `--id` is `${ADDON_NAME}-` plus a hash of the line, so the same CSV read twice is
+the same report and stores one reply. `--ts` is passed through rather than left to default: the CSV
+carries the minute the reply was written, and the default would stamp Scout's own clock on it
+instead.
 
 ## What stays with the add-on
 

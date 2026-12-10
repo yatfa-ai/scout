@@ -23,7 +23,8 @@ for (const name of ['SCOUT_DIR', 'ADDON_NAME', 'OUTBOX_DIR', 'REPLIES_CSV'])
 // now" — well formed, and the state says no — printed and answered with null; any other non-zero
 // exit is a failure that stops the run. --addon names this add-on on every call.
 function soc(args) {
-  const r = spawnSync(process.execPath, [path.join(SCOUT_DIR, 'bin', 'soc.mjs'), ...args], { encoding: 'utf8' });
+  const r = spawnSync(process.execPath, [path.join(SCOUT_DIR, 'bin', 'soc.mjs'), ...args],
+    { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }); // the hand-out has no LIMIT; Node's default is 1 MiB
   if (r.status === 3) { console.error(`soc ${args[0]}: not now — ${r.stderr.trim()}`); return null; }
   if (r.status !== 0) throw new Error(`soc ${args.join(' ')} exited ${r.status}: ${r.stderr.trim()}`);
   return JSON.parse(r.stdout);
@@ -36,6 +37,7 @@ if (rows === null) process.exit(0);
 
 // 2. Act, then report, one draft at a time. The hand-out is a read, not a lease: nothing is
 //    reserved, so read the draft again right before acting and skip one no longer `approved`.
+//    It sends every row it is handed — the cap never trims a hand-out — so bound your batch (guide, step 7).
 for (const row of rows) {
   if (soc(['show', row.id])?.status !== 'approved') continue;
   const file = path.join(OUTBOX_DIR, `${row.id}.txt`);
@@ -51,9 +53,9 @@ for (const row of rows) {
   soc(['sent', row.id, '--url', `file://${path.resolve(file)}`, '--addon', ADDON_NAME]);
 }
 
-// 3. Replies. --id is this add-on's own key, derived from the row, so the same CSV read twice
-//    stores one reply and no second one. The text is the last field and may contain commas.
-for (const line of fs.readFileSync(REPLIES_CSV, 'utf8').split('\n').filter(l => l.trim())) {
+// 3. Replies. --id is this add-on's own key, derived from the line after CRLF endings and a leading BOM
+//    are dropped, so the same CSV read twice stores one reply. The text is the last field and may contain commas.
+for (const line of fs.readFileSync(REPLIES_CSV, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim())) {
   const [network, person, url, ts, ...text] = line.split(',');
   const id = `${ADDON_NAME}-${createHash('sha256').update(line).digest('hex').slice(0, 12)}`;
   soc(['inbound', '--network', network, '--person', person, '--url', url, '--ts', ts,

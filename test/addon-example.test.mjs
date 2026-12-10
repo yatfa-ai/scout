@@ -10,7 +10,7 @@
 // against a scratch database, through the whole cycle it teaches, and every assertion is on rows,
 // files and exit codes rather than on its prose.
 //
-// Seven properties are pinned:
+// Eight properties are pinned:
 //
 //   * the cycle. Approved drafts are taken from the hand-out with `--addon`, written one file each
 //     into OUTBOX_DIR, and reported `sent` — which puts the add-on's name on the ledger row AND on
@@ -22,6 +22,10 @@
 //     stand-in checkout whose `soc` reports one draft sent the moment the example reads it.
 //   * retry-safety. The same CSV read twice stores ONE reply: the example passes `--id`, its own key
 //     derived from the row, which is what makes `soc inbound` idempotent for good.
+//   * the file as another program writes it. A reply CSV with CRLF line endings and a leading UTF-8
+//     byte-order mark — what a spreadsheet saves — is stored exactly: no `\r` in the text, no BOM in
+//     the network, and the same reply saved again with LF endings is still one reply, because the
+//     key is hashed from the line after both are dropped.
 //   * the pause. A paused add-on is handed nothing, so the example writes nothing — no file, no
 //     ledger row, no interaction of either direction — and still exits 0. Exit 3 on the hand-out is
 //     "not now", not an error, and this is the reading the guide teaches.
@@ -36,7 +40,7 @@
 //
 // Runner — built-in node:test, no extra dependency (the convention of
 // test/soc-report-attribution.test.mjs, whose scratch-database harness this file copies). A real
-// Postgres is needed for the first five: the example talks to Scout through `soc` and every claim
+// Postgres is needed for the first six: the example talks to Scout through `soc` and every claim
 // is about rows. This suite creates its own scratch database from schema.sql and drops it again.
 // DSN search order: TEST_DATABASE_URL, then the usual local ones; with no live Postgres those tests
 // are skipped honestly, and the two that read files still run.
@@ -302,6 +306,41 @@ test('a second run with the same CSV stores no second reply', { timeout: 60_000 
   assert.match(reply.id, new RegExp(`^${NAME}-[0-9a-f]{12}\$`),
     'the reply must be stored under the key the example derived from the row');
 });
+
+test('a reply file with CRLF line endings and a byte-order mark is stored exactly, and is still one reply',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    // A reply CSV is written by whatever the operator reads replies in, and a spreadsheet saves it
+    // with CRLF line endings and a leading UTF-8 byte-order mark. Read naively, the `\r` ends up as
+    // the last character of every text — stored, refused by nothing, invisible on most screens — and
+    // the BOM becomes part of the first line's network, which `soc inbound` refuses, so the run dies
+    // with a stack trace. Both are also inside the line the key is hashed from, so the same reply
+    // saved again with LF endings was a second reply. The file is written here byte for byte as
+    // that program writes it: a BOM, then one line ending in \r\n.
+    await reset();
+    await socOk(['addon', '--name', NAME, '--note', 'the teaching example']);
+    await approvedDraft('a draft whose reply comes from a spreadsheet');
+    const outbox = path.join(workDir, 'outbox-crlf');
+    const crlf = path.join(workDir, 'replies-crlf.csv');
+    fs.writeFileSync(crlf, `\uFEFF${['linkedin', PERSON, POST, TS, TEXT].join(',')}\r\n`);
+
+    const r = await example(outbox, crlf);
+    assert.equal(r.code, 0, `the example must exit 0, got ${r.code}:\n${r.output}`);
+    assert.equal(r.stderr, '', `a file a spreadsheet wrote is not an error:\n${r.stderr}`);
+
+    const stored = (await sql(
+      `select network, text, position($1 in text) as cr_at from interactions where direction = 'in'`, ['\r']))[0];
+    assert.equal(stored.network, 'linkedin', 'the byte-order mark must not reach the network');
+    assert.equal(stored.text, TEXT, 'the text must be stored exactly as written, with no carriage return');
+    assert.equal(stored.cr_at, 0, 'no carriage return anywhere in the stored text');
+
+    // Saved again with LF line endings, it is the same reply: the key is taken from the line after
+    // both are dropped, so it no longer moves with the program that wrote the file.
+    const again = await example(outbox, writeCsv(path.join(workDir, 'replies-crlf-then-lf.csv')));
+    assert.equal(again.code, 0, `the second run must exit 0, got ${again.code}:\n${again.output}`);
+    assert.deepEqual(await counts(), { l: 1, o: 1, i: 1 },
+      'the same reply in a file saved with other line endings must not be a second reply');
+  });
 
 test('a paused add-on is handed nothing, so the example writes nothing and exits 0', { timeout: 60_000 }, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
