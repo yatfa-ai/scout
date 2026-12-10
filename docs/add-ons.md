@@ -22,13 +22,17 @@ The reason is that every stop an operator has lives in the hand-out, `soc approv
 
 - the add-on registry: a paused add-on is handed nothing, and so is one at its daily cap or inside
   its minimum gap;
-- the campaign lifecycle: a draft whose campaign is paused or done is handed to nobody.
+- the campaign lifecycle: a draft whose campaign is paused or done is handed to nobody;
+- the campaign's own limits: a draft whose campaign is at its daily cap, or inside its minimum gap,
+  waits until the campaign has room for it.
 
 A program that selects the `approved` rows from the `drafts` table sees all of them, whatever those
 stops say. Measured on one database: campaign P paused with draft 1, campaign D done with draft 4,
 campaign A active with drafts 2 and 3, all four approved. The direct select returned 1, 2, 3 and 4;
 `soc approved` returned 2 and 3; `soc approved --addon <name of a paused add-on>` exited 3 with
-nothing on stdout.
+nothing on stdout. On another: campaign C active with a daily cap of one, and drafts 5, 6 and 7
+approved in that order. The direct select returned all three; `soc approved` returned 5 alone, the
+oldest approval, at exit 0.
 
 Scout publishes nothing on an add-on's behalf and holds no browser automation. The add-on does the
 sending, follows the terms of the platforms it connects to, and is maintained by whoever runs it.
@@ -112,11 +116,17 @@ hand-out with `--addon` (next section). Each has three states:
 `none` clears a limit. The value must be a non-negative whole number, and a flag given without its
 value (`--daily-cap` as the last token) is a usage refusal too: both exit 2 and write nothing.
 
+A campaign carries the same two limits under the same names — `campaigns.daily_cap` and
+`campaigns.min_gap_min` — with the same three states, and no `soc` command sets or reads them. The
+hand-out enforces them too, with one difference in shape from the add-on's:
+[Two caps, two gaps](#two-caps-two-gaps) below says which.
+
 ## Work going out
 
 ### `soc approved [--addon <name>]`: the hand-out
 
-Prints a JSON array with one object per approved draft, oldest approval first.
+Prints a JSON array with one object per approved draft it hands out, oldest approval first. Which
+drafts those are is the first thing below.
 
 ```json
 [
@@ -164,21 +174,43 @@ An unset nullable key is `null`, never missing, so an add-on reads one shape.
 driver hands back as strings. Compare them as strings and pass them on as they are.
 
 The row is the whole of it. The draft's status (it is `approved` by construction), its `facts`, its
-`question` for the approver and the limits are not in the row. An add-on reads the limits with
-`soc pace --addon <name>` and the registry with `soc addons`.
+`question` for the approver and the limits are not in the row. An add-on reads **its own** figures
+with `soc pace --addon <name>` and the registry with `soc addons`. A campaign's limits and figures
+are in no row and in no command's output:
+[What version 1 does not promise](#what-version-1-does-not-promise) says what that costs an add-on.
 
 The hand-out is a read, not a lease. Nothing is reserved: two calls in a row return the same rows,
 and two add-ons that both ask both get the same work. What stops a message being sent twice is
 `soc sent`, which refuses a draft that is no longer `approved`.
 
-**Which drafts are handed out.** Those whose status is `approved` and whose campaign is `active` —
-or that name no campaign at all. A draft whose campaign is `paused` or `done` is left out silently:
-the command still exits 0 with a JSON array, `[]` when every approved draft is withheld, so a caller
-parsing stdout as JSON is unaffected. Resuming the campaign returns its drafts with no other write.
+**Which drafts are handed out.** Those whose status is `approved`, whose campaign is `active` or
+absent, and for which that campaign has room. A draft is left out when any of these holds for the
+campaign it names:
 
-**`--addon <name>`.** Without the flag nothing is checked: bare `soc approved` hands out the queue
-whatever the registry says. With it, the add-on's own state is checked first, in this order, and
-the first match refuses the whole call with exit 3:
+- **Lifecycle.** The campaign is `paused` or `done`: none of its approved drafts is handed out.
+  Resuming the campaign returns them with no other write.
+- **Daily cap** (`campaigns.daily_cap`). The campaign may make that many sends in 24 hours. Once it
+  has, its approved drafts wait until a send leaves the window. The cap does not withhold the whole
+  queue: it hands out the campaign's **balance**, its oldest approved drafts first. At a cap of one
+  with no send in the window, three approved drafts come out as the oldest one; with one send in the
+  window, none does.
+- **Minimum gap** (`campaigns.min_gap_min`). That many whole minutes must pass between two of the
+  campaign's sends. Inside the gap none of its approved drafts is handed out. A campaign that has
+  never sent is not held by a gap.
+
+Every one of the three leaves a draft out **silently**. The command still exits 0 with a JSON array,
+`[]` when every approved draft is withheld, so a caller parsing stdout as JSON is unaffected. Nothing
+is written, and no message names a withheld draft or says which of the three took it.
+
+**What a campaign's limits count.** Every send of a draft in that campaign — reported with `soc sent`
+by any add-on or by hand, each at the time Scout stamped on the draft. The cap counts those of the
+last 24 hours; the gap is the whole minutes since the latest. Another campaign's sends never count,
+and a draft that names no campaign is limited by neither.
+
+**`--addon <name>`.** Without the flag the add-on registry is not consulted: bare `soc approved`
+hands out the queue whatever the registry says. The campaign rules above still apply to it, because
+they are facts about each row and not about the caller. With the flag, the add-on's own state is
+checked first, in this order, and the first match refuses the whole call with exit 3:
 
 1. the name is not registered;
 2. the add-on is paused;
@@ -187,23 +219,41 @@ the first match refuses the whole call with exit 3:
 
 A refusal prints one line on stderr — the reason a paused add-on was given, the counted sends
 against the cap, the minutes against the gap — and nothing on stdout. It writes nothing. It is the
-answer "not now", not an error: ask again later.
+answer "not now", not an error: ask again later. A call that passes this gate is handed the rows the
+campaign rules above leave: the gate and the trim compose, and neither releases what the other
+withheld.
 
-**What the limits count.** The sends the add-on reported with `soc sent … --addon <name>`, each at
-the time Scout itself stamped on the draft (`soc sent` takes no timestamp). The cap counts those of
-the last 24 hours; the gap is the time since the latest. A send reported without `--addon` is
-attributed to nobody and counts against no cap. An add-on that has never sent is not refused by the
-gap.
+**What the add-on's limits count.** The sends the add-on reported with `soc sent … --addon <name>`,
+each at the time Scout itself stamped on the draft (`soc sent` takes no timestamp). The cap counts
+those of the last 24 hours; the gap is the whole minutes since the latest. A send reported without
+`--addon` is attributed to nobody and counts against no add-on's cap. An add-on that has never sent
+is not refused by the gap.
 
-The cap withholds the whole queue, never a part of it: at zero sends against a cap of one, a queue
-of three comes out whole; at one send, nothing does.
+### Two caps, two gaps
+
+The registry and the campaign carry the same two limits under the same names and count them the same
+way. They withhold differently, and the difference is the one thing an add-on must not read across:
+
+| | The add-on's | The campaign's |
+|---|---|---|
+| Where they live | `addons.daily_cap`, `addons.min_gap_min` | `campaigns.daily_cap`, `campaigns.min_gap_min` |
+| Set and read with | `soc addon`, `soc addons`, `soc pace --addon <name>` | no `soc` command |
+| What they count | the sends that add-on reported with `--addon` | every send of the campaign's drafts, whoever reported it |
+| At the cap | the **whole call** is refused: exit 3, nothing on stdout | the campaign's **balance**, oldest approved first, is handed out and the rest left out: exit 0 |
+| Inside the gap | the whole call is refused: exit 3 | all of the campaign's approved drafts are left out: exit 0 |
+| Why the difference | Scout cannot know how many handed-out rows an add-on intends to send | the rows are explicit, so the balance can be counted |
+
+So the add-on's cap withholds the whole queue, never a part of it — at zero sends against a cap of
+one, a queue of three comes out whole; at one send, nothing does and the call exits 3 — while the
+campaign's cap withholds a part of the queue and never refuses the call.
 
 ### `soc show <id>`: one draft again
 
 Prints one draft's whole row as a JSON object — every column, `status` included — or `null` when
-there is no such draft. Exit 0 either way. It is a plain read: neither the registry nor the campaign
-lifecycle applies here, which is what makes it the way to re-check that a draft from the hand-out is
-still `approved` right before it is sent.
+there is no such draft. Exit 0 either way. It is a plain read: neither the registry, the campaign
+lifecycle nor the campaign's limits apply here, which is what makes it the way to re-check that a
+draft from the hand-out is still `approved` right before it is sent. It reads the draft, never its
+campaign: no limit of the campaign's is in the row.
 
 ### `soc pace [--addon <name>]`: how much, how recently
 
@@ -352,9 +402,10 @@ Two values the database refuses end in exit 1: a `--network` other than `linkedi
 
 - **Identity is a claim, not a check.** `--addon <name>` is a name the caller states. Nothing
   verifies who is calling.
-- **`--addon` is optional everywhere it exists.** Without it nothing is checked and nothing is
-  attributed: bare `soc approved` is handed the queue whatever the registry says, and a bare
-  `soc sent` counts against nobody's cap.
+- **`--addon` is optional everywhere it exists.** Without it nothing is checked against the add-on
+  registry and nothing is attributed to an add-on: bare `soc approved` is handed the queue whatever
+  the registry says (a campaign's lifecycle and limits still apply, being facts about the rows), and
+  a bare `soc sent` counts against no add-on's cap — though still against its campaign's.
 - **No authentication.** Whoever can run `soc` can read the queue and report. The permission is the
   database connection (`DATABASE_URL`, which `lib/db.mjs#loadEnv` reads from the environment or
   from Scout's `.env`).
@@ -362,8 +413,14 @@ Two values the database refuses end in exit 1: a `--network` other than `linkedi
   prints a bare JSON array. "Version 1" is this document's name alone.
 - **Ids are strings in the hand-out.** `id` and `campaign_id` are strings in `soc approved` and
   `soc show`; the `id` in a `sent` or `failed` receipt is a number.
-- **Reporting is never gated by a pause.** A paused add-on can report, and a draft in a paused
-  campaign can be reported sent or failed. The stops sit on the hand-out alone.
+- **Reporting is never gated by a stop on the hand-out.** A paused add-on can report, and a draft
+  in a paused campaign — or in one at its cap or inside its gap — can be reported sent or failed.
+  The stops sit on the hand-out alone.
+- **A campaign's limits are not readable through `soc`.** No command prints `campaigns.daily_cap` or
+  `campaigns.min_gap_min`, and `soc pace` reports the whole queue's figures or one add-on's, never a
+  campaign's. An add-on handed fewer rows than it expected cannot learn from `soc` why: a paused
+  campaign, one at its cap and one inside its gap all answer the same way, a shorter array at exit 0,
+  and `soc show <id>` reads a draft, not its campaign.
 - **Only `soc inbound` is retry-safe.** A retried `soc sent` or `soc failed` exits 3.
 - **An unknown id is not an error** on `soc sent` and `soc failed`: exit 0, `no such draft`.
 - **The hand-out is not a lease.** Nothing is reserved between two calls.
@@ -382,4 +439,7 @@ Two values the database refuses end in exit 1: a `--network` other than `linkedi
 That help line is itself pinned to the rows `soc approved` really prints by
 `test/soc-campaign-lifecycle.test.mjs`. So the chain is: the printed row, then `soc help`, then this
 document. The rest of this file is prose that nothing pins automatically: it was checked by
-measuring `soc` against a scratch database.
+measuring `soc` against a scratch database. The `approved` help line names the row's keys and the
+`--addon` refusals, not the campaign's lifecycle or its limits, so a change to those stops moves no
+table here and turns no example red: it has to be re-measured, and the prose above rewritten to
+match.

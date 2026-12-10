@@ -26,9 +26,9 @@
 // Not pinned here, and stated rather than implied: the rest of the document — what withholds work,
 // the exit codes, what is not promised. Those are claims about rows and exit codes, and the suites
 // that need a database already hold them (test/soc-addon-registry.test.mjs,
-// test/soc-campaign-lifecycle.test.mjs, test/soc-failed-report.test.mjs,
-// test/soc-inbound-idempotent.test.mjs). Re-typing them here as text pins would pass while
-// bin/soc.mjs said something else.
+// test/soc-campaign-lifecycle.test.mjs, test/soc-campaign-limits.test.mjs,
+// test/soc-failed-report.test.mjs, test/soc-inbound-idempotent.test.mjs). Re-typing them here as
+// text pins would pass while bin/soc.mjs said something else.
 //
 // Runner — built-in node:test, no extra dependency (the convention of test/soc-cli.test.mjs). NO
 // DATABASE: `soc help` prints before any query, so the only requirement is a DATABASE_URL for
