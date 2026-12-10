@@ -25,6 +25,13 @@ detail page — and a changelist renders a `TextField` as text, which is why
 `LedgerAdmin`'s plain `url` column was never clickable and why 'Sent' matched
 that pane in its *values* rather than column for column.
 
+The detail pages are the other half of the same surface, and one of them
+carries the roadmap's headline question: opening a person asks "what happened
+with them, in which campaign?" (`PeopleAdmin.history`). A person's own columns
+answer none of it — the drafts addressed to them live in `drafts.target_person`
+and the messages in `interactions.person`, which is plain text with no relation
+to lean on — so the change page shows both as read-only tables under the form.
+
 Long text is shown as one truncated line (`_preview`): a changelist cell is a
 scanning surface, and the full value is one click away on the detail page.
 """
@@ -32,9 +39,10 @@ scanning surface, and the full value is one click away on the detail page.
 from datetime import timedelta
 
 from django.contrib import admin
+from django.contrib.admin.utils import display_for_value
 from django.db.models import Count, IntegerField, Max, OuterRef, Q, Subquery, TextField
 from django.db.models.functions import Coalesce, Now
-from django.utils.html import format_html
+from django.utils.html import format_html, format_html_join
 
 from .links import web_href
 from .models import Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions
@@ -55,6 +63,70 @@ admin.site.site_url = '/queue/'
 # Long enough for the first sentence of a reply or a question, short enough to
 # leave the scanning columns beside it readable.
 PREVIEW_LIMIT = 90
+
+# How many rows each of a person's two history tables shows. The change page
+# is a summary, not an export: past this it says how many more there are
+# rather than rendering them all, so a person with a thousand messages opens
+# just as fast as one with two.
+HISTORY_LIMIT = 50
+
+
+def _campaign_name(draft):
+    """The name of the campaign `draft` belongs to, or None when it names none.
+
+    Two hops when there is a draft to stand on: `interactions.draft` →
+    `drafts.campaign`. None is the honest answer for the two rows that name no
+    campaign — no draft at all (every reply, `direction = 'in'`) or a draft
+    written before campaigns existed — and the caller decides what that reads
+    as on its own surface (`InteractionsAdmin.campaign_name` leaves it to the
+    admin's empty marker; the person's history renders `-`).
+
+    One helper for both surfaces on purpose: the changelist column and the
+    person's history answer the same "which campaign?" about the same draft,
+    and two copies of the rule is how they drift apart.
+    """
+    if draft is None or draft.campaign is None:
+        return None
+    return draft.campaign.name
+
+
+def _history_table(title, headings, rows, hidden=0):
+    """One small table for the person's change page.
+
+    Every cell is free-form operator text — a campaign name, a status label, a
+    message body — so each one goes through `format_html_join` rather than
+    into a hand-built string: markup in a message must reach the page as text.
+    The message text is a `_preview`, which is a plain string, so nothing
+    handed in here is marked safe by mistake.
+
+    `rows` is a list of tuples of strings, None already replaced by the
+    caller's empty marker (`format_html` would render a None cell as the word
+    "None"). An empty table says "none" in a spanning cell rather than
+    rendering headers over nothing, and `hidden` is how many rows the cap cut,
+    stated in a line under the table so a truncated table never reads as a
+    complete one.
+    """
+    head = format_html_join('', '<th>{}</th>', ((heading,) for heading in headings))
+    if rows:
+        body = format_html_join(
+            '',
+            '<tr>{}</tr>',
+            (
+                (format_html_join('', '<td>{}</td>', ((cell,) for cell in row)),)
+                for row in rows
+            ),
+        )
+    else:
+        body = format_html('<tr><td colspan="{}">none</td></tr>', len(headings))
+    more = format_html('<p class="scout-history-more">{} more</p>', hidden) if hidden else ''
+    return format_html(
+        '<table class="scout-history-table"><caption>{}</caption>'
+        '<thead><tr>{}</tr></thead><tbody>{}</tbody></table>{}',
+        title,
+        head,
+        body,
+        more,
+    )
 
 
 def _preview(value, limit=PREVIEW_LIMIT):
@@ -291,6 +363,102 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     # LinkedIn URL and wants the person behind it had no way to search for it.
     search_fields = ('id', 'name', 'headline', 'relevance', 'profile')
     ordering = ('-created_at',)
+
+    def get_readonly_fields(self, request, obj=None):
+        """The frozen primary key plus, on the change form, the history row.
+
+        `FrozenPrimaryKeyAdmin.get_readonly_fields` is what takes the key out
+        of the change form, so this extends its answer rather than replacing
+        it. `history` is appended only when there is a row to describe: it
+        reads two querysets filtered on `obj`, and the add form has no person
+        yet — without the guard Django renders the field anyway, with an
+        unsaved instance whose `pk` is None, and the add form grows a History
+        row of two empty tables over the key the operator is still typing. The
+        add form's `readonly_fields` is pinned empty by
+        `tests/test_admin_primary_key_frozen.py`, which is the regression that
+        guard exists to prevent.
+        """
+        readonly = super().get_readonly_fields(request, obj)
+        if obj is None:
+            return readonly
+        return readonly + ('history',)
+
+    @admin.display(description='history')
+    def history(self, obj):
+        """What happened with this person, in which campaign.
+
+        The roadmap's headline question ("what happened with this person, in
+        which campaign?"), answered on the page an operator opens to ask it.
+        Two small tables, both read-only and both capped:
+
+          * **Drafts** addressed to them — campaign (`-` for one written
+            before campaigns existed), type, status and the sent-or-created
+            stamp, newest first, exactly as `DraftsAdmin` orders them.
+          * **Messages** with them — when, direction, campaign (through the
+            message's draft, the same rule as `InteractionsAdmin.campaign_name`)
+            and a one-line preview of the text, newest first.
+
+        `interactions.person` carries no foreign key in `schema.sql` (plain
+        `text`), so the second table is a filter on the column rather than a
+        relation, and there is no inline to declare — this is why the whole
+        history is one readonly method rather than two `inlines`.
+
+        Cost is bounded and independent of how much happened: one count and one
+        page per table (`HISTORY_LIMIT` rows each), on top of the three queries
+        a change page costs anyway — the session, the user and the person's own
+        row — which is 7 at three rows and at sixty, measured in
+        `tests/test_admin_person_history.py`. The count is what lets a cut
+        table say *how many* more there are rather than "some more".
+        """
+        drafts = (
+            Drafts.objects.filter(target_person=obj)
+            .select_related('campaign')
+            .order_by('-created_at')
+        )
+        draft_total = drafts.count()
+        draft_rows = [
+            (
+                _campaign_name(draft) or self.get_empty_value_display(),
+                draft.get_kind_display(),
+                draft.get_status_display(),
+                display_for_value(
+                    draft.sent_at or draft.created_at, self.get_empty_value_display()
+                ),
+            )
+            for draft in drafts[:HISTORY_LIMIT]
+        ]
+
+        messages = (
+            Interactions.objects.filter(person=obj.pk)
+            .select_related('draft', 'draft__campaign')
+            .order_by('-ts')
+        )
+        message_total = messages.count()
+        message_rows = [
+            (
+                _preview(message.ts) or self.get_empty_value_display(),
+                message.get_direction_display(),
+                _campaign_name(message.draft) or self.get_empty_value_display(),
+                _preview(message.text) or self.get_empty_value_display(),
+            )
+            for message in messages[:HISTORY_LIMIT]
+        ]
+
+        return format_html(
+            '<div class="scout-history">{}{}</div>',
+            _history_table(
+                'Drafts',
+                ('campaign', 'type', 'status', 'sent or created'),
+                draft_rows,
+                max(draft_total - len(draft_rows), 0),
+            ),
+            _history_table(
+                'Messages',
+                ('when', 'direction', 'campaign', 'text'),
+                message_rows,
+                max(message_total - len(message_rows), 0),
+            ),
+        )
 
     def get_queryset(self, request):
         """Annotate the message count the 'People' pane shows as `n`.
@@ -624,9 +792,7 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         on the row's OWN draft and a cell showing a campaign the filter then
         excludes would make the column and the filter disagree.
         """
-        if obj.draft is None or obj.draft.campaign is None:
-            return None
-        return obj.draft.campaign.name
+        return _campaign_name(obj.draft)
 
     @admin.display(description='text', ordering='text')
     def text_preview(self, obj):
