@@ -226,9 +226,11 @@ test('running the schema twice adds both addon columns, nullable, and leaves exi
 test('an attributed sent stores the name on BOTH the ledger row and the out-interaction',
   { timeout: 60_000 }, async t => {
     if (!dbUrl) return t.skip(dbNeeded);
-    // Two writes, two assertions: the ledger half is what a per-add-on limit counts, the interactions
-    // half is what attributes the message. Dropping the parameter from either insert is invisible in
-    // the command's output — `soc sent` reports the same JSON either way.
+    // Two writes, two assertions: the interactions half is what attributes the message AND what the
+    // per-add-on limits count (it carries `draft_id`, so it reaches `drafts.sent_at`); the ledger
+    // half is what makes `select addon, count(*) from ledger group by addon` answerable. Dropping
+    // the parameter from either insert is invisible in the command's output — `soc sent` reports
+    // the same JSON either way.
     const name = 'runner-attributed-sent';
     const topic = 'an attributed send';
     await socOk(['addon', '--name', name, '--note', 'the linkedin runner']);

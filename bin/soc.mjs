@@ -287,7 +287,9 @@ const commands = {
   //
   // `--addon` attributes the report: the name is written onto BOTH rows the report creates (the
   // ledger row and the out-interaction), which is what makes `select addon, count(*) from ledger
-  // group by addon` answerable -- the query a per-add-on limit needs. Optional by the same decision
+  // group by addon` answerable. The per-add-on limits do NOT read that query -- they count the
+  // OUT-INTERACTION, which carries `draft_id` and so reaches `drafts.sent_at`; see ADDON_PACE_SQL
+  // above for why neither text stamp can serve as their clock. Optional by the same decision
   // as on commands.approved: bare `soc sent` is byte-identical to what it has always been and
   // stores NULL, which is what keeps the existing add-on working (scout-ext/lib/scout.mjs#markSent
   // calls `soc(['sent', id, '--url', url, '--outcome', outcome])` and names nobody).
