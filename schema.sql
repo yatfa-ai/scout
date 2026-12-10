@@ -147,16 +147,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS leads_person_uniq ON leads(person);
 -- the key: an add-on identifies itself by it, so a surrogate id would need a second
 -- lookup to answer the only question asked here ("may this caller have work?").
 --
--- Identity plus one flag, and nothing else: `enabled` is the operator's central stop
--- for a misbehaving add-on, read at the one place work leaves Scout
--- (bin/soc.mjs#commands.approved). `note` is one line of operator prose about what
--- the add-on does, `disabled_reason`/`disabled_at` say why it is paused and since
--- when (written when `enabled` goes false, cleared when it goes true again).
+-- Identity, one flag and two limits, and nothing else: `enabled` is the operator's
+-- central stop for a misbehaving add-on and `daily_cap`/`min_gap_min` (declared just
+-- below) are the dial between that stop and all the work, all three read at the one
+-- place work leaves Scout (bin/soc.mjs#commands.approved). `note` is one line of
+-- operator prose about what the add-on does, `disabled_reason`/`disabled_at` say why
+-- it is paused and since when (written when `enabled` goes false, cleared when it
+-- goes true again).
 --
 -- NO credential column of any kind, by decision: an add-on's keys live with the
--- add-on, never in this database and never in git. Per-day and per-gap limits are
--- deliberately absent too -- they are the next slice, and they hang on this table as
--- columns plus a check inside commands.approved.
+-- add-on, never in this database and never in git. The per-day and per-gap limits
+-- hang on this table as the two columns declared right below, read at that same
+-- single path: two integers, so that rule is untouched by them.
 CREATE TABLE IF NOT EXISTS addons (
   name            text PRIMARY KEY,
   enabled         boolean NOT NULL DEFAULT true,
@@ -165,6 +167,36 @@ CREATE TABLE IF NOT EXISTS addons (
   disabled_at     timestamptz,
   created_at      timestamptz NOT NULL DEFAULT now()
 );
+
+-- Per-add-on rate limits: the operator's dial between "all the work" and the central
+-- stop above, which is all-or-nothing. Two nullable integers, generic and with NO
+-- defaults -- the numbers an add-on keeps in its own environment today (scout-ext's
+-- RUNNER_DAILY_CAP / RUNNER_MIN_GAP_MIN) stay there; these are the operator's own
+-- ceiling, set in Scout and enforced at bin/soc.mjs#commands.approved.
+--
+-- Three states per column, all distinct and all meant:
+--   NULL -> no limit of this kind. What every add-on registered before this reads as,
+--           and the cooperative default the registry is built on: Scout withholds
+--           nothing it was not told to withhold.
+--   0    -> a MEASURED zero. `daily_cap = 0` is "hand this add-on nothing";
+--           `min_gap_min = 0` is "no waiting between sends". Deliberately NOT the
+--           same value as NULL.
+--   n    -> the ceiling itself.
+-- The CHECKs refuse a negative, so a nonsense limit cannot be stored even by hand.
+--
+-- ⚠️ The figure these are compared against comes from `drafts.sent_at` (timestamptz),
+-- joined to the add-on through `interactions.addon` -- NEVER from a cast of
+-- `ledger.at` or `interactions.ts`. Both of those are text holding a UTC-naive stamp
+-- (`commands.sent` writes `new Date().toISOString()` cut to the minute), so a cast is
+-- read in the SERVER's timezone: one ledger row holding '2026-12-10 01:50' cast to
+-- timestamptz measured 01:50+00 under Etc/UTC and 01:50+02 under Europe/Kyiv -- two
+-- different instants -- while the same send's `drafts.sent_at` read 01:50+00 and
+-- 03:50+02, i.e. one instant under either. A 24-hour window built on the text column
+-- would be off by the server's offset at its boundary, and a TEN-MINUTE gap wrong by
+-- hours. `drafts.sent_at` is also the clock `commands.pace` already reports, so the
+-- fleet figure and the per-add-on one are commensurable.
+ALTER TABLE addons ADD COLUMN IF NOT EXISTS daily_cap   int CHECK (daily_cap >= 0);
+ALTER TABLE addons ADD COLUMN IF NOT EXISTS min_gap_min int CHECK (min_gap_min >= 0);
 
 -- Who filed the report. Declared after `addons` because both columns reference it.
 -- One nullable column per report table: `interactions.addon` on the row a report
@@ -176,8 +208,10 @@ CREATE TABLE IF NOT EXISTS addons (
 -- makes a typo impossible to store as history; the refusal that keeps it from
 -- being hit lives in bin/soc.mjs#commands.sent / #commands.inbound.
 --
--- This is what makes the per-day and per-gap limits named in the block above
--- countable: `select addon, count(*) from ledger group by addon` has an answer.
+-- This is what makes the per-day and per-gap limits above countable. The limits read
+-- `interactions.addon` and not `ledger.addon`, because the out-interaction carries
+-- `draft_id`: it joins to `drafts.sent_at`, the one timestamptz clock in this chain
+-- (the limit block above says why the two text stamps cannot serve as one).
 -- It records a CLAIM, not an authenticated identity: an add-on states its own
 -- name, exactly as on `soc approved --addon`. No credential enters this file.
 ALTER TABLE interactions ADD COLUMN IF NOT EXISTS addon text REFERENCES addons(name);

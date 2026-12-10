@@ -226,9 +226,11 @@ test('running the schema twice adds both addon columns, nullable, and leaves exi
 test('an attributed sent stores the name on BOTH the ledger row and the out-interaction',
   { timeout: 60_000 }, async t => {
     if (!dbUrl) return t.skip(dbNeeded);
-    // Two writes, two assertions: the ledger half is what a per-add-on limit counts, the interactions
-    // half is what attributes the message. Dropping the parameter from either insert is invisible in
-    // the command's output — `soc sent` reports the same JSON either way.
+    // Two writes, two assertions: the interactions half is what attributes the message AND what the
+    // per-add-on limits count (it carries `draft_id`, so it reaches `drafts.sent_at`); the ledger
+    // half is what makes `select addon, count(*) from ledger group by addon` answerable. Dropping
+    // the parameter from either insert is invisible in the command's output — `soc sent` reports
+    // the same JSON either way.
     const name = 'runner-attributed-sent';
     const topic = 'an attributed send';
     await socOk(['addon', '--name', name, '--note', 'the linkedin runner']);
@@ -414,12 +416,19 @@ test('an identical inbound retry stores one row, answers inserted:false, and kee
     assert.equal(rows[0].addon, name, 'and must keep its attribution');
   });
 
-test('select addon, count(*) from ledger group by addon answers: the query a per-add-on limit needs',
+test('select addon, count(*) from ledger group by addon answers: the attribution a per-add-on limit is built on',
   { timeout: 60_000 }, async t => {
     if (!dbUrl) return t.skip(dbNeeded);
     // The point of the slice. Before it, every add-on's sends were indistinguishable, so a per-add-on
     // cap would have counted all of them against each one. Two add-ons send here and the counts must
     // come apart; the unattributed rows other examples wrote group under NULL, which is honest.
+    //
+    // NOTE on what the limits added in scout-119 actually read: they count through
+    // `interactions.addon`, not `ledger.addon`, because the out-interaction carries `draft_id` and
+    // therefore reaches `drafts.sent_at` -- the one timestamptz clock in the chain, while
+    // `ledger.at` is text whose cast is read in the server's timezone. Both columns are written by
+    // the same report, so this example still pins the attribution the limits rest on; the query
+    // they run is pinned in test/soc-addon-registry.test.mjs.
     const a = 'runner-counted-a';
     const b = 'runner-counted-b';
     await socOk(['addon', '--name', a]);
