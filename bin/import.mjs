@@ -20,19 +20,23 @@ try {
 
   // addons first: the registry is the add-on's identity plus the operator's stop, and nothing
   // else in the dump points at it, so it restores before anything that could be handed out.
-  // `soc export` is `select *`, so a new table rides out for free; a restore leg is the half that
-  // has to be written, and without it the registry came back EMPTY with exit 0 (the class this
-  // project has paid for four times: scout-20/34 ledger, scout-57/62 drafts, scout-14/61 leads,
-  // scout-99 campaigns). `enabled`, the reason and the stamp are carried verbatim, so a paused
-  // add-on is still paused after a restore. `created_at` comes from the dump rather than the
-  // column default, like the other legs. `on conflict (name) do nothing`: the restore stays
-  // re-runnable, and an add-on already registered in this database keeps its current flag --
-  // a dump must not resume an add-on the operator has since paused here.
+  // `soc export` is `select *`, so a new table or column rides out for free; a restore leg is the
+  // half that has to be written, and without it the registry came back EMPTY with exit 0 (the
+  // dropped-column class the ledger leg below enumerates). `enabled`, the reason and the stamp are
+  // carried verbatim, so a paused add-on is still paused after a restore -- and so are `daily_cap`
+  // and `min_gap_min`, which are that same class once more: measured with the two columns left out
+  // of this explicit list, the restore exited 0 and silently returned every add-on to UNLIMITED,
+  // the direction that loses the operator's own ceiling. `created_at` comes from the dump rather
+  // than the column default, like the other legs. `on conflict (name) do nothing`: the restore
+  // stays re-runnable, and an add-on already registered in this database keeps its current flag
+  // and limits -- a dump must not resume an add-on the operator has since paused here, nor raise
+  // a cap they have since lowered.
   for (const r of read('addons')) {
     await cli.query(
-      `insert into addons (name,enabled,note,disabled_reason,disabled_at,created_at)
-       values ($1,$2,$3,$4,$5,$6) on conflict (name) do nothing`,
-      [r.name, r.enabled, r.note ?? null, r.disabled_reason ?? null, r.disabled_at ?? null, r.created_at]);
+      `insert into addons (name,enabled,note,disabled_reason,disabled_at,created_at,daily_cap,min_gap_min)
+       values ($1,$2,$3,$4,$5,$6,$7,$8) on conflict (name) do nothing`,
+      [r.name, r.enabled, r.note ?? null, r.disabled_reason ?? null, r.disabled_at ?? null, r.created_at,
+       r.daily_cap ?? null, r.min_gap_min ?? null]);
   }
 
   for (const p of read('people')) {
@@ -86,8 +90,9 @@ try {
 
   // ledger rows keep their ids; the serial sequence is moved past them so the next `soc sent` does not collide.
   // `addon` rides in both column lists here and above: both legs are EXPLICIT, so a column left out of
-  // them is dropped on restore with exit 0 and no warning — the class this project has paid for five
-  // times (scout-20/34 ledger, scout-57/62 drafts, scout-14/61 leads, scout-99 campaigns, scout-110).
+  // them is dropped on restore with exit 0 and no warning — the class this project has paid for six
+  // times (scout-20/34 ledger, scout-57/62 drafts, scout-14/61 leads, scout-99 campaigns, scout-110,
+  // scout-119 addons.daily_cap/min_gap_min).
   // The `addons` leg above runs first, so the foreign key on the name is already satisfied.
   for (const r of read('ledger')) {
     await cli.query(

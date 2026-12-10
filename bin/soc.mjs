@@ -11,6 +11,53 @@ const [cmd, ...rest] = process.argv.slice(2);
 const flag = makeFlag(rest);
 const { need, out } = makeGuards('exit');
 
+// The per-add-on rate figure. ONE constant, read by BOTH commands.approved (which enforces the
+// limits) and commands.pace (which reports them), so the number Scout acts on and the number it
+// shows an add-on can never disagree.
+//
+// ⚠️ The clock is `drafts.sent_at` (timestamptz), reached through the out-interaction's `draft_id`.
+// Not `ledger.at` and not `interactions.ts`: both are text holding a UTC-naive stamp, so a cast is
+// read in the SERVER's timezone (one row holding '2026-12-10 01:50' cast to timestamptz measured
+// 01:50+00 under Etc/UTC and 01:50+02 under Europe/Kyiv -- two different instants). A 24-hour
+// window would be off by the server offset at its boundary and a ten-minute gap wrong by hours.
+// This is also the column bare `soc pace` already reports, so the fleet figure and the per-add-on
+// one are commensurable. The join is one-to-one: commands.sent mints exactly one out-interaction
+// per draft (deterministic id, `on conflict do nothing`).
+//
+// Every figure, the elapsed minutes included, is computed by the DATABASE, so the add-on host's
+// own clock never enters the decision. `mins_since_last` is NULL for an add-on that has never
+// sent -- the state the gap check must skip rather than treat as zero.
+const ADDON_PACE_SQL = `
+  select count(*) filter (where d.sent_at > now() - interval '24 hours')::int as sent_24h,
+         max(d.sent_at) as last_sent_at,
+         floor(extract(epoch from (now() - max(d.sent_at))) / 60)::int as mins_since_last
+    from drafts d
+    join interactions i on i.draft_id = d.id and i.direction = 'out'
+   where i.addon = $1`;
+
+// A limit flag on `soc addon`: `--daily-cap 20`, `--min-gap-min 10`, or the literal `none` to
+// clear one. THREE answers, because the column carries three states:
+//   undefined -> the flag was not given: leave whatever is stored ALONE. This is the scout-41 trap
+//                that `--enabled` already avoids, and here the field that would reset is the
+//                operator's own ceiling, so `soc addon --name x --note "..."` must not lift it.
+//   null      -> `none`: clear this limit (back to "no limit of this kind").
+//   n         -> the new ceiling.
+// ⚠️ `rest.includes` and not `flag(name)` alone: lib/cli.mjs#makeFlag returns undefined for a
+// TRAILING flag, so the naive form makes `--daily-cap` with its value missing look exactly like
+// the flag being absent -- i.e. a typo would silently leave the old cap in place. Asking whether
+// the token is present and then insisting on a value makes that a usage refusal (exit 2), the
+// shape commands.approved and commands.sent already use for `--addon`.
+const limitFlag = name => {
+  if (!rest.includes('--' + name)) return undefined;
+  const v = need(flag(name), `--${name} <n> or none`);
+  if (v === 'none') return null;
+  if (!/^\d+$/.test(v)) {
+    console.error(`--${name} "${v}": expected a non-negative whole number, or none`);
+    process.exit(2);
+  }
+  return Number(v);
+};
+
 const commands = {
   async migrate() {
     const sql = fs.readFileSync(path.join(root, 'schema.sql'), 'utf8');
@@ -66,8 +113,36 @@ const commands = {
     out(row ?? 'no such draft');
   },
 
-  // soc pace [--network linkedin] — last send time and sends in the last 24 hours, for pacing add-ons
+  // soc pace [--network linkedin] [--addon <name>]
+  //
+  // The reporting half of the per-add-on limits: an add-on paces itself off this command, so
+  // without `--addon` it has to pace itself off the FLEET's figure -- counting every other add-on's
+  // sends against its own cap, and reading another add-on's send as its own last send. The flag was
+  // accepted and discarded before this slice (`flag('network')` was the only thing read, and
+  // lib/cli.mjs#makeFlag validates no unknown flag), so `soc pace --addon x` answered the global
+  // number at exit 0: the worst shape, a wrong answer that looks like an answer.
+  //
+  // The per-add-on figure is ADDON_PACE_SQL -- the same constant the gate in commands.approved
+  // enforces, so what an add-on is told and what it is held to are one query.
+  //
+  // An unregistered name is refused with exit 3, the way its two siblings (commands.approved,
+  // commands.sent) refuse one: a name Scout does not know has no figure, and zeros would read as
+  // "you have sent nothing, go ahead". `--network` cannot be combined with it (exit 2): per-network
+  // limits per add-on do not exist, so answering one flag and dropping the other would be the very
+  // silent-ignore this command is being fixed for.
   async pace() {
+    const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
+    if (addon !== null) {
+      if (rest.includes('--network')) {
+        console.error('--addon and --network cannot be combined: an add-on\'s figure is not per network');
+        process.exit(2);
+      }
+      if (!await one(`select name from addons where name = $1`, [addon])) {
+        console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
+        process.exit(3);
+      }
+      return out(await one(ADDON_PACE_SQL, [addon]));
+    }
     const net = flag('network');
     out(await one(
       `select max(sent_at) as last_sent_at, count(*) filter (where sent_at > now() - interval '24 hours')::int as sent_24h
@@ -76,7 +151,8 @@ const commands = {
   // soc approved [--addon <name>]
   //
   // The ONLY path that hands approved work to an add-on, and therefore the one place the add-on
-  // registry is enforced: a registered add-on gets the queue, a paused one gets nothing. The
+  // registry is enforced: a registered add-on gets the queue, a paused one gets nothing, and one
+  // over its own daily cap or inside its own minimum gap gets nothing either. The
   // operator's central stop for a misbehaving add-on is `soc addon --name x --enabled false
   // --reason "..."`, and this is where that flag takes effect.
   //
@@ -98,10 +174,25 @@ const commands = {
   // Exit 3 is this file's existing state-refusal code (commands.sent, commands.failed): the request
   // was well formed, the state says no. Both refusals print on stderr and NOTHING on stdout, so a
   // caller that parses stdout as JSON never reads a refusal as an empty queue.
+  //
+  // THE LIMITS, after the pause and only for an add-on that has one. `addons.daily_cap` and
+  // `addons.min_gap_min` are nullable, and NULL means "no limit of this kind": an add-on with
+  // neither is read exactly as it was before this slice, so the gate still only ever WITHHOLDS
+  // work and never releases any. Four shapes worth stating, because each is deliberate:
+  //   * the pause WINS -- the enabled check above runs first, so a paused add-on with limits is
+  //     told it is paused, which is the fact the operator acted on.
+  //   * `daily_cap = 0` is a MEASURED zero and refuses at `sent 0` (a cap of nothing), while NULL
+  //     hands out the queue after any number of sends. Two different states, two outcomes.
+  //   * an add-on that has NEVER sent is not refused by a gap: `mins_since_last` is NULL and the
+  //     check is skipped, rather than NULL being read as "0 minutes ago".
+  //   * the cap withholds the WHOLE queue, not the balance. At 4 sends against a cap of 5 this
+  //     returns nothing rather than one row: that keeps the gate's withhold-all shape and keeps
+  //     Scout out of guessing how many handed-out rows an add-on intends to send.
   async approved() {
     const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
     if (addon !== null) {
-      const a = await one(`select name, enabled, disabled_reason from addons where name = $1`, [addon]);
+      const a = await one(
+        `select name, enabled, disabled_reason, daily_cap, min_gap_min from addons where name = $1`, [addon]);
       if (!a) {
         console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
         process.exit(3);
@@ -110,18 +201,31 @@ const commands = {
         console.error(`add-on "${addon}" is paused, nothing will be handed out: ${a.disabled_reason ?? 'no reason recorded'}`);
         process.exit(3);
       }
+      if (a.daily_cap !== null || a.min_gap_min !== null) {
+        const p = await one(ADDON_PACE_SQL, [addon]);
+        if (a.daily_cap !== null && p.sent_24h >= a.daily_cap) {
+          console.error(`add-on "${addon}" has sent ${p.sent_24h} in the last 24 hours, its cap is ${a.daily_cap}: nothing will be handed out`);
+          process.exit(3);
+        }
+        if (a.min_gap_min !== null && p.mins_since_last !== null && p.mins_since_last < a.min_gap_min) {
+          console.error(`add-on "${addon}" sent ${p.mins_since_last} minute(s) ago, its gap is ${a.min_gap_min}: nothing will be handed out`);
+          process.exit(3);
+        }
+      }
     }
     out(await q(`select id, network, kind, target_url, body from drafts where status = 'approved' order by approved_at`));
   },
 
   // soc addons — the registry, ordered by name
   async addons() {
-    out(await q(`select name, enabled, note, disabled_reason, disabled_at, created_at from addons order by name`));
+    out(await q(`select name, enabled, note, daily_cap, min_gap_min, disabled_reason, disabled_at, created_at
+                   from addons order by name`));
   },
 
   // soc addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."]
+  //              [--daily-cap <n>|none] [--min-gap-min <n>|none]
   //
-  // Register an add-on, or change the one lever the registry has. Upsert on the shape
+  // Register an add-on, or change the levers the registry has. Upsert on the shape
   // commands.person already uses, with the boolean spelled as commands.question spells `--to-us
   // true`: the value is the literal string `true` or `false`, and anything else is a usage refusal
   // rather than a silent falsey ("--enabled yes" must not quietly pause an add-on).
@@ -129,12 +233,20 @@ const commands = {
   // Omitting `--enabled` leaves the current flag ALONE -- deliberately not copying
   // commands.person's surprise of resetting a field that was not given (scout-41 recorded that as
   // a trap), because here the field that would reset is the operator's stop: `soc addon --name x
-  // --note "..."` on a paused add-on must not resume it.
+  // --note "..."` on a paused add-on must not resume it. The two limit flags follow exactly that
+  // rule for exactly that reason: omitted leaves the stored limit alone, `none` clears it, and a
+  // note-only edit therefore lifts no ceiling. `--daily-cap`/`--min-gap-min` are resolved by
+  // limitFlag above, so a trailing flag or a non-numeric value is a usage refusal (exit 2) that
+  // writes nothing.
   //
   // `--enabled false` records the reason and stamps the pause; `--enabled true` clears both, so a
   // resumed add-on carries no stale explanation. Re-pausing an add-on that is already paused keeps
   // its existing reason and stamp unless a new `--reason` is given: the operator's words are not
   // erased by a repeated command.
+  //
+  // ⚠️ Each limit travels as a PAIR of parameters -- a "was it given" boolean and the value --
+  // because `coalesce` cannot express the difference between "clear this limit" and "do not touch
+  // it": both arrive as NULL. The boolean is what makes `none` a real clear rather than a no-op.
   async addon() {
     const name = need(flag('name'), '--name');
     const given = rest.includes('--enabled') ? need(flag('enabled'), '--enabled true|false') : null;
@@ -143,11 +255,17 @@ const commands = {
       process.exit(2);
     }
     const enabled = given === null ? null : given === 'true';
+    const cap = limitFlag('daily-cap');
+    const gap = limitFlag('min-gap-min');
+    const capGiven = cap !== undefined;
+    const gapGiven = gap !== undefined;
     const row = await one(
-      `insert into addons (name, enabled, note, disabled_reason, disabled_at)
+      `insert into addons (name, enabled, note, disabled_reason, disabled_at, daily_cap, min_gap_min)
        values ($1, coalesce($2::boolean, true), $3,
                case when $2::boolean is false then $4 end,
-               case when $2::boolean is false then now() end)
+               case when $2::boolean is false then now() end,
+               case when $5::boolean then $6::int end,
+               case when $7::boolean then $8::int end)
        on conflict (name) do update set
          enabled         = coalesce($2::boolean, addons.enabled),
          note            = coalesce($3, addons.note),
@@ -156,9 +274,12 @@ const commands = {
                                 else addons.disabled_reason end,
          disabled_at     = case when $2::boolean is false then coalesce(addons.disabled_at, now())
                                 when $2::boolean is true  then null
-                                else addons.disabled_at end
-       returning name, enabled, note, disabled_reason, disabled_at, created_at`,
-      [name, enabled, flag('note'), flag('reason')]);
+                                else addons.disabled_at end,
+         daily_cap       = case when $5::boolean then $6::int else addons.daily_cap end,
+         min_gap_min     = case when $7::boolean then $8::int else addons.min_gap_min end
+       returning name, enabled, note, daily_cap, min_gap_min, disabled_reason, disabled_at, created_at`,
+      [name, enabled, flag('note'), flag('reason'),
+       capGiven, capGiven ? cap : null, gapGiven, gapGiven ? gap : null]);
     out(row);
   },
 
@@ -392,10 +513,10 @@ const commands = {
   show <id>
   add --network --kind --url --note --body-file|--body [--facts --question --person --campaign] [--status draft|waiting]
   revise <id> --body-file|--body   (waiting|approved only; sent/skipped/draft cannot be edited)
-  approved [--addon <name>]     what is approved and waiting to be sent (--addon: refused with exit 3 if that add-on is unregistered or paused)
-  addons                        the add-on registry: name, enabled, note, and why a paused one is paused
-  addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."]   register an add-on or pause/resume it; --enabled false records the reason, --enabled true clears it, omitting --enabled leaves the flag unchanged
-  pace [--network <network>]   time of the last send and number of sends in the last 24 hours
+  approved [--addon <name>]     what is approved and waiting to be sent (--addon: refused with exit 3 if that add-on is unregistered, paused, at its daily cap or inside its minimum gap)
+  addons                        the add-on registry: name, enabled, note, the per-add-on limits, and why a paused one is paused
+  addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."] [--daily-cap <n>|none] [--min-gap-min <n>|none]   register an add-on, pause/resume it or set its limits; --enabled false records the reason, --enabled true clears it; omitting a flag leaves that field unchanged, "none" clears a limit (no limit of that kind)
+  pace [--network <network>] [--addon <name>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered)
   failed <id> --reason "..."    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out)
   inbound --network --text [--id --person --url --reply-to --kind --ts --note --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --addon: who filed it, refused with exit 3 if unregistered)
