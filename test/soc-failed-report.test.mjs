@@ -1,5 +1,5 @@
-// Pins `soc failed <id> --reason "..."` (bin/soc.mjs#commands.failed): the third report an add-on
-// must be able to make, beside `sent` (done) and `inbound` (reply received).
+// Pins `soc failed <id> --reason "..." [--addon <name>]` (bin/soc.mjs#commands.failed): the third
+// report an add-on must be able to make, beside `sent` (done) and `inbound` (reply received).
 //
 // What it is for, and the one thing it must never be used for. An add-on that tried to send an
 // approved draft and failed used to have nowhere to put that: the draft stayed `approved`, so
@@ -11,10 +11,10 @@
 // such a draft to `waiting` would re-offer a message that is already published, which is why the
 // command's refusal and its help line both say "a send attempt that did not go out".
 //
-// Five properties are pinned here, none of them provable from stdout:
+// Six properties are pinned here, none of them provable from stdout:
 //
 //   * the schema. `schema.sql` is the only way the schema changes and `soc migrate` applies the
-//     whole file, so both ALTERs must be safe on a database that already holds rows.
+//     whole file, so every ALTER must be safe on a database that already holds rows.
 //   * the write. One `update` and nothing else: no `ledger` row (that table is the send log, one
 //     row per publication) and no `interactions` row, because nothing went out. The draft leaves
 //     `soc approved`.
@@ -26,14 +26,20 @@
 //     one transaction on one connection, so a failing write leaves the draft exactly as it was, and
 //     the `for update` guard re-reads a status another writer committed instead of resurrecting a
 //     draft that has since been sent or skipped.
+//   * the author. `--addon <name>` is the third report's attribution, stored on the draft beside
+//     the reason and the stamp as `drafts.fail_addon` — a LAST-ATTEMPT column: the next report
+//     overwrites it and an unattributed one clears it. The flag is optional, an unregistered name
+//     is refused with exit 3 and nothing written, and a PAUSED add-on is accepted and attributed,
+//     because the registry gate sits on the hand-out path (`soc approved --addon`), not the
+//     reporting path.
 //   * the restore half. `bin/import.mjs`'s `draftCols` is an explicit column list, so a new drafts
 //     column is carried out by `soc export` (which is `select *`) and silently dropped on restore
 //     with exit 0 — the project's own recurring defect (scout-20/34 ledger, scout-57/62 drafts,
 //     scout-14/61 leads, campaigns/`drafts.campaign_id`). The round trip is asserted here.
 //
 // Nothing in the database enforces any of it: `drafts.status` is a plain CHECK over the five legal
-// values with no trigger, and `fail_reason`/`failed_at` are nullable columns with no default.
-// commands.failed is the only enforcement point for this path.
+// values with no trigger, and `fail_reason`/`failed_at`/`fail_addon` are nullable columns with no
+// default. commands.failed is the only enforcement point for this path.
 //
 // Runner — built-in node:test, no extra dependencies (the convention of test/soc-cli.test.mjs,
 // test/soc-sent-atomic.test.mjs and test/import-ledger.test.mjs). A real Postgres is needed: every
@@ -122,7 +128,7 @@ const sql = async (text, params = []) => {
 };
 
 const draft = async id => (await sql(
-  `select id, status, body, approved_at, sent_at, sent_url, skip_reason, fail_reason, failed_at
+  `select id, status, body, approved_at, sent_at, sent_url, skip_reason, fail_reason, failed_at, fail_addon
      from drafts where id = $1`, [id]))[0];
 
 // What a report wrote elsewhere, counted per draft so the tests do not see each other's rows:
@@ -208,29 +214,50 @@ after(async () => {
 
 const dbNeeded = 'no live local Postgres (set TEST_DATABASE_URL) — failure-report checks skipped';
 
-test('running the schema twice adds fail_reason and failed_at and leaves an existing draft byte-identical',
+test('running the schema twice adds fail_reason, failed_at and fail_addon and leaves existing drafts byte-identical',
   { timeout: 60_000 }, async t => {
     if (!dbUrl) return t.skip(dbNeeded);
     // `schema.sql` is the only way the schema changes, and `soc migrate` applies the whole file, so
-    // the two ALTERs must be safe on a database that already holds rows — the only guard against
-    // the second migrate of the day being the one that breaks production.
-    const id = await draftInStatus('migrate is idempotent', 'waiting');
-    const before = await sql('select * from drafts where id = $1', [id]);
+    // every ALTER must be safe on a database that already holds rows — the only guard against the
+    // second migrate of the day being the one that breaks production. `fail_addon` is the adoption
+    // this slice performs, so it is DROPPED first: the drafts that failed before the column existed
+    // are exactly the population the next migrate has to leave reading NULL.
+    const waiting = await draftInStatus('migrate is idempotent', 'waiting');
+    const failedBefore = await draftInStatus('failed before the author column existed', 'waiting');
+    const failedBeforeTwo = await draftInStatus('a second failure from before the column existed', 'waiting');
+    for (const [id, reason] of [[failedBefore, 'an attempt that failed before the author column existed'],
+                                [failedBeforeTwo, 'a second attempt, from the same unattributed time']]) {
+      await sql(`update drafts set fail_reason = $2, failed_at = now() where id = $1`, [id, reason]);
+    }
+    await sql('alter table drafts drop column fail_addon');
+
+    const before = await sql('select * from drafts order by id');
 
     const again = await soc(['migrate']);
     assert.equal(again.code, 0, `the second soc migrate failed:\n${again.output}`);
 
-    assert.deepEqual(await sql('select * from drafts where id = $1', [id]), before,
-      'a repeated migrate must leave every existing draft exactly as it was');
+    const after = await sql('select * from drafts order by id');
+    assert.deepEqual(after.map(({ fail_addon, ...row }) => row), before,
+      'a repeated migrate must leave every existing draft exactly as it was, column for column');
+    assert.deepEqual(after.map(r => r.fail_addon), [null, null, null],
+      'the author of a failure recorded before the column existed is honestly unknown: NULL, never a fabricated name');
+    assert.ok(after.some(r => Number(r.id) === waiting), 'the waiting draft is part of the compared set');
 
     const cols = await sql(`select column_name, is_nullable, column_default, data_type
                               from information_schema.columns
-                             where table_name = 'drafts' and column_name in ('fail_reason', 'failed_at')
+                             where table_name = 'drafts' and column_name in ('fail_reason', 'failed_at', 'fail_addon')
                              order by column_name`);
     assert.deepEqual(cols, [
+      { column_name: 'fail_addon', is_nullable: 'YES', column_default: null, data_type: 'text' },
       { column_name: 'fail_reason', is_nullable: 'YES', column_default: null, data_type: 'text' },
       { column_name: 'failed_at', is_nullable: 'YES', column_default: null, data_type: 'timestamp with time zone' },
-    ], 'both columns must exist, nullable and with no default: an adoption, not a replacement');
+    ], 'all three columns must exist, nullable and with no default: an adoption, not a replacement');
+
+    const fk = await sql(`select conname, confrelid::regclass::text as targets
+                            from pg_constraint
+                           where conrelid = 'drafts'::regclass and contype = 'f' and conname = 'drafts_fail_addon_fkey'`);
+    assert.deepEqual(fk, [{ conname: 'drafts_fail_addon_fkey', targets: 'addons' }],
+      'the author must reference addons(name), so a typo cannot be stored as history');
   });
 
 test('an approved draft reporting a failed attempt goes back to waiting with the reason, and writes no ledger row and no interaction',
@@ -249,6 +276,8 @@ test('an approved draft reporting a failed attempt goes back to waiting with the
     assert.equal(d.approved_at, null, 'the approval must be cleared: the add-on loses it until a human grants it again');
     assert.equal(d.fail_reason, REASON, 'the reason must land on the draft, not only in the add-on state file');
     assert.ok(d.failed_at instanceof Date, `failed_at must be stamped, got ${d.failed_at}`);
+    assert.equal(d.fail_addon, null,
+      'a bare report names nobody: the author column stores NULL, and stdout stays {id, status} — the compatibility pin for scout-ext');
     assert.equal(d.sent_at, null, 'nothing went out: sent_at stays unset');
     assert.equal(d.sent_url, null, 'nothing went out: sent_url stays unset');
     assert.equal(d.skip_reason, null,
@@ -261,6 +290,146 @@ test('an approved draft reporting a failed attempt goes back to waiting with the
     assert.equal(approved.code, 0, `soc approved failed:\n${approved.output}`);
     assert.ok(!JSON.parse(approved.stdout).some(row => Number(row.id) === id),
       'soc approved must stop offering a draft whose send attempt failed');
+  });
+
+test('an attributed failure stores the add-on name on the draft beside the reason and the stamp',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const body = 'an attributed failure';
+    const registered = await soc(['addon', '--name', 'runner-a']);
+    assert.equal(registered.code, 0, `soc addon failed:\n${registered.output}`);
+    const id = await draftInStatus(body, 'approved');
+
+    const r = await soc(['failed', String(id), '--reason', REASON, '--addon', 'runner-a']);
+    assert.equal(r.code, 0, `the report must succeed, got ${r.code}:\n${r.output}`);
+    assert.equal(r.stderr, '', 'a successful report prints nothing on stderr');
+    assert.deepEqual(JSON.parse(r.stdout), { id, status: 'waiting' },
+      'attribution changes the row, not the stdout: {id, status} stays the compatibility pin');
+
+    const d = await draft(id);
+    assert.equal(d.status, 'waiting', 'the draft must go back to the approver');
+    assert.equal(d.fail_reason, REASON, 'the reason must land on the draft');
+    assert.ok(d.failed_at instanceof Date, `failed_at must be stamped, got ${d.failed_at}`);
+    assert.equal(d.fail_addon, 'runner-a', 'the author must land on the draft beside the reason and the stamp');
+    assert.deepEqual(await counts(id, body), { ledger: 0, interactions: 0 },
+      'attribution adds no row: nothing went out, so the send log and the thread stay empty');
+
+    // The figure the registry's display clause needs: the author is groupable, so an operator can
+    // tell which add-on is failing without reading every draft (`select fail_addon, count(*)
+    // from drafts where fail_reason is not null group by 1`).
+    const perAddon = await sql(
+      `select fail_addon, count(*)::int as n from drafts where fail_reason is not null and id = $1 group by 1`, [id]);
+    assert.deepEqual(perAddon, [{ fail_addon: 'runner-a', n: 1 }],
+      'select fail_addon, count(*) ... group by 1 must have an author to count');
+  });
+
+test('an unregistered --addon is refused with exit 3 and writes nothing; the retry succeeds once it is registered',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const body = 'an unregistered author';
+    const id = await draftInStatus(body, 'approved');
+    const before = await draft(id);
+
+    const r = await soc(['failed', String(id), '--reason', REASON, '--addon', 'never-registered']);
+    assert.equal(r.code, 3, `the report must be refused with exit 3, got ${r.code}:\n${r.output}`);
+    assert.equal(r.stdout, '', 'a refusal prints nothing on stdout');
+    assert.match(r.stderr, /add-on "never-registered" is not registered/,
+      'the refusal must name the registry, like every other unregistered --addon refusal in soc');
+
+    assert.deepEqual(await draft(id), before,
+      'the draft must stay approved, with its reason and author untouched');
+    assert.deepEqual(await counts(id, body), { ledger: 0, interactions: 0 },
+      'a refusal writes nothing anywhere');
+
+    const registered = await soc(['addon', '--name', 'never-registered']);
+    assert.equal(registered.code, 0, `soc addon failed:\n${registered.output}`);
+    const retry = await soc(['failed', String(id), '--reason', REASON, '--addon', 'never-registered']);
+    assert.equal(retry.code, 0, `the retry must succeed, got ${retry.code}:\n${retry.output}`);
+    const d = await draft(id);
+    assert.equal(d.status, 'waiting');
+    assert.equal(d.fail_addon, 'never-registered', 'the registered name must land on the retry');
+  });
+
+test('--addon as the last token refuses with exit 2 and writes nothing',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const id = await draftInStatus('a trailing --addon', 'approved');
+    const before = await draft(id);
+
+    // lib/cli.mjs#makeFlag returns undefined for a TRAILING flag, so `rest.includes('--addon')` is
+    // what turns this into a usage refusal instead of a report with a silent NULL author.
+    const r = await soc(['failed', String(id), '--reason', REASON, '--addon']);
+    assert.equal(r.code, 2, `a trailing --addon must refuse with exit 2, got ${r.code}:\n${r.output}`);
+    assert.equal(r.stdout, '', 'a refusal prints nothing on stdout');
+    assert.match(r.stderr, /^required: --addon/,
+      'the refusal must name the missing value, like every other usage refusal in soc');
+    assert.deepEqual(await draft(id), before, 'the draft must be exactly as it was');
+  });
+
+test('the author is the LAST attempt\'s: a second attributed report overwrites it and an unattributed one clears it',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    assert.equal((await soc(['addon', '--name', 'runner-a'])).code, 0);
+    assert.equal((await soc(['addon', '--name', 'runner-b'])).code, 0);
+    const id = await draftInStatus('the author follows the attempt', 'approved');
+
+    const first = await soc(['failed', String(id), '--reason', REASON, '--addon', 'runner-a']);
+    assert.equal(first.code, 0, `the first report must succeed:\n${first.output}`);
+    assert.equal((await draft(id)).fail_addon, 'runner-a');
+
+    await sql(`update drafts set status = 'approved', approved_at = now() where id = $1`, [id]);
+    const second = await soc(['failed', String(id), '--reason', 'a second attempt failed too', '--addon', 'runner-b']);
+    assert.equal(second.code, 0, `the second report must succeed:\n${second.output}`);
+    const afterSecond = await draft(id);
+    assert.equal(afterSecond.fail_addon, 'runner-b', 'a second attributed report must overwrite the author');
+    assert.equal(afterSecond.fail_reason, 'a second attempt failed too');
+
+    await sql(`update drafts set status = 'approved', approved_at = now() where id = $1`, [id]);
+    const bare = await soc(['failed', String(id), '--reason', 'a third attempt, naming nobody']);
+    assert.equal(bare.code, 0, `the unattributed report must succeed:\n${bare.output}`);
+    const afterBare = await draft(id);
+    assert.equal(afterBare.fail_addon, null,
+      'an unattributed report after an attributed one must clear the author: it is the last attempt\'s, not history');
+    assert.equal(afterBare.fail_reason, 'a third attempt, naming nobody');
+  });
+
+test('a PAUSED add-on still reports a failure and is attributed: the registry gate is on the hand-out path, not the reporting path',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const paused = await soc(['addon', '--name', 'paused-runner', '--enabled', 'false',
+      '--reason', 'misbehaving, paused by the operator']);
+    assert.equal(paused.code, 0, `soc addon failed:\n${paused.output}`);
+    assert.equal(JSON.parse(paused.stdout).enabled, false, 'the add-on must actually be paused');
+
+    const id = await draftInStatus('a paused add-on still reports', 'approved');
+    const r = await soc(['failed', String(id), '--reason', REASON, '--addon', 'paused-runner']);
+    assert.equal(r.code, 0, `a paused add-on must be able to report its failure, got ${r.code}:\n${r.output}`);
+    assert.equal((await draft(id)).fail_addon, 'paused-runner', 'the paused add-on must be attributed');
+
+    // The control: the same pause DOES refuse the hand-out. Only `soc approved --addon` gates on
+    // `enabled`; the reporting path never does.
+    const refused = await soc(['approved', '--addon', 'paused-runner']);
+    assert.equal(refused.code, 3, `soc approved must refuse a paused add-on, got ${refused.code}:\n${refused.output}`);
+    assert.equal(refused.stdout, '', 'the refusal must not look like an empty queue');
+  });
+
+test('a later successful soc sent leaves fail_reason and fail_addon standing',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    assert.equal((await soc(['addon', '--name', 'runner-a'])).code, 0);
+    const id = await draftInStatus('the trio outlives a re-approval', 'approved');
+    const failed = await soc(['failed', String(id), '--reason', REASON, '--addon', 'runner-a']);
+    assert.equal(failed.code, 0, `soc failed failed:\n${failed.output}`);
+
+    await sql(`update drafts set status = 'approved', approved_at = now() where id = $1`, [id]);
+    const sent = await soc(['sent', String(id), '--url', 'https://linkedin.example/posts/after-the-failure']);
+    assert.equal(sent.code, 0, `soc sent failed:\n${sent.output}`);
+
+    const d = await draft(id);
+    assert.equal(d.status, 'sent');
+    assert.equal(d.fail_reason, REASON,
+      'nothing clears fail_reason on re-approval or on a later send (slice 2\'s recorded out-of-scope decision)');
+    assert.equal(d.fail_addon, 'runner-a', 'the author follows the reason: left standing');
   });
 
 for (const status of ['waiting', 'sent', 'skipped']) {
@@ -371,30 +540,39 @@ test('a report blocked by another writer re-reads the draft after it commits: it
     assert.equal(d.fail_reason, null, 'and must not acquire a failure reason');
   });
 
-test('export -> clean database -> import restores fail_reason and failed_at', { timeout: 60_000 }, async t => {
-  if (!dbUrl) return t.skip(dbNeeded);
-  // `soc export` is `select *`, so a new drafts column rides out for free; `bin/import.mjs` inserts
-  // an explicit column list, so one missing from `draftCols` is restored as NULL with exit 0 and no
-  // warning. Both halves of the column ship together or not at all.
-  const id = await draftInStatus('a failure that survives a restore', 'approved');
-  const reported = await soc(['failed', String(id), '--reason', REASON]);
-  assert.equal(reported.code, 0, `soc failed failed:\n${reported.output}`);
+test('export -> clean database -> import restores fail_reason, failed_at and fail_addon, and stays re-runnable',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    // `soc export` is `select *`, so a new drafts column rides out for free; `bin/import.mjs` inserts
+    // an explicit column list, so one missing from `draftCols` is restored as NULL with exit 0 and no
+    // warning. Both halves of the column ship together or not at all.
+    const registered = await soc(['addon', '--name', 'export-runner']);
+    assert.equal(registered.code, 0, `soc addon failed:\n${registered.output}`);
+    const id = await draftInStatus('a failure that survives a restore', 'approved');
+    const reported = await soc(['failed', String(id), '--reason', REASON, '--addon', 'export-runner']);
+    assert.equal(reported.code, 0, `soc failed failed:\n${reported.output}`);
 
-  const snap = () => sql('select id, status, approved_at, fail_reason, failed_at from drafts order by id');
-  const before = await snap();
-  assert.ok(before.some(r => Number(r.id) === id && r.fail_reason === REASON), 'the seed wrote no reason');
+    const snap = () => sql('select id, status, approved_at, fail_reason, failed_at, fail_addon from drafts order by id');
+    const before = await snap();
+    assert.ok(before.some(r => Number(r.id) === id && r.fail_reason === REASON && r.fail_addon === 'export-runner'),
+      'the seed wrote no reason or author');
 
-  const exported = await soc(['export', '--dir', seedDir]);
-  assert.equal(exported.code, 0, `soc export failed:\n${exported.output}`);
-  const dumped = fs.readFileSync(path.join(seedDir, 'drafts.jsonl'), 'utf8')
-    .trim().split('\n').map(l => JSON.parse(l)).find(r => Number(r.id) === id);
-  assert.equal(dumped.fail_reason, REASON, 'soc export did not carry fail_reason out');
-  assert.ok(dumped.failed_at, 'soc export did not carry failed_at out');
+    const exported = await soc(['export', '--dir', seedDir]);
+    assert.equal(exported.code, 0, `soc export failed:\n${exported.output}`);
+    const dumped = fs.readFileSync(path.join(seedDir, 'drafts.jsonl'), 'utf8')
+      .trim().split('\n').map(l => JSON.parse(l)).find(r => Number(r.id) === id);
+    assert.equal(dumped.fail_reason, REASON, 'soc export did not carry fail_reason out');
+    assert.ok(dumped.failed_at, 'soc export did not carry failed_at out');
+    assert.equal(dumped.fail_addon, 'export-runner', 'soc export did not carry fail_addon out');
 
-  await sql('truncate people, campaigns, drafts, interactions, questions, ledger, leads restart identity cascade');
-  const imported = await runCli(importPath, ['--dir', seedDir]);
-  assert.equal(imported.code, 0, `import failed:\n${imported.output}`);
+    await sql('truncate people, campaigns, drafts, interactions, questions, ledger, leads restart identity cascade');
+    const imported = await runCli(importPath, ['--dir', seedDir]);
+    assert.equal(imported.code, 0, `import failed:\n${imported.output}`);
 
-  assert.deepEqual(await snap(), before,
-    'the restored drafts differ from the exported ones: a column missing from draftCols comes back NULL');
-});
+    assert.deepEqual(await snap(), before,
+      'the restored drafts differ from the exported ones: a column missing from draftCols comes back NULL');
+
+    const rerun = await runCli(importPath, ['--dir', seedDir]);
+    assert.equal(rerun.code, 0, `the restore must stay re-runnable:\n${rerun.output}`);
+    assert.deepEqual(await snap(), before, 'a re-run must leave the restored rows exactly as they were');
+  });

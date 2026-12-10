@@ -391,7 +391,7 @@ const commands = {
     }
   },
 
-  // soc failed <id> --reason "..."   — an approved draft whose send attempt did NOT go out
+  // soc failed <id> --reason "..." [--addon <name>]   — an approved draft whose send attempt did NOT go out
   //
   // The third report an add-on must be able to make, beside `sent` (done) and `inbound` (reply
   // received). Without it a failed attempt left the draft `approved`, so `soc approved` kept
@@ -406,6 +406,17 @@ const commands = {
   //
   // NO ledger row and NO interactions row: nothing went out, and `ledger` is the send log — one
   // row per publication. This is the only report of the three that records no outbound anything.
+  //
+  // `--addon <name>` records WHO reported the failure, on the same terms as commands.sent:
+  // optional (a bare report stores NULL), an unregistered name refused with exit 3 and nothing
+  // written, a PAUSED add-on accepted and attributed — the registry gate sits on the hand-out
+  // path (commands.approved), not on the reporting path, so a paused add-on can still hand a
+  // failed attempt back. The name lands in `drafts.fail_addon`, the THIRD last-attempt column
+  // beside fail_reason/failed_at: the next report overwrites it exactly as it overwrites the
+  // reason, and an unattributed report after an attributed one sets it back to NULL — it is the
+  // LAST attempt's author, not history. Like those two, nothing clears it on re-approval, so a
+  // later successful `soc sent` leaves the trio standing (slice 2's recorded out-of-scope
+  // decision, which this column follows).
   //
   // ⚠️ Only for an attempt that did not go out. A send that DID go out and whose report failed
   // (scout-ext's runner calls that "SENT BUT NOT RECORDED") must never come through here: handing
@@ -432,9 +443,22 @@ const commands = {
         process.exit(3);
       }
       const reason = need(flag('reason'), '--reason why the send attempt did not go out');
+      // `rest.includes('--addon')` and not `flag('addon')` alone (lib/cli.mjs#makeFlag returns
+      // undefined for a trailing flag), and the lookup stays inside this transaction: the refusal
+      // must `rollback` before exiting, or the `for update` row lock holds until the connection
+      // drops. Same shape as commands.sent.
+      const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
+      if (addon !== null) {
+        const a = (await cli.query(`select name from addons where name = $1`, [addon])).rows[0] ?? null;
+        if (!a) {
+          await cli.query('rollback');
+          console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
+          process.exit(3);
+        }
+      }
       await cli.query(
-        `update drafts set status = 'waiting', approved_at = null, fail_reason = $2, failed_at = now() where id = $1`,
-        [id, reason]);
+        `update drafts set status = 'waiting', approved_at = null, fail_reason = $2, failed_at = now(), fail_addon = $3 where id = $1`,
+        [id, reason, addon]);
       await cli.query('commit');
       out({ id: Number(id), status: 'waiting' });
     } catch (e) {
@@ -547,7 +571,7 @@ const commands = {
   addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."] [--daily-cap <n>|none] [--min-gap-min <n>|none]   register an add-on, pause/resume it or set its limits; --enabled false records the reason, --enabled true clears it; omitting a flag leaves that field unchanged, "none" clears a limit (no limit of that kind)
   pace [--network <network>] [--addon <name>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered)
-  failed <id> --reason "..."    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out)
+  failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)
   inbound --network --text [--id --person --url --reply-to --kind --ts --note --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching"

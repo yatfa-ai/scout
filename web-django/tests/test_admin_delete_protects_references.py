@@ -74,11 +74,12 @@ OPERATOR = 'delete-tests-operator'
 # Every foreign key in `social/models.py`, with the target it points at and the
 # declared field class. Pinned as a whole mapping rather than by membership:
 # an added key must be considered here, and a dropped one is a regression too.
-# This is the models' set, not `schema.sql`'s: the schema carries two further
-# `REFERENCES` clauses, `interactions.addon` and `ledger.addon`, that no model
-# declares because `addons` is the one table of eight with no Django model. A
-# future `inspectdb` re-run would generate both (and an `Addons` model), and
-# they belong in this census only once they are modelled.
+# This is the models' set, not `schema.sql`'s: the schema carries further
+# `REFERENCES` clauses -- `interactions.addon`, `ledger.addon` and
+# `drafts.fail_addon` -- that no model declares, because each names `addons`,
+# the one table of eight with no Django model. A future `inspectdb` re-run would
+# generate all three (and an `Addons` model), and they belong in this census only
+# once they are modelled.
 # `Leads.person` is the `OneToOneField` (schema.sql carries the unique index
 # `leads_person_uniq` over `leads(person)`), and the only `NOT NULL` column of
 # the seven.
@@ -324,7 +325,7 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
         # (with `DO_NOTHING` again) or a hand edit that drops one both fail here
         # instead of leaving the new state unexamined. The set pinned is the
         # *models*' keys, which is no longer schema.sql's whole foreign-key set:
-        # see `FOREIGN_KEYS`' comment for the two clauses no model declares.
+        # see `FOREIGN_KEYS`' comment for the clauses no model declares.
         self.assertEqual(
             {name: {k: v for k, v in key.items() if k in ('target', 'class', 'null')}
              for name, key in self.keys.items()},

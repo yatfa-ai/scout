@@ -57,10 +57,18 @@ try {
   }
   await cli.query(`select setval(pg_get_serial_sequence('campaigns','id'), max(id)) from campaigns having max(id) is not null`);
 
-  // drafts before interactions: interactions.draft_id points at them. Ids are kept, the sequence moves past them.
+  // drafts before interactions: interactions.draft_id points at them, and drafts.fail_addon points
+  // at addons (the first leg above). Ids are kept, the sequence moves past them. `fail_addon` is
+  // in this explicit list because `soc export` is `select *`: left out, a restore would silently
+  // return every attributed failure to NULL with exit 0 -- the dropped-column class the ledger leg
+  // below enumerates. A dump written before the column existed restores it as NULL, the honest
+  // reading of an author nobody recorded. One leg moves, same failure class: a dump missing
+  // addons.jsonl whose drafts name add-ons used to pass this leg and roll back on
+  // interactions_addon_fkey at the interactions leg; it now rolls back here on
+  // drafts_fail_addon_fkey -- the whole restore still rolls back with exit 1 either way.
   const draftCols = ['id', 'network', 'kind', 'status', 'target_person', 'target_url', 'target_note', 'body', 'facts',
     'question', 'created_at', 'approved_at', 'sent_at', 'sent_url', 'skip_reason', 'campaign_id',
-    'fail_reason', 'failed_at'];
+    'fail_reason', 'failed_at', 'fail_addon'];
   for (const r of read('drafts')) {
     await cli.query(
       `insert into drafts (${draftCols}) values (${draftCols.map((_, n) => '$' + (n + 1))}) on conflict (id) do nothing`,
