@@ -15,6 +15,7 @@ Every model is `managed = False`. Django owns no DDL here: `schema.sql` plus
 can never alter or drop anything in `social`.
 """
 
+from django.core.validators import MinValueValidator
 from django.db import models
 from django.db.models.functions import Now
 
@@ -127,6 +128,16 @@ class Campaigns(models.Model):
     page — this module's first scalar `unique=True`, since the only other
     unique column it maps (`leads.person`) expresses its uniqueness
     relationally, as a `OneToOneField`.
+
+    `daily_cap` and `min_gap_min` are the campaign's sending policy, and this
+    form is where they are set: the admin is the whole of the campaign ops
+    surface (`CampaignsAdmin`'s docstring). Both are nullable with no default,
+    exactly as in `schema.sql`, because they carry three states: NULL is "no
+    limit of this kind" (every campaign written before the columns existed),
+    `0` is a measured zero ("hand this campaign nothing" / "no waiting between
+    sends"), and `n` is the ceiling. `MinValueValidator(0)` is the form's half
+    of the database's CHECK: it answers a negative as a FORM error instead of
+    letting it reach the CHECK as an `IntegrityError` page.
     """
 
     id = models.BigAutoField(primary_key=True)
@@ -134,6 +145,15 @@ class Campaigns(models.Model):
     purpose = models.TextField(blank=True, null=True, verbose_name='purpose')
     status = models.TextField(
         choices=CAMPAIGN_STATUS_CHOICES, default='active', verbose_name='status'
+    )
+    daily_cap = models.IntegerField(
+        null=True, blank=True, validators=[MinValueValidator(0)], verbose_name='daily cap'
+    )
+    min_gap_min = models.IntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(0)],
+        verbose_name='minimum gap (minutes)',
     )
     created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
 

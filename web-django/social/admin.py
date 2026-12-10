@@ -344,7 +344,10 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     `bin/import.mjs`, reinstating exported rows on restore — so this
     changelist is the whole of the campaign ops surface: the add form is how a
     campaign comes into existence, `status` is how it is paused or closed, and
-    `purpose` is the one or two lines saying what the campaign is for.
+    `purpose` is the one or two lines saying what the campaign is for. Its two
+    sending limits are set here too — `daily_cap` and `min_gap_min`, the
+    campaign's own sending policy, which `bin/soc.mjs#commands.approved`
+    enforces where approved work is handed out.
 
     It is also where a campaign's *progress* is read. The three draft-first
     surfaces (the queue card, the drafts and interactions changelists) answer

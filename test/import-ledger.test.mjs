@@ -7,7 +7,7 @@
 // over a hardcoded table list and `import` inserts a hardcoded column list, so a new
 // table is never exported and a new column is silently thrown away on restore — exit 0,
 // no warning (scout-20/34 ledger, scout-57/62 drafts, scout-14/61 leads, and
-// campaigns/`drafts.campaign_id` here).
+// campaigns/`drafts.campaign_id` here, plus the campaigns' two sending limits).
 //
 // Runner is the built-in node:test, zero new dependencies (convention of test/web-server.test.mjs).
 //
@@ -234,37 +234,59 @@ test('soc export writes a SQL date as a day (YYYY-MM-DD), not as a point in time
   }
 });
 
-test('export -> clean database -> import restores the campaigns with their ids and every drafts.campaign_id', { timeout: 60_000 }, async t => {
+test('export -> clean database -> import restores the campaigns with their ids, every drafts.campaign_id and both sending limits, re-runnably', { timeout: 60_000 }, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
   // A campaign is created on the ops surface (the Django admin), not by this CLI, so it
   // is inserted the way that surface does; the draft then names it through `soc add`,
   // which is the only writer of the column outside the restore leg this test exercises.
   const campaignId = (await sql(
-    `insert into campaigns (name, purpose) values ('Design partners, December', 'find teams that live in approvals') returning id`
+    `insert into campaigns (name, purpose, daily_cap, min_gap_min)
+     values ('Design partners, December', 'find teams that live in approvals', 7, 15) returning id`
   ))[0].id;
+  // A second campaign with ONE limit set, so the restore is pinned to carry a NULL limit as
+  // NULL rather than as the other campaign's number or as 0. Measured without the two columns
+  // in the restore leg: exit 0 and every campaign back to UNLIMITED -- the direction that
+  // loses the operator's own ceiling, and the same dropped-column class the other legs name.
+  await sql(
+    `insert into campaigns (name, purpose, daily_cap) values ('Conference follow-ups', 'the talks we went to', 3)`);
   const added = await runCli(socPath, ['add', '--network', 'linkedin', '--kind', 'comment',
     '--body', 'a draft in a campaign', '--campaign', String(campaignId)]);
   assert.equal(added.code, 0, `soc add --campaign failed:\n${added.output}`);
 
   const snap = async () => ({
-    campaigns: await sql('select id, name, purpose, status, created_at from campaigns order by id'),
+    campaigns: await sql(`select id, name, purpose, status, created_at, daily_cap, min_gap_min
+                            from campaigns order by id`),
     filed: await sql('select id, campaign_id from drafts where campaign_id is not null order by id'),
   });
   const before = await snap();
-  assert.equal(before.campaigns.length, 1, 'the seed created no campaign');
-  assert.equal(before.filed.length, 1, 'the seed filed no draft into it');
+  assert.equal(before.campaigns.length, 2, 'the seed created two campaigns');
+  assert.equal(before.filed.length, 1, 'the seed filed no draft into either');
 
   const exported = await runCli(socPath, ['export', '--dir', seedDir]);
   assert.equal(exported.code, 0, `soc export failed:\n${exported.output}`);
   assert.ok(fs.existsSync(path.join(seedDir, 'campaigns.jsonl')),
     'soc export did not write campaigns.jsonl: a table missing from its hardcoded list is a table missing from every backup');
+  const dumped = fs.readFileSync(path.join(seedDir, 'campaigns.jsonl'), 'utf8')
+    .trim().split('\n').map(l => JSON.parse(l)).find(r => Number(r.id) === Number(campaignId));
+  assert.equal(dumped.daily_cap, 7, 'soc export did not carry the cap out');
+  assert.equal(dumped.min_gap_min, 15, 'soc export did not carry the gap out');
 
   await sql('truncate people, campaigns, drafts, interactions, questions, ledger, leads restart identity cascade');
   const imported = await runCli(importPath, []);
   assert.equal(imported.code, 0, `import failed:\n${imported.output}`);
 
   assert.deepEqual(await snap(), before,
-    'the campaigns, or the drafts.campaign_id pointing at them, were not restored the way they were exported');
+    'the campaigns (limits included), or the drafts.campaign_id pointing at them, were not restored the way they were exported');
+  assert.deepEqual(
+    (await sql(`select daily_cap, min_gap_min from campaigns where name = 'Conference follow-ups'`))[0],
+    { daily_cap: 3, min_gap_min: null },
+    'a limit that was never set must come back NULL, not 0 and not another campaign\'s number');
+
+  // The restore is re-runnable: `on conflict (id) do nothing` keeps a campaign already in this
+  // database exactly as the operator has it here, limits included.
+  const again = await runCli(importPath, []);
+  assert.equal(again.code, 0, `the second restore must still exit 0:\n${again.output}`);
+  assert.deepEqual(await snap(), before, 'a re-run of the same restore must change nothing');
 
   // The sequence is moved past the restored ids, so the next campaign the admin adds
   // does not collide with one of them.

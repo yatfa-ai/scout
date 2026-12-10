@@ -10,7 +10,7 @@ whole of the campaign ops surface (knowledge scout-3 decision 3), and the
 question the spine exists to answer — "which campaign is this draft part of?" —
 is answered on the drafts changelist.
 
-Five claims, each the behaviour rather than a configuration tuple:
+Six claims, each the behaviour rather than a configuration tuple:
 
   1. the campaigns changelist renders a campaign's own columns, and its
      `status` filter narrows to one lifecycle state — the operator's way to
@@ -31,7 +31,11 @@ Five claims, each the behaviour rather than a configuration tuple:
      they are the kind of column a green cost guard says nothing about:
      `tests/test_admin_read_surface.py::NoQueryPerRowTest` already pins the
      campaigns page's query count, and a column answering the wrong question
-     passes it.
+     passes it;
+  6. the two sending-policy fields are on the change form, a negative or
+     non-numeric limit is refused as a FORM error (so the database's CHECK is
+     never reached as an `IntegrityError` page), and a blank stores NULL
+     rather than `0` — the three states the two columns are built on.
 
 Claim 4 is asserted here on the rendered form, and `campaigns.purpose` is also
 in the whole-set census of `tests/test_admin_empty_text_is_null.py`, which is
@@ -321,6 +325,46 @@ print(json.dumps({
     'get_status': page.status_code,
     'rendered_fields': list(rendered),
     'status': response.status_code,
+}, ensure_ascii=False))
+"""
+
+# The same submission, reporting the page's own complaints. A refused admin
+# save is a 200 with the form re-rendered, not an error status, so the error
+# text is what tells a refusal from a save — and here it is the claim: the
+# sending limits must be refused as FORM errors, never reach the database's
+# CHECK as an `IntegrityError` page.
+RENDER_AND_POST_ERRORS = HTTP_PRELUDE + """
+ERRORLIST = re.compile(r'<ul class="errorlist[^"]*"[^>]*>(.*?)</ul>', re.S)
+ITEM = re.compile(r'<li[^>]*>(.*?)</li>', re.S)
+
+
+def errors_of(body):
+    out = []
+    for block in ERRORLIST.findall(body):
+        for item in ITEM.findall(block):
+            text = ' '.join(TAG.sub(' ', item).split())
+            if text:
+                out.append(text)
+    return out
+
+
+args = json.loads(os.environ['PROBE_ARGS'])
+overrides = json.loads(os.environ['PROBE_OVERRIDES'])
+
+client = operator_client()
+url = reverse(os.environ['PROBE_ROUTE'], args=args)
+page = client.get(url)
+rendered = form_payload(page.content.decode('utf-8'), 'campaigns_form')
+
+payload = dict(rendered)
+payload.update(overrides)
+payload['_save'] = 'Save'
+response = client.post(url, payload)
+print(json.dumps({
+    'get_status': page.status_code,
+    'rendered_fields': list(rendered),
+    'status': response.status_code,
+    'errors': errors_of(response.content.decode('utf-8')) if response.status_code == 200 else [],
 }, ensure_ascii=False))
 """
 
@@ -779,6 +823,77 @@ class AnEmptiedPurposeStoresNothingTest(CampaignChangelistTestCase):
             'an emptied purpose must store nothing: `\'\'` hides the row from the '
             '"no value" filter choice and sorts at the other end of the column',
         )
+
+
+class CampaignSendingLimitsTest(CampaignChangelistTestCase):
+    """Claim 6: the two sending-policy fields, and what each submission stores.
+
+    `daily_cap` and `min_gap_min` are the campaign's own limits (enforced in
+    `bin/soc.mjs#commands.approved`), and this form is where they are set. Both
+    carry three states — NULL is "no limit of this kind", `0` is a measured
+    zero, `n` is the ceiling — so a blank must store NULL rather than 0, and a
+    value the database's CHECK would refuse must be refused by the FORM first:
+    `MinValueValidator(0)` is what keeps a negative from reaching the CHECK as
+    an `IntegrityError` page.
+    """
+
+    def tearDown(self):
+        if database is not None:
+            database.sql(
+                'update campaigns set daily_cap = null, min_gap_min = null where id = %s',
+                (live_id,),
+            )
+
+    def test_a_negative_or_non_numeric_limit_is_a_form_error_and_stores_nothing(self):
+        # Seed real limits first: a refusal that left NULL would be
+        # indistinguishable from a refusal that stored nothing, and the claim
+        # is the stronger one.
+        database.sql(
+            'update campaigns set daily_cap = 5, min_gap_min = 15 where id = %s', (live_id,)
+        )
+        before = _campaign(live_id)
+
+        result = self.probe(
+            RENDER_AND_POST_ERRORS,
+            PROBE_ROUTE='admin:social_campaigns_change',
+            PROBE_ARGS=json.dumps([str(live_id)]),
+            PROBE_OVERRIDES=json.dumps({'daily_cap': '-1', 'min_gap_min': 'abc'}),
+        )
+        self.assertEqual(result['get_status'], 200, 'the change form must render')
+        for field in ('daily_cap', 'min_gap_min'):
+            self.assertIn(
+                field,
+                result['rendered_fields'],
+                f'{field} must be on the rendered change form: {result["rendered_fields"]}',
+            )
+        self.assertEqual(
+            result['status'], 200, 'a refused save re-renders the form, it does not redirect'
+        )
+        errors = ' | '.join(result['errors'])
+        self.assertIn('greater than or equal to 0', errors, result['errors'])
+        self.assertIn('whole number', errors, result['errors'])
+        self.assertEqual(
+            _campaign(live_id), before, 'a refused save must store nothing: the old limits stay'
+        )
+
+    def test_a_blank_limit_stores_null_rather_than_zero_or_the_old_value(self):
+        database.sql(
+            'update campaigns set daily_cap = 5, min_gap_min = 15 where id = %s', (live_id,)
+        )
+
+        result = self.probe(
+            RENDER_AND_POST_ERRORS,
+            PROBE_ROUTE='admin:social_campaigns_change',
+            PROBE_ARGS=json.dumps([str(live_id)]),
+            PROBE_OVERRIDES=json.dumps({'daily_cap': '', 'min_gap_min': ''}),
+        )
+        self.assertEqual(
+            result['status'], 302, f'the save must redirect, not re-render: {result["errors"]}'
+        )
+        row = _campaign(live_id)
+        self.assertIsNone(row['daily_cap'], 'a blank daily_cap must store NULL, not 0')
+        self.assertIsNone(row['min_gap_min'], 'a blank min_gap_min must store NULL, not 0')
+
 
 
 if __name__ == '__main__':

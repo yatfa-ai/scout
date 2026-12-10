@@ -264,12 +264,64 @@ const commands = {
     // business, and `d.*` would hand out every column added later by default. The keys are in
     // draft-column order, and the five that were already here keep their names and their relative
     // order, so scout-ext/lib/scout.mjs#listApproved -- which `JSON.parse`s this output -- reads
-    // the wider row unmodified. The LIMITS are NOT part of the row: an add-on reads its own
-    // figures through `soc pace --addon <name>` and the registry through `soc addons`.
-    out(await q(`select d.id, d.network, d.kind, d.target_person, d.target_url, d.target_note, d.body, d.campaign_id
-                   from drafts d left join campaigns c on c.id = d.campaign_id
-                  where d.status = 'approved' and (c.id is null or c.status = 'active')
-                  order by d.approved_at`));
+    // the wider row unmodified. The LIMITS are NOT part of the row -- neither the add-on's nor the
+    // campaign's below: an add-on reads its own figures through `soc pace --addon <name>` and the
+    // registry through `soc addons`.
+    //
+    // THE CAMPAIGN'S OWN LIMITS, per DRAFT and after its lifecycle. `campaigns.daily_cap` and
+    // `campaigns.min_gap_min` are the campaign's sending policy (schema.sql, the block after the
+    // add-on limits), and they are enforced HERE for the same reason the lifecycle clause is:
+    // this is the one path that hands approved work to an add-on. The add-on gate above refuses
+    // the WHOLE call for a fact about the CALLER; this trims rows for a fact about each draft's
+    // CAMPAIGN. The two compose and neither releases work the other withheld.
+    //
+    // ⚠️ The clock is `drafts.sent_at` (timestamptz), grouped by `drafts.campaign_id` -- never
+    // `ledger.at` or `interactions.ts`, the two text stamps a cast reads in the SERVER's timezone
+    // (the rule ADDON_PACE_SQL states at the top of this file). Every figure, the elapsed minutes
+    // included, is computed by the DATABASE, so the add-on host's own clock never enters the
+    // decision.
+    //
+    // The statement is a windowed trim rather than a second gate, because the cap hands out a
+    // BALANCE, oldest approved first, and a balance is a property of a SET of rows:
+    //   * `row_number() over (partition by d.campaign_id order by d.approved_at, d.id)` numbers
+    //     each campaign's approved drafts oldest first, so `rn <= daily_cap - sent_24h` hands out
+    //     exactly the oldest `daily_cap - sent_24h` of them: at 5 sends in 24 hours against a cap
+    //     of 7, the two oldest. The add-on gate withholds the whole queue when spent, because rows
+    //     are explicit here and Scout does not guess how many handed-out rows an add-on intends to
+    //     send.
+    //   * `coalesce(sent_24h, 0)`: a campaign with no send in the window has NO row in the grouped
+    //     subquery, and NULL is "no sends" there -- not an unknown that withholds.
+    //   * `daily_cap = 0` is a MEASURED zero and hands out nothing (0 minus any number of sends
+    //     is never positive), while NULL hands out the campaign's whole queue however many sends
+    //     it has made. Two different states, two outcomes.
+    //   * the gap SKIPS a campaign that has never sent: `mins_since_last` is NULL and the check is
+    //     skipped, rather than NULL being read as "0 minutes ago" and locking a brand-new campaign
+    //     out of its first piece of work. `>=` is deliberate: a gap EQUAL to the elapsed minutes is
+    //     allowed.
+    //   * `partition by` is load-bearing. Without it the row numbers run across EVERY campaign in
+    //     one global order, so one campaign's approved drafts consume another campaign's balance.
+    //     The interleaved example in test/soc-campaign-limits.test.mjs is what catches it.
+    //   * a campaign-less draft is never limited: `c.daily_cap` and `c.min_gap_min` are both NULL
+    //     through the left join, so both conditions hold and the row is handed out as before.
+    //
+    // Nothing is written, and withholding everything is an EMPTY QUEUE at exit 0 -- the same shape
+    // as the lifecycle clause above, and the reason the output keys, order and exit code are
+    // unchanged. The reports are never gated: a send that already happened must stay recordable.
+    out(await q(`select r.id, r.network, r.kind, r.target_person, r.target_url, r.target_note, r.body, r.campaign_id
+                   from (select d.id, d.network, d.kind, d.target_person, d.target_url, d.target_note, d.body, d.campaign_id,
+                                d.approved_at, c.daily_cap, c.min_gap_min, p.sent_24h, p.mins_since_last,
+                                row_number() over (partition by d.campaign_id order by d.approved_at, d.id) as rn
+                           from drafts d left join campaigns c on c.id = d.campaign_id
+                           left join (select campaign_id,
+                                             count(*) filter (where sent_at > now() - interval '24 hours')::int as sent_24h,
+                                             floor(extract(epoch from (now() - max(sent_at))) / 60)::int as mins_since_last
+                                        from drafts
+                                       where status = 'sent' and campaign_id is not null
+                                       group by campaign_id) p on p.campaign_id = d.campaign_id
+                          where d.status = 'approved' and (c.id is null or c.status = 'active')) r
+                  where (r.daily_cap is null or r.rn <= r.daily_cap - coalesce(r.sent_24h, 0))
+                    and (r.min_gap_min is null or r.mins_since_last is null or r.mins_since_last >= r.min_gap_min)
+                  order by r.approved_at`));
   },
 
   // soc addons — the registry, ordered by name
