@@ -1,0 +1,196 @@
+# Writing an add-on
+
+This is the guide to writing an add-on: a program outside this repository that takes approved work
+from Scout, carries it out, and reports what happened. [`add-ons.md`](add-ons.md) is the reference —
+every command, what withholds work, the exit codes — and this file is how you get from it to a
+running program. It walks one example end to end,
+[`examples/outbox-addon.mjs`](../examples/outbox-addon.mjs): the whole cycle in one file, with a
+folder for its channel instead of a network.
+
+## Where an add-on lives, and why outside this repository
+
+An add-on is a separate program in a repository of its own, maintained by whoever runs it. Scout is
+the queue and the record: it keeps the drafts, the approval, the send log and the replies, and it
+never contacts a social network. Everything that does contact one — posting the comment, reading the
+thread, holding the session — belongs to the add-on, for three reasons:
+
+- **The platform's terms are the add-on's business.** What may be automated, how fast, and under
+  which account is a question about the network being posted to, and the answer belongs to the
+  person who runs the sender. Scout keeps no opinion about it and takes no part in it.
+- **The credentials stay with the add-on.** The add-on registry stores a name, a flag, two limits and
+  a line of prose — no credential column of any kind, by decision (`schema.sql`, the `addons` table).
+  An add-on's keys live in the add-on's own environment.
+- **The two can change independently.** A stop that pauses an add-on is one flag in the registry; a
+  schema change here moves no sender, and a sender that is rewritten moves no draft.
+
+`examples/outbox-addon.mjs` sits in this repository, but it is documentation: nothing installs it and
+Scout never runs it. Copy it into your own repository and replace its channel with the real one.
+
+## Installing, and where the configuration lives
+
+An add-on needs a checkout of this repository, with its dependencies installed once — `npm install`,
+because `soc` imports `pg` and a bare clone cannot start — and runs the console from it:
+
+```sh
+node <checkout>/bin/soc.mjs <command>
+```
+
+- **`SCOUT_DIR` is the convention for that path**, the one `scout-ext/lib/scout.mjs` reads: one
+  variable holding the checkout, joined to `bin/soc.mjs` on every call. Give it an absolute path —
+  `scout-ext` resolves a relative one from its own root, the example from the current directory, and
+  neither is worth debugging.
+- **`DATABASE_URL` reaches `soc` by the environment.** `lib/db.mjs#loadEnv` reads it from the
+  environment first and from Scout's own `.env` second, so an add-on that spawns `soc` with the
+  environment it inherited needs no connection string of its own. An add-on that scrubs the
+  environment must pass `DATABASE_URL` through, or `soc` exits 1 before it runs a statement.
+- **Never commit either.** Scout's `.env` is git-ignored, and an add-on's own repository owes its
+  configuration the same: no connection string, no session cookie, no token in a tracked file.
+- **Keep the add-on's configuration in the add-on's repository.** The example takes its four
+  variables from the environment and reads nothing else; its channel, its pace and its credentials
+  are its own, and Scout has no column for any of them.
+
+## Register first, and name yourself on every call
+
+```sh
+node bin/soc.mjs addon --name my-runner --note "comments on LinkedIn"
+```
+
+That registers the add-on. Called again with the same `--name` it updates that add-on and never
+makes a second one; `soc addons` prints the registry. **Do this before the first hand-out**: a name
+Scout does not know is refused with exit 3 on `soc approved --addon <name>` and on all three reports.
+
+**Pass `--addon <name>` on every call.** On the hand-out it is what makes the registry apply — the
+pause, the daily cap and the minimum gap are checked only when the flag is there. On `soc sent`,
+`soc failed` and `soc inbound` it is what attributes the report: without it the row is stored with
+`addon` NULL, attributed to nobody, and counted against no add-on's cap.
+
+⚠️ **An unknown flag is ignored, not refused.** `lib/cli.mjs#makeFlag` reads only a flag somebody
+asks for, so a misspelled `--addon` runs as if you had named nobody — at exit 0, which is the worst
+shape, a wrong answer that looks like an answer. Measured on a scratch database: `soc approved
+--addonn real-name` against a **paused** add-on printed the whole queue at exit 0, and `soc sent 1
+--url … --addonn real-name` stored the send with `ledger.addon` NULL. The one case that is refused
+is a flag given without its value (`--addon` as the last token): that is a usage refusal, exit 2,
+nothing written. So check the spelling twice, and the first time you run anything, read your own rows
+back (`select addon, count(*) from ledger group by addon`) rather than trusting the exit code.
+
+## The loop
+
+**1. Take the work.** `soc approved --addon <name>` prints a JSON array, one row per approved draft,
+oldest approval first, with `id`, `network`, `kind`, `target_person`, `target_url`, `target_note`,
+`body` and `campaign_id`. `id` and `campaign_id` are strings.
+
+**2. Read exit 3 as "not now".** On the hand-out it means the name is not registered, the add-on is
+paused, it is at its daily cap, or it is inside its minimum gap. Nothing is on stdout and nothing is
+written. Print the line Scout gives you, wait, and ask again — it is not an error, and it is not a
+reason to stop the program. Any other non-zero exit **is**: exit 1 means the database could not be
+reached or refused a value, exit 2 means the call was malformed. Fix those; do not retry them in a
+loop.
+
+**3. Re-check before you act.** The hand-out is a read, not a lease: nothing is reserved between two
+calls, so two calls in a row return the same rows, and two add-ons that both ask both get the same
+work. Read the draft again with `soc show <id>` right before acting on it, and leave alone anything
+that is no longer `approved` — another instance took it, or the approver took it back.
+
+**4. Act, then report.** `soc sent <id> --url <url of what went out> --addon <name>` when it went
+out; `soc failed <id> --reason "…" --addon <name>` when the attempt did not. **Never report a message
+that did go out as failed**: that puts a published message back in front of the approver as if it
+had not been sent. A report is never gated by a stop — a paused add-on can still report a send it
+already made, and must, or the send log loses it for good.
+
+**5. Know which reports are retry-safe.** `soc sent` and `soc failed` are not: a second call exits 3,
+because the draft is no longer `approved`. When the first report's output was lost, the draft's
+status is the truth — read it with `soc show <id>`, and report again only if it is still `approved`.
+`soc inbound` is retry-safe: the same report twice stores one row and answers `"inserted": false`.
+Its default id carries the minute, so that holds for a retry inside the same minute; pass your own
+`--id` to make it safe for good.
+
+**6. Run one instance per add-on name.** Two instances are handed the same rows. The only thing that
+stops a message being sent twice is `soc sent` refusing a draft that is no longer `approved` — and
+that refusal is noticed after the second send has already happened.
+
+**7. Bound your own batch.** The add-on's cap withholds the **whole call**, not a balance: it is
+checked once per call, before the rows are handed out. Measured: with a cap of two and nothing sent,
+three approved drafts all come out at exit 0, and all three can be sent before the next call is
+refused with exit 3. A program that loops over the hand-out must therefore do the arithmetic itself —
+`soc pace --addon <name>` for `sent_24h`, `soc addons` for the cap — and take at most the difference.
+The example leaves that arithmetic out, to stay one small file: it sends every row it is handed, and
+the comment at its loop says so.
+
+## The example, line by line
+
+`examples/outbox-addon.mjs` is one file of about sixty lines, and the only things it imports are node
+built-ins. Its channel is `OUTBOX_DIR`: one file per approved text, named after the draft, so the
+whole cycle runs with no network, no browser and no credential.
+
+**The header** says what it is — a teaching example, not a product — and names its configuration:
+`SCOUT_DIR`, `ADDON_NAME`, `OUTBOX_DIR` and `REPLIES_CSV`, all from the environment. `DATABASE_URL`
+is deliberately not among them: the header says why, and `soc()` is where it is inherited.
+
+**The four variables** are checked up front, and a missing one exits 2 — the same code `soc` uses for
+a malformed call, so a half-configured add-on looks like what it is.
+
+**`soc(args)` is the whole of the add-on's relationship with Scout.** It spawns `node
+$SCOUT_DIR/bin/soc.mjs` with the arguments, and reads the exit code three ways:
+
+- exit 3 → print Scout's line and answer `null`. That is "not now", and every caller decides what it
+  means for itself;
+- any other non-zero exit → throw, which stops the run with the error on the console;
+- exit 0 → `JSON.parse(stdout)`.
+
+`spawnSync` is called with no `env`, so it inherits the environment — which is how `DATABASE_URL`
+reaches `soc` without the example ever reading it.
+
+It is called with one more option, and the option is the lesson: `maxBuffer: 16 * 1024 * 1024`.
+`spawnSync` keeps at most 1 MiB of a child's output by default, and `soc approved` has no `LIMIT` —
+it prints the whole queue. Past the default the call does not fail loudly, it fails blankly:
+`status` comes back `null` with an empty `stderr` (`error` is `ENOBUFS`), so the throw above prints
+`soc approved … exited null:` and nothing else, and the run stops with no reason on the console.
+Measured with 700 approved drafts of a 1,600-character body, a 1.26 MB hand-out: the default
+answered `status=null` with `ENOBUFS`; 16 MiB answered exit 0 with all 700 rows, and the example
+then sent all 700. Raise the number if your own queue can outgrow it.
+
+**Step 1, the hand-out**: `soc(['approved', '--addon', ADDON_NAME])`. A `null` answer ends the run at
+exit 0 with nothing written, which is the paused case: the operator's pause is not a crash, and the
+program that treats it as one will page somebody at 3 a.m. for a flag they set themselves.
+
+**Step 2, act and report, one draft at a time.** `soc(['show', row.id])?.status` is the re-check: a
+draft that is no longer `approved` — or no longer exists, which prints `null` — is skipped with
+`continue`. Then the act: `mkdirSync` for the folder and `writeFileSync` for the text, inside the
+`try`; and the two reports are placed deliberately on either side of it.
+
+- Only the **act** is inside the `try`. A write that throws is an attempt that did not go out, so the
+  draft goes back to the approver: `soc failed` with the error's own message, cut to 200 characters.
+- The **`soc sent` report is outside it**, on purpose. If the report itself failed — the database
+  went away between the write and the report — the draft is still `approved` and the next run writes
+  the same file and reports it. Reporting `failed` for a text that was written would put it back in
+  front of the approver, and the next run would write it a second time.
+
+**Step 3, the replies.** `REPLIES_CSV` is read whole, one report per line: `network,person,url,ts,text`,
+no header. Before the lines are split, two things a spreadsheet writes by default are dropped: a
+UTF-8 byte-order mark at the start of the file (`.replace(/^\uFEFF/, '')`) and the `\r` of a CRLF
+line ending (the split is `/\r?\n/`). Both matter because the line is not only parsed, it is
+**hashed**: read naively, a CRLF file stored its `\r` as the last character of every text — nothing
+refused it and nothing on screen showed it — a BOM became part of the first line's `network`, which
+`soc inbound` refuses, and the same reply saved again with other line endings was a second reply,
+because its key had moved with the file. The text is the **last** field and may contain commas, so
+the line is split without a limit and joined back — a limit would silently drop everything after
+the fifth comma. `--id` is `${ADDON_NAME}-` plus a hash of the line, so the same CSV read twice is
+the same report and stores one reply. `--ts` is passed through rather than left to default: the CSV
+carries the minute the reply was written, and the default would stamp Scout's own clock on it
+instead.
+
+## What stays with the add-on
+
+- **The sending, and the platform's terms.** What may be automated and how often is the add-on's
+  responsibility, and so is the account it posts under. Scout publishes nothing on an add-on's
+  behalf and holds no browser automation.
+- **The credentials.** They live in the add-on's environment or its own git-ignored `.env`, never in
+  Scout's database and never in either repository.
+- **Honesty of the report.** `soc sent` is the record that a message went out; the send log is what
+  the operator reads as proof. An add-on that reports a send it did not make, or stays silent about
+  one it did, breaks the one thing the queue is for.
+- **Its own maintenance.** An add-on is outside this repository, so nothing here tests it. The example
+  is the shape to copy, not a dependency to import.
+- **Identity is a claim, not a check.** `--addon <name>` is a name the caller states; nothing verifies
+  who is calling, and whoever can run `soc` can read the queue and report. The permission is the
+  database connection.
