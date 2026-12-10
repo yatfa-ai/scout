@@ -234,3 +234,37 @@ ALTER TABLE drafts ADD COLUMN IF NOT EXISTS fail_addon text REFERENCES addons(na
 ALTER TABLE people ALTER COLUMN status SET DEFAULT 'watching';
 UPDATE people    SET status = 'watching' WHERE status = U&'\043d\0430\0431\043b\044e\0434\0430\0435\043c';
 UPDATE questions SET status = 'watching' WHERE status = U&'\043d\0430\0431\043b\044e\0434\0430\0435\043c';
+
+-- The campaign's own sending policy: how much of its outreach may leave Scout per day, and how
+-- long Scout waits between two of its sends. The same two columns, the same three states and the
+-- same clock as `addons.daily_cap` / `addons.min_gap_min` above, one table over -- so the
+-- operator has a ceiling for a CAMPAIGN as well as a stop for an ADD-ON, and two add-ons working
+-- one campaign are held to the campaign's own pace as well as to their own. Both are enforced at
+-- bin/soc.mjs#commands.approved, the one path that hands approved work to an add-on.
+--
+-- Three states per column, all distinct and all meant:
+--   NULL -> no limit of this kind. What every campaign created before this reads as, and the
+--           cooperative default the ledger is built on: Scout withholds nothing it was not told to
+--           withhold.
+--   0    -> a MEASURED zero. `daily_cap = 0` is "hand this campaign nothing";
+--           `min_gap_min = 0` is "no waiting between sends". Deliberately NOT the same value as
+--           NULL.
+--   n    -> the ceiling itself.
+-- The CHECKs refuse a negative, so a nonsense limit cannot be stored even by hand.
+--
+-- As with the add-on limits, the figure these are compared against comes from `drafts.sent_at`
+-- (timestamptz) -- here through `drafts.campaign_id`, the campaign the send was filed into --
+-- NEVER from a cast of `ledger.at` or `interactions.ts`. Both of those are text holding a
+-- UTC-naive stamp, so a cast is read in the SERVER's timezone: a 24-hour window built on the text
+-- column would be off by the server's offset at its boundary, and a TEN-MINUTE gap wrong by hours.
+--
+-- Unlike the add-on gate, which refuses the WHOLE call once an add-on is at its cap, a campaign's
+-- cap hands out the BALANCE, oldest approved first: at 5 sends in the last 24 hours against a cap
+-- of 7 the hand-out returns the two oldest approved drafts, not the whole queue and not nothing. A
+-- spent cap withholds every one of the campaign's rows, `daily_cap = 0` hands out none, and
+-- `min_gap_min` is SKIPPED for a campaign that has never sent (its `max(sent_at)` is NULL) rather
+-- than read as "0 minutes ago". Withholding is an empty queue at exit 0, never a refusal, and
+-- nothing is written: the reports (`soc sent`, `soc failed`, `soc inbound`) are never gated,
+-- because a send that already happened must stay recordable.
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS daily_cap   int CHECK (daily_cap >= 0);
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS min_gap_min int CHECK (min_gap_min >= 0);

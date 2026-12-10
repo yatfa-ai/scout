@@ -50,10 +50,16 @@ try {
   // campaign_id still names the same campaign), the sequence moves past them. `created_at` is
   // carried from the dump rather than left to the column default, like the other restore legs:
   // a restored campaign keeps the day it was started.
+  //
+  // `daily_cap` and `min_gap_min` ride in this explicit column list for the same reason the two
+  // limit columns ride in the addons leg above: `soc export` is `select *`, so both are in every
+  // dump, and a restore that left them out answered exit 0 with every campaign back to UNLIMITED
+  // -- the direction that loses the operator's own ceiling. A dump written before the columns
+  // existed restores them as NULL, the honest reading of a limit nobody set.
   for (const r of read('campaigns')) {
     await cli.query(
-      `insert into campaigns (id,name,purpose,status,created_at) values ($1,$2,$3,$4,$5) on conflict (id) do nothing`,
-      [r.id, r.name, r.purpose ?? null, r.status, r.created_at]);
+      `insert into campaigns (id,name,purpose,status,created_at,daily_cap,min_gap_min) values ($1,$2,$3,$4,$5,$6,$7) on conflict (id) do nothing`,
+      [r.id, r.name, r.purpose ?? null, r.status, r.created_at, r.daily_cap ?? null, r.min_gap_min ?? null]);
   }
   await cli.query(`select setval(pg_get_serial_sequence('campaigns','id'), max(id)) from campaigns having max(id) is not null`);
 
