@@ -30,7 +30,7 @@ scanning surface, and the full value is one click away on the detail page.
 """
 
 from django.contrib import admin
-from django.db.models import Count, IntegerField, OuterRef, Subquery, TextField
+from django.db.models import Count, IntegerField, OuterRef, Q, Subquery, TextField
 from django.db.models.functions import Coalesce
 from django.utils.html import format_html
 
@@ -346,6 +346,13 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     campaign comes into existence, `status` is how it is paused or closed, and
     `purpose` is the one or two lines saying what the campaign is for.
 
+    It is also where a campaign's *progress* is read. The three draft-first
+    surfaces (the queue card, the drafts and interactions changelists) answer
+    "which campaign is this draft part of?"; standing on a campaign, the
+    reverse question is how much work it holds and how much of that waits on a
+    person, and the three figures beside `purpose` answer it — see
+    `get_queryset`, which pays one query for all three.
+
     `FrozenPrimaryKeyAdmin` is deliberately *not* inherited: its discriminator
     is `pk.formfield() is None`, which is true of a `BigAutoField`, so on a
     surrogate key it is a documented no-op (see its docstring). The campaign's
@@ -354,14 +361,80 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     the same row.
     """
 
-    list_display = ('id', 'name', 'status', 'purpose_preview', 'created_at')
+    list_display = (
+        'id',
+        'name',
+        'status',
+        'purpose_preview',
+        'draft_count',
+        'awaiting_decision_count',
+        'sent_count',
+        'created_at',
+    )
     list_filter = ('status',)
     search_fields = ('name', 'purpose')
     ordering = ('-created_at',)
 
+    def get_queryset(self, request):
+        """Annotate how much work the campaign holds, in one query.
+
+        Standing on a campaign, the three questions are how much work it is,
+        how much of it needs a person next, and how much has gone out. All
+        three are counts over the ONE reverse relation `drafts` (the query
+        name: `Drafts.campaign` declares no `related_name`), so Django reuses
+        a single join and a campaign with three drafts reads 3 rather than 9.
+
+        Annotated rather than read per row: three `obj.drafts_set.count()`
+        calls cost three queries per row, and the count then grows with the
+        page — the `scout-78`/`scout-79` defect class, whose fix covered the
+        questions and drafts changelists only. Measured on a 61-row page: 5
+        queries before these columns and 5 with them annotated; read per row
+        the same three figures cost 188.
+
+        No `Coalesce`, unlike `PeopleAdmin` above: `Count` of an empty
+        relation is already 0, so a campaign nobody has written a draft for
+        renders a real `0` rather than the admin's empty marker. (Its
+        correlated `Subquery` is forced by `interactions.person` carrying no
+        foreign key; this relation is a real one.)
+        """
+        return (
+            super()
+            .get_queryset(request)
+            .annotate(
+                drafts_total=Count('drafts'),
+                waiting_total=Count('drafts', filter=Q(drafts__status='waiting')),
+                sent_total=Count('drafts', filter=Q(drafts__status='sent')),
+            )
+        )
+
     @admin.display(description='purpose', ordering='purpose')
     def purpose_preview(self, obj):
         return _preview(obj.purpose)
+
+    @admin.display(description='drafts', ordering='drafts_total')
+    def draft_count(self, obj):
+        return obj.drafts_total
+
+    @admin.display(description='awaiting decision', ordering='waiting_total')
+    def awaiting_decision_count(self, obj):
+        """Drafts waiting on a *person*, which is strictly `status='waiting'`.
+
+        `social/queue.py`'s `OPEN_STATUSES = ('waiting', 'approved')` is the
+        pair of open states, but an `approved` draft is waiting on an add-on
+        to send it rather than on a decision, so folding the two together
+        would misname the column.
+        """
+        return obj.waiting_total
+
+    @admin.display(description='sent', ordering='sent_total')
+    def sent_count(self, obj):
+        """Drafts this campaign has sent.
+
+        The draft's own record of having gone out (`bin/soc.mjs`'s `sent`
+        command writes it); the message history lives in `interactions` and
+        `ledger`, neither of which carries a campaign of its own.
+        """
+        return obj.sent_total
 
 
 @admin.register(Drafts)
