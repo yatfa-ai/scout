@@ -10,6 +10,17 @@ screen renders from `/api/state` pointing at the admin changelists that carry
 the same content. «Waiting» is this page, so it is the current tab and not a
 link; its badge is the `waiting_count` the header already shows, so the nav
 costs no extra query.
+
+The second row below it is the queue's filter: «All campaigns», one chip per
+campaign that has open work, and «Needs you». Server-rendered links, no
+JavaScript, for the same reason the actions are forms. ⚠️ Every href here is an
+in-app path minted by the view (`{{ chip.href }}` is already `/queue/?…`) and
+never a bare `?campaign=…`:
+`tests/test_queue_target_url_link.py::test_no_href_on_the_page_carries_a_scheme_the_rule_refuses`
+asserts that EVERY href the page renders starts with `/` or an http(s) scheme,
+so the relative form fails the suite. The four form actions carry the same
+narrowing, which is what brings the operator back to the slice they were
+working after a decision.
 {% endcomment %}<!doctype html>
 <html lang="ru">
 <head>
@@ -50,6 +61,10 @@ costs no extra query.
   nav a, nav span.on { padding:8px 14px; color:var(--mute); border-bottom:2px solid transparent; text-decoration:none; }
   nav span.on { color:var(--ink); border-color:var(--accent); font-weight:600; }
   nav .badge { background:var(--accent); color:#fff; border-radius:10px; padding:0 7px; font-size:12px; margin-left:6px; }
+  nav.filters { gap:6px; padding-top:10px; padding-bottom:8px; }
+  nav.filters a, nav.filters span.on { border:1px solid var(--line); border-radius:999px; padding:4px 12px; font-size:13px; }
+  nav.filters span.on { border-color:var(--accent); color:var(--accent); }
+  nav.filters a.engaged { border-color:var(--accent); color:var(--accent); font-weight:600; }
   .messages { list-style:none; margin:16px 24px 0; padding:0; max-width:960px; }
   .messages li { border:1px solid var(--line); border-left:4px solid var(--warn); border-radius:8px; background:var(--card); padding:10px 14px; margin-bottom:8px; }
   .messages li.error { border-left-color:var(--bad); }
@@ -62,6 +77,12 @@ costs no extra query.
 <header>
   <h1>Scout — approval queue</h1>
   <span class="sub">{{ waiting_count }} waiting · {{ approved_count }} approved</span>
+  {% comment %} The counts above describe the PAGE. Under a filter that is a
+  slice of the queue, so the filter is named here: a «2 waiting» read as the
+  whole queue's size is the one way this feature could mislead the operator it
+  was built for. A campaign id that has no open draft cannot be named without a
+  query the page refuses to grow, so it reads as its id. {% endcomment %}
+  {% if filtered %}<span class="sub">showing{% if active_campaign %} campaign «{{ active_campaign.name }}»{% elif campaign_id %} campaign #{{ campaign_id }}{% endif %}{% if needs_human %}{% if campaign_id %},{% endif %} the drafts waiting on you{% endif %} — <a href="{% url 'queue' %}">whole queue</a></span>{% endif %}
 </header>
 
 <nav>
@@ -76,6 +97,15 @@ costs no extra query.
   <a href="{% url 'admin:social_interactions_changelist' %}?direction__exact=in">Inbound</a>
   <a href="{% url 'admin:social_people_changelist' %}">People</a>
   <a href="{% url 'admin:index' %}">Admin</a>
+</nav>
+
+<nav class="filters" aria-label="Filter the queue">
+  {% comment %} The campaign group: the active chip is text rather than a link,
+  the way the current tab is in the nav above, and «All campaigns» is what
+  releases it. «Needs you» stays a link while engaged, because it is a toggle
+  and nothing else here can release it. {% endcomment %}
+  {% for chip in filter_chips %}{% if chip.active %}<span class="on" aria-current="true">{{ chip.label }}</span>{% else %}<a href="{{ chip.href }}">{{ chip.label }}</a>{% endif %}
+  {% endfor %}<a{% if needs_chip.active %} class="engaged"{% endif %} href="{{ needs_chip.href }}">{{ needs_chip.label }}</a>
 </nav>
 
 {% if messages %}
@@ -132,11 +162,11 @@ costs no extra query.
   {% if draft.fail_reason %}<div class="ask"><b>Last send attempt failed:</b> {{ draft.fail_reason }}</div>{% endif %}
   <div class="actions">
     {% if draft.status == 'waiting' %}
-      <form method="post" action="{% url 'queue_approve' %}">
+      <form method="post" action="{% url 'queue_approve' %}{{ queue_query }}">
         {% csrf_token %}<input type="hidden" name="id" value="{{ draft.id }}">
         <button class="btn go" type="submit">Approve</button>
       </form>
-      <form method="post" action="{% url 'queue_skip' %}">
+      <form method="post" action="{% url 'queue_skip' %}{{ queue_query }}">
         {% csrf_token %}<input type="hidden" name="id" value="{{ draft.id }}">
         <input type="text" name="reason" placeholder="why skip (optional)">
         <button class="btn" type="submit">Skip</button>
@@ -146,7 +176,7 @@ costs no extra query.
       web/index.html. {% endcomment %}
       <details class="edit">
         <summary class="btn">Edit</summary>
-        <form method="post" action="{% url 'queue_edit' %}">
+        <form method="post" action="{% url 'queue_edit' %}{{ queue_query }}">
           {% csrf_token %}<input type="hidden" name="id" value="{{ draft.id }}">
           {% comment %} One newline after the start tag, exactly as above and
           as Django's own `textarea.html` widget does: the parser drops it, so
@@ -158,7 +188,7 @@ costs no extra query.
         </form>
       </details>
     {% else %}
-      <form method="post" action="{% url 'queue_unapprove' %}">
+      <form method="post" action="{% url 'queue_unapprove' %}{{ queue_query }}">
         {% csrf_token %}<input type="hidden" name="id" value="{{ draft.id }}">
         <button class="btn" type="submit">Return to waiting</button>
       </form>
@@ -166,7 +196,16 @@ costs no extra query.
   </div>
 </article>
 {% empty %}
+{% comment %} Two different facts, and the unfiltered sentence is FALSE under a
+filter: the queue is not empty, this slice of it is — so saying «the agent will
+bring new items here» would send the operator away from work that is sitting
+right there behind another chip. The filtered answer therefore says which thing
+is empty and carries the way back to the whole queue. {% endcomment %}
+{% if filtered %}
+<div class="empty">No open draft matches this filter. <a href="{% url 'queue' %}">Show the whole queue</a>.</div>
+{% else %}
 <div class="empty">Nothing waiting. The agent will bring new items here.</div>
+{% endif %}
 {% endfor %}
 </main>
 </body>
