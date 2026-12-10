@@ -166,6 +166,23 @@ CREATE TABLE IF NOT EXISTS addons (
   created_at      timestamptz NOT NULL DEFAULT now()
 );
 
+-- Who filed the report. Declared after `addons` because both columns reference it.
+-- One nullable column per report table: `interactions.addon` on the row a report
+-- creates (out for `soc sent`, in for `soc inbound`), `ledger.addon` on the send
+-- log row. NULL is the honest reading twice over -- for every row written before
+-- attribution existed, and for every report filed with no `--addon` (the flag is
+-- optional, so the add-on that names nobody keeps working) -- and no backfill can
+-- invent an identity Scout never recorded. The reference to addons(name) is what
+-- makes a typo impossible to store as history; the refusal that keeps it from
+-- being hit lives in bin/soc.mjs#commands.sent / #commands.inbound.
+--
+-- This is what makes the per-day and per-gap limits named in the block above
+-- countable: `select addon, count(*) from ledger group by addon` has an answer.
+-- It records a CLAIM, not an authenticated identity: an add-on states its own
+-- name, exactly as on `soc approved --addon`. No credential enters this file.
+ALTER TABLE interactions ADD COLUMN IF NOT EXISTS addon text REFERENCES addons(name);
+ALTER TABLE ledger       ADD COLUMN IF NOT EXISTS addon text REFERENCES addons(name);
+
 -- One-time data migration: the status literal used to be Russian ("watching" in Russian).
 -- Written with a Unicode escape so this file stays ASCII. Safe to repeat: it matches nothing once migrated.
 ALTER TABLE people ALTER COLUMN status SET DEFAULT 'watching';

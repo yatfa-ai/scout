@@ -155,7 +155,7 @@ class Drafts(models.Model):
         choices=DRAFT_STATUS_CHOICES, default='waiting', verbose_name='status'
     )
     # `models.PROTECT` on this and the six foreign keys below is the mirror of
-    # what `schema.sql` does: none of its seven `REFERENCES` clauses carries an
+    # what `schema.sql` does: none of its `REFERENCES` clauses carries an
     # `ON DELETE`, so every one of them is `NO ACTION` — the database's answer
     # to deleting a referenced row is, and stays, *refuse*. `inspectdb` emits
     # `DO_NOTHING`, which means "issue no related query and raise nothing", so
