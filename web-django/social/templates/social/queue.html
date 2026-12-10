@@ -5,6 +5,14 @@ that redirects back here. The card fields and the button split mirror
 `waiting()` in `web/index.html`: «Approve / Edit / Skip» on a
 `waiting` draft, «Return to waiting» on an approved one.
 
+⚠️ A declared parity deviation: `web/index.html` has no campaign notion at
+all, so its card stamps every approved draft «the agent will send it» and
+cannot tell a held one from a flowing one. This page carries three sentences the
+Node screen has no counterpart for — the held stamp, the waiting card's warning
+and the help paragraph's exception — because `commands.approved` in
+`bin/soc.mjs` withholds an approved draft whose campaign is `paused` or `done`
+and the Node card would keep promising that send.
+
 The nav row mirrors `TABS` in `web/index.html`, with the five panes the Node
 screen renders from `/api/state` pointing at the admin changelists that carry
 the same content. «Waiting» is this page, so it is the current tab and not a
@@ -115,7 +123,13 @@ working after a decision.
 {% endif %}
 
 <main>
-<p class="help">«Approve» applies to this card only: other drafts are not touched. After you press it, the agent sends the text and moves the card to «Sent». «Edit» returns the card to waiting: you will have to approve it again.</p>
+{% comment %} The general rule, and its one exception — the same fact the stamp
+and the waiting notice below carry, stated once for the page: `commands.approved`
+in `bin/soc.mjs` withholds an approved draft whose campaign is `paused` or
+`done`, so on that card «the agent sends the text» is not what happens next.
+The sentence about «Edit» is unchanged and stays last: it is the other action on
+the same row. {% endcomment %}
+<p class="help">«Approve» applies to this card only: other drafts are not touched. After you press it, the agent sends the text and moves the card to «Sent» — unless the draft's campaign is paused or done: then the text is held until the campaign is active again. «Edit» returns the card to waiting: you will have to approve it again.</p>
 {% for draft in drafts %}
 <article class="card{% if draft.status == 'approved' %} approved{% endif %}">
   <div class="meta">
@@ -139,7 +153,31 @@ working after a decision.
     surface and `(will find the link when sending)` is information the approver
     wants intact. `.tag` is the same span the two labels above use. {% endcomment %}
     {% if draft.target_href %}<a href="{{ draft.target_href }}" target="_blank" rel="noopener">target</a>{% elif draft.target_url %}<span class="tag">{{ draft.target_url }}</span>{% endif %}
-    {% if draft.status == 'approved' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — agent will send</span>{% endif %}
+    {% comment %} The stamp branches on the hand-out's OWN predicate.
+    `commands.approved` in `bin/soc.mjs` is the only path that hands approved
+    work to an add-on, and its final select leaves out a draft whose campaign is
+    `paused` or `done` (`c.id is null or c.status = 'active'`) — silently, as an
+    empty queue rather than a refusal. On a card whose campaign is not active,
+    «agent will send» therefore promised a send that does not happen, on the
+    page whose job is to prevent missed follow-ups; the held stamp names the
+    campaign's status and says what is true.
+
+    ⚠️ The `draft.campaign and` guard is load-bearing, not defensive.
+    `drafts.campaign_id` is nullable, and in a Django template `None.status`
+    resolves to `''` — so a test on `draft.campaign.status != 'active'` alone is
+    TRUE for every campaign-less draft, which on the operator's real data is
+    every card on the page, each stamped «held» with no status word after
+    «the campaign is ».
+
+    ⚠️ The predicate is deliberately the hand-out's own expression, `!= 'active'`
+    against the same three-value status: if `commands.approved` ever changes what
+    it withholds, this stamp must change with it.
+
+    The stamp keeps the approved card's green (`.approved .stamp`): *approved* is
+    a true statement about the draft, *held* the truth about sending.
+    `tests/test_queue_held.py` pins this branch, the waiting notice below and the
+    help paragraph above. {% endcomment %}
+    {% if draft.status == 'approved' and draft.campaign and draft.campaign.status != 'active' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — held: the agent will not send it while the campaign is {{ draft.campaign.status }}</span>{% elif draft.status == 'approved' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — agent will send</span>{% endif %}
   </div>
   {% if draft.target_note %}<div class="note">{{ draft.target_note }}</div>{% endif %}
   {% comment %} The newline between the start tag and the body is load-bearing,
@@ -160,6 +198,22 @@ working after a decision.
   nothing clears it on re-approval, so a reason can outlive the attempt that wrote
   it; `.ask` is the same block the question above uses. {% endcomment %}
   {% if draft.fail_reason %}<div class="ask"><b>Last send attempt failed:</b> {{ draft.fail_reason }}</div>{% endif %}
+  {% comment %} A waiting draft whose campaign is not active, and the operator
+  is about to press Approve on it. The hand-out withholds that text
+  (`commands.approved` in `bin/soc.mjs`, the predicate the stamp above mirrors),
+  so the warning is read BEFORE the decision rather than discovered afterwards
+  as a card that never leaves the queue. It names the campaign's own status word
+  and carries no stamp — that belongs to the approved card this one becomes.
+  `.ask` is the block the question and the failure reason use, so it reads as
+  the warn colour with no styling change.
+
+  Two guards, both load-bearing. `draft.status == 'waiting'`: the approved card
+  of the same campaign says «held» in its stamp and must not say it twice. And
+  `draft.campaign and`: without it a campaign-less waiting draft — the shape of
+  every draft in the operator's real data — would carry the warning, reading
+  «Campaign is :». Approve itself is not refused: this slice warns, it withholds
+  nothing that the hand-out does not already withhold. {% endcomment %}
+  {% if draft.status == 'waiting' and draft.campaign and draft.campaign.status != 'active' %}<div class="ask"><b>Campaign is {{ draft.campaign.status }}:</b> the agent will not send this text while the campaign is not active. Approve will hold it, not send it.</div>{% endif %}
   <div class="actions">
     {% if draft.status == 'waiting' %}
       <form method="post" action="{% url 'queue_approve' %}{{ queue_query }}">
