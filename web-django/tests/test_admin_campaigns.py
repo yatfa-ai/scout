@@ -38,10 +38,13 @@ Seven claims, each the behaviour rather than a configuration tuple:
      rather than `0` — the three states the two columns are built on;
   7. the same two limits are COLUMNS on the pane, beside a rolling 24h send
      count and the last send's stamp: a cap of `0` reads `0` while no limit
-     reads the admin's empty marker, the 24h figure counts only sends inside
-     the window (the lifetime `Sent` counts all of them), and the whole set
-     costs no query per campaign — the same one-join claim as the progress
-     figures, re-measured because these two ride a filtered aggregate.
+     reads the admin's empty marker; the 24h figure counts only `sent` drafts
+     inside the window (the lifetime `Sent` counts all of them), and the
+     window is cut on the database's clock; 'last sent' is the newest `sent`
+     draft's stamp, or the empty marker for a campaign that never sent; and
+     the whole set costs no query per campaign — the same one-join claim as
+     the progress figures, re-measured because these two ride a filtered
+     aggregate.
 
 Claim 4 is asserted here on the rendered form, and `campaigns.purpose` is also
 in the whole-set census of `tests/test_admin_empty_text_is_null.py`, which is
@@ -310,6 +313,41 @@ print(json.dumps({
     'status': response.status_code,
     'queries': len(captured.captured_queries),
     'rows': len(rows_of(response.content.decode('utf-8'))),
+}, ensure_ascii=False))
+"""
+
+# The text the 'last sent' cell must read for one campaign: the newest
+# `sent_at` among that campaign's `sent` drafts, rendered the way the admin
+# renders a datetime. Derived from `drafts` by its own query — never from the
+# annotation under test — so the page cell is compared with the instant the
+# column claims to show, and not with itself; the rendering is the admin's own
+# so the comparison is about WHICH stamp, not about date formatting.
+NEWEST_SENT_STAMP = HTTP_PRELUDE + """
+from django.contrib.admin.utils import display_for_value
+from django.db.models import Max
+from social.models import Drafts
+
+newest = Drafts.objects.filter(
+    campaign_id=int(os.environ['PROBE_CAMPAIGN']), status='sent'
+).aggregate(newest=Max('sent_at'))['newest']
+print(json.dumps(display_for_value(newest, '-'), ensure_ascii=False))
+"""
+
+# Every statement one campaigns-page request issues, verbatim as the driver
+# sent it: the clock behind the 24h window is a fact about the SQL, and a
+# behaviour-level example cannot see it — on one host the database's clock and
+# Django's agree.
+PAGE_STATEMENTS = HTTP_PRELUDE + """
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+
+client = operator_client()
+url = reverse('admin:social_campaigns_changelist')
+with CaptureQueriesContext(connection) as captured:
+    response = client.get(url)
+print(json.dumps({
+    'status': response.status_code,
+    'statements': [query['sql'] for query in captured.captured_queries],
 }, ensure_ascii=False))
 """
 
@@ -755,8 +793,13 @@ class CampaignSendingColumnsTest(CampaignChangelistTestCase):
     proves nothing about them: with it alone, a column counting every draft
     that ever carried a `sent_at` — the whole history instead of the window —
     passes the suite, because nothing else reads a campaign with sends on both
-    sides of the line. So each example seeds its own campaign around the
-    distinction the cell must draw, and reads the cell, never the page text.
+    sides of the line; and so does a `last sent` that answers None for every
+    campaign, because the empty marker is the right cell for one that never
+    sent. So each example seeds its own campaign around the distinction the
+    cell must draw — the window's edge, the newest stamp, a stamp on a draft
+    that is not `sent` — and reads the cell, never the page text. The one
+    claim no cell can carry is WHICH clock cuts the window, the database's and
+    Django's agreeing on one host; that one is read off the SQL the page sent.
 
     Seeded per example rather than in `_seed`, like the progress figures: the
     pane and drafts examples above keep reading the two-campaign fixture they
@@ -803,6 +846,17 @@ class CampaignSendingColumnsTest(CampaignChangelistTestCase):
     def row_of(self, name):
         return next(row for row in self.campaign_rows() if self.campaign_cell(row, 'name') == name)
 
+    def newest_sent_stamp(self, campaign_id):
+        """The text the 'last sent' cell must read for this campaign.
+
+        `max(sent_at)` over the campaign's `sent` rows, straight from
+        `drafts` and rendered as the admin renders a datetime (the
+        `NEWEST_SENT_STAMP` probe) — a different query than the annotation
+        under test, so the cell is compared with the instant the column
+        claims to show rather than with itself.
+        """
+        return self.probe(NEWEST_SENT_STAMP, PROBE_CAMPAIGN=str(campaign_id))
+
     def test_the_24h_figure_counts_only_the_sends_inside_the_last_day(self):
         campaign_id = self.campaign('Sends on both sides of the window')
         self.draft(campaign_id, 'sent', '1 hour')
@@ -818,6 +872,88 @@ class CampaignSendingColumnsTest(CampaignChangelistTestCase):
             self.campaign_cell(row, 'sent_count'),
             '2',
             'while the lifetime figure keeps counting both',
+        )
+        # The stamp beside those two figures, in its FILLED state. The
+        # never-sent example below reads only the empty marker, which a
+        # column answering None for every campaign — sent or not — satisfies
+        # just as well.
+        last_sent = self.campaign_cell(row, 'last_sent')
+        self.assertNotEqual(
+            last_sent,
+            '-',
+            'a campaign that sent must show its last send, not the never-sent marker',
+        )
+        self.assertEqual(
+            last_sent,
+            self.newest_sent_stamp(campaign_id),
+            "and it must be the NEWEST send's stamp, the instant the minimum gap "
+            'is measured back from — not the older one, and not another row\'s',
+        )
+
+    def test_only_sent_drafts_count_even_when_an_unsent_draft_carries_a_stamp(self):
+        # Both new aggregates look at `sent_at` on `sent` rows only — the same
+        # `where status = 'sent'` the hand-out reads its two figures through
+        # (`bin/soc.mjs#commands.approved`). Nothing in `schema.sql` ties the
+        # status to the stamp, so a row may carry a `sent_at` without being a
+        # send, and that stamp must neither count toward the cap nor stand in
+        # as the last send. No other example notices either `filter=` gone:
+        # every unsent draft it seeds has a NULL `sent_at`, which `Max` skips
+        # and a filtered `Count` never sees. Drop the `Count`'s and the 24h
+        # figure reads 2; drop the `Max`'s and the half-hour-old stamp stands
+        # in as the last send.
+        campaign_id = self.campaign('A stamp without a send')
+        self.draft(campaign_id, 'sent', '2 hours')
+        self.draft(campaign_id, 'skipped', '30 minutes')
+        row = self.row_of('A stamp without a send')
+        self.assertEqual(
+            self.campaign_cell(row, 'sent_24h'),
+            '1',
+            'the 24h figure counts sends, not stamps: the unsent draft is inside '
+            'the window and must stay out of the figure',
+        )
+        self.assertEqual(
+            self.campaign_cell(row, 'sent_count'), '1', 'and out of the lifetime figure'
+        )
+        self.assertEqual(
+            self.campaign_cell(row, 'last_sent'),
+            self.newest_sent_stamp(campaign_id),
+            'the last send is the two-hour-old `sent` draft, not the newer stamp on '
+            'a draft that never went out',
+        )
+
+    def test_the_window_is_cut_on_the_databases_clock_not_the_django_hosts(self):
+        # The hand-out compares `drafts.sent_at` with the database's `now()`
+        # (`bin/soc.mjs#commands.approved`), so the window here must be cut by
+        # the same clock: `Now()`, which renders as the statement's own
+        # `STATEMENT_TIMESTAMP()`. `timezone.now()` would render as a
+        # timestamp literal computed in the web process — indistinguishable
+        # from the right clock in a test, where the two hosts share one, and
+        # wrong wherever they drift. So the claim is read off the SQL the page
+        # sent, the way `tests/test_queue_transitions.py::OneGuardedStatementTest`
+        # reads the clock `approved_at` is stamped with.
+        page = self.probe(PAGE_STATEMENTS)
+        self.assertEqual(page['status'], 200)
+        self.assertTrue(page['statements'], 'the changelist must issue statements')
+        window = [
+            statement for statement in page['statements'] if 'sent_24h_total' in statement
+        ]
+        self.assertEqual(
+            len(window),
+            1,
+            'exactly one statement must compute the 24h figure: '
+            f'{page["statements"]}',
+        )
+        statement = window[0]
+        self.assertTrue(
+            'STATEMENT_TIMESTAMP()' in statement.upper(),
+            'the window must be cut by the database\'s own clock, against the '
+            f'database\'s own `drafts.sent_at`: {statement}',
+        )
+        self.assertNotIn(
+            '+00:00',
+            statement,
+            'the window edge must not be a timestamp computed by Django: '
+            f'{statement}',
         )
 
     def test_a_campaign_that_never_sent_reads_zero_and_a_blank_last_sent(self):
