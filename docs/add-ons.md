@@ -6,7 +6,10 @@ programs, outside this repository, that anyone may write and run at their own re
 
 This is the reference description of how an add-on and Scout talk. "Version 1" names this document
 and nothing else: no output of `soc` carries a version, so an add-on cannot ask which version it is
-talking to (see [What version 1 does not promise](#what-version-1-does-not-promise)).
+talking to (see [What version 1 does not promise](#what-version-1-does-not-promise)). To write an
+add-on rather than read about one, start with the guide,
+[Writing an add-on](writing-an-add-on.md), which walks `examples/outbox-addon.mjs` through the whole
+cycle.
 
 The commands are `bin/soc.mjs`, run as `node bin/soc.mjs <command>` (written `soc <command>` from
 here on). `soc help` — a bare `soc` prints the same text — carries a one-line synopsis of each.

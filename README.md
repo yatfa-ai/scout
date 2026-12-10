@@ -200,6 +200,11 @@ connects to. An add-on talks to Scout only through `soc` — it takes approved w
 `soc inbound`, never through the database — under the contract described in
 [`docs/add-ons.md`](docs/add-ons.md): the commands, what withholds work, and the exit codes.
 
+To write one, read [`docs/writing-an-add-on.md`](docs/writing-an-add-on.md): a short guide — where
+an add-on lives, how it finds `soc` and its database, the loop it runs, and what stays its own
+responsibility — that walks through [`examples/outbox-addon.mjs`](examples/outbox-addon.mjs), the
+whole cycle in one file, with a folder for its channel.
+
 ## Layout
 
 ```
@@ -213,7 +218,8 @@ web/server.mjs   HTTP API + static page
 web/index.html   approval screen
 test/            node:test suites
 web-django/      Django 5 rebuild (v2): unmanaged models over the same database + admin
-docs/            the add-on contract: docs/add-ons.md
+examples/        a teaching add-on, complete in one file (documentation: never installed or run by Scout)
+docs/            the add-on contract and the authoring guide: docs/add-ons.md, docs/writing-an-add-on.md
 ```
 
 The interface and CLI messages are currently in Russian.
