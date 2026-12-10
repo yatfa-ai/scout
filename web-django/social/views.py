@@ -70,15 +70,26 @@ def _draft_id(request):
 def _queue_filter(request):
     """The queue's narrowing, as `(campaign id or None, needs_human)`.
 
-    ⚠️ `isdigit()` rather than `try: int(...)` around the ORM call, because the
-    value must never reach a lookup unparsed: `Drafts.objects.filter(
-    campaign_id=request.GET['campaign'])` with `?campaign=abc` raises
-    `ValueError: Field 'id' expected a number but got 'abc'.`, which Django
-    does NOT turn into a 404 — under `DEBUG = False` it is an HTTP 500 on the
-    only surface where outgoing text is approved, reachable from any stale
-    link. (The value never reaches SQL as text — psycopg parameterises — so
-    that is a crash and not an injection.) The same defect class as the
-    admin-delete 500 of scout-76/77.
+    ⚠️ The value is checked before it is parsed, rather than with a
+    `try: int(...)` around the ORM call, because it must never reach a lookup
+    unparsed: `Drafts.objects.filter(campaign_id=request.GET['campaign'])`
+    with `?campaign=abc` raises `ValueError: Field 'id' expected a number but
+    got 'abc'.`, which Django does NOT turn into a 404 — under `DEBUG = False`
+    it is an HTTP 500 on the only surface where outgoing text is approved,
+    reachable from any stale link. (The value never reaches SQL as text —
+    psycopg parameterises — so that is a crash and not an injection.) The same
+    defect class as the admin-delete 500 of scout-76/77.
+
+    ⚠️ `isdecimal()` and not `isdigit()`: the guard has to admit exactly what
+    `int()` accepts, and those two predicates are different sets. `isdigit()`
+    is true for any Unicode digit, superscripts included, while `int()` takes
+    decimal digits only — so `?campaign=²` passed an `isdigit()` guard and
+    then raised `ValueError: invalid literal for int() with base 10: '²'`,
+    i.e. the very 500 this guard exists to close, through a narrower hole
+    (measured on this page, and on the write routes, which parse the same
+    query AFTER the transition has run). `isdecimal()` rejects it and still
+    accepts every decimal form `int()` does, fullwidth `１` and Arabic-Indic
+    `١٢` among them.
 
     An unparseable or empty value therefore IGNORES the filter rather than
     refusing the page: a copied URL can never lock the operator out of the
@@ -87,7 +98,7 @@ def _queue_filter(request):
     """
     wanted = request.GET.get('campaign', '')
     return (
-        int(wanted) if wanted.isdigit() else None,
+        int(wanted) if wanted.isdecimal() else None,
         request.GET.get('needs') == NEEDS_HUMAN_VALUE,
     )
 

@@ -20,8 +20,10 @@ row set:
      'abc'.`, which Django does not convert to a 404 — under `DEBUG = False`
      that is a server error on the project's only write surface, reachable from
      a stale or hand-edited link. `views._queue_filter` guards with
-     `isdigit()`; `JunkCampaignValueTest` is what fails (with a 500, not an
-     assertion) if the guard goes.
+     `isdecimal()` — the predicate that matches `int()`'s domain exactly, where
+     `isdigit()` admits superscripts `int()` refuses;
+     `JunkCampaignValueTest` is what fails (with a 500, not an
+     assertion) if the guard goes or is widened back.
   3. ⚠️ a decision comes back to the FILTERED page. `views._back_to_queue`
      used to be `redirect('queue')`, which reverses to the bare path, so an
      operator working one campaign was thrown back to the whole mixed queue
@@ -473,21 +475,26 @@ class QueueNarrowingTest(QueueFilterTestCase):
 class JunkCampaignValueTest(QueueFilterTestCase):
     """⚠️ An unparseable `campaign` is 200 and the whole queue, never a 500.
 
-    Drop `isdigit()` in `views._queue_filter` and every example here fails with
-    a server error rather than with an assertion.
+    Drop the guard in `views._queue_filter` and every example here fails with
+    a server error rather than with an assertion. Weaken it from `isdecimal()`
+    to `isdigit()` and only the superscript examples fail — `²` is a Unicode
+    digit, so an `isdigit()` guard admits it and `int('²')` then raises.
     """
 
     # query -> what the page must render: the two values the proposal measured
     # as `ValueError`, the empty one a cleared form field submits, two more
-    # shapes `int()` would accept or reject differently, and an unrecognised
-    # `needs`. The last pins that an ignored half does not take the recognised
-    # half with it, and that an unknown parameter narrows nothing.
+    # shapes `int()` would accept or reject differently, the superscripts that
+    # pass `isdigit()` and crash `int()`, and an unrecognised `needs`. The last
+    # two pin that an ignored half does not take the recognised half with it,
+    # and that an unknown parameter narrows nothing.
     JUNK = {
         '?campaign=abc': (None, False),
         "?campaign=1' or 1=1": (None, False),
         '?campaign=': (None, False),
         '?campaign=3.5': (None, False),
         '?campaign=-1': (None, False),
+        '?campaign=\N{SUPERSCRIPT TWO}': (None, False),
+        '?campaign=\N{SUPERSCRIPT ONE}&needs=me': (None, True),
         '?needs=mine': (None, False),
         '?unknown=1': (None, False),
         '?campaign=abc&needs=me&unknown=1': (None, True),
@@ -889,12 +896,16 @@ class FilterSourceRulesTest(unittest.TestCase):
     """
 
     def test_the_campaign_parameter_is_checked_before_it_is_parsed(self):
-        # ⚠️ The guard against the 500, matched on the CALL: `isdigit()` must
+        # ⚠️ The guard against the 500, matched on the CALL: the check must
         # decide, because `int()` inside a `try` around the ORM lookup is the
-        # shape that crashed.
+        # shape that crashed. And it must be `isdecimal()`, not `isdigit()`:
+        # `isdigit()` admits any Unicode digit while `int()` takes decimal
+        # digits only, so `?campaign=²` cleared that guard and raised
+        # `ValueError: invalid literal for int() with base 10: '²'` — the same
+        # 500, through a narrower hole. `JunkCampaignValueTest` measures it.
         self.assertRegex(
             VIEWS_PY.read_text(encoding='utf-8'),
-            r"isdigit\(\)\s*else\s*None",
+            r"isdecimal\(\)\s*else\s*None",
             'an unparseable campaign must never reach a lookup',
         )
 
