@@ -237,7 +237,36 @@ const commands = {
     // -- `soc sent` / `soc failed` / `soc inbound` accept a report for a draft in a paused campaign,
     // because a send that already happened in the world must stay recordable or the ledger loses
     // it -- and neither is `soc queue`, so held work stays visible to the operator.
-    out(await q(`select d.id, d.network, d.kind, d.target_url, d.body
+    //
+    // THE ROW IS THE CONTRACT. An add-on receives approved items "with target, campaign, text and
+    // the limits that apply" (the roadmap's sentence), and the row is where target and campaign
+    // are closed. What each key is for:
+    //   * `id`              -- the draft's own id, the handle every report (`soc sent`, `soc failed`)
+    //                          and every re-read (`soc show`) names.
+    //   * `network`, `kind` -- where it goes and what shape it takes (post / comment / reply /
+    //                          thread / connect / dm), which is what an add-on routes on.
+    //   * `target_person`   -- WHO it is for: the `people.id` the draft addresses, or null.
+    //   * `target_url`      -- WHERE it goes: the post or comment it replies under.
+    //   * `target_note`     -- who this is and what the post is about, the line or two the operator
+    //                          wrote while filing the draft. Not the body: it is the add-on's own
+    //                          context, and it is deliberately not spoken.
+    //   * `body`            -- the TEXT to send.
+    //   * `campaign_id`     -- WHICH campaign's outreach the item serves, or null.
+    //
+    // Every key is on every row. The three new ones are nullable in schema.sql and come back as
+    // `null` when unset -- never missing -- so an add-on reads ONE shape rather than a sparse one.
+    // `campaign_id` is a bigserial like `id`, and node-postgres hands a bigserial back as a JSON
+    // STRING, so `campaign_id` is a string the way `id` is -- and `null` when the draft names no
+    // campaign is the only other value it takes.
+    //
+    // The list is EXPLICIT, never `d.*` and never a joined column: the draft row also carries
+    // `facts`, `question`, status and the approval/send/fail stamps, none of which is the add-on's
+    // business, and `d.*` would hand out every column added later by default. The keys are in
+    // draft-column order, and the five that were already here keep their names and their relative
+    // order, so scout-ext/lib/scout.mjs#listApproved -- which `JSON.parse`s this output -- reads
+    // the wider row unmodified. The LIMITS are NOT part of the row: an add-on reads its own
+    // figures through `soc pace --addon <name>` and the registry through `soc addons`.
+    out(await q(`select d.id, d.network, d.kind, d.target_person, d.target_url, d.target_note, d.body, d.campaign_id
                    from drafts d left join campaigns c on c.id = d.campaign_id
                   where d.status = 'approved' and (c.id is null or c.status = 'active')
                   order by d.approved_at`));
@@ -566,7 +595,7 @@ const commands = {
   show <id>
   add --network --kind --url --note --body-file|--body [--facts --question --person --campaign] [--status draft|waiting]
   revise <id> --body-file|--body   (waiting|approved only; sent/skipped/draft cannot be edited)
-  approved [--addon <name>]     what is approved and waiting to be sent (--addon: refused with exit 3 if that add-on is unregistered, paused, at its daily cap or inside its minimum gap)
+  approved [--addon <name>]     what is approved and waiting to be sent, one row per draft: id, network, kind, target_person, target_url, target_note, body, campaign_id (--addon: refused with exit 3 if that add-on is unregistered, paused, at its daily cap or inside its minimum gap)
   addons                        the add-on registry: name, enabled, note, the per-add-on limits, and why a paused one is paused
   addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."] [--daily-cap <n>|none] [--min-gap-min <n>|none]   register an add-on, pause/resume it or set its limits; --enabled false records the reason, --enabled true clears it; omitting a flag leaves that field unchanged, "none" clears a limit (no limit of that kind)
   pace [--network <network>] [--addon <name>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network)
