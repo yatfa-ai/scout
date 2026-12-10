@@ -194,10 +194,11 @@ same `waiting → approved` cycle. Scout has no bulk-messaging feature.
 ## Extending Scout
 
 Scout stays a queue and a record. Anything that connects to a platform lives in a separate add-on
-outside this repository: it reads approved drafts from the same database and records the outcome
-with `soc sent <id> --url <link>`, or — when the attempt did not go out — `soc failed <id> --reason
-"..."`, which hands the draft back to the approver with the reason on it. Each add-on follows the
-terms of the platforms it connects to and is maintained by whoever runs it.
+outside this repository, maintained by whoever runs it and following the terms of the platforms it
+connects to. An add-on talks to Scout only through `soc` — it takes approved work with
+`soc approved`, records the outcome with `soc sent` or `soc failed`, and reports replies with
+`soc inbound`, never through the database — under the contract described in
+[`docs/add-ons.md`](docs/add-ons.md): the commands, what withholds work, and the exit codes.
 
 ## Layout
 
@@ -212,6 +213,7 @@ web/server.mjs   HTTP API + static page
 web/index.html   approval screen
 test/            node:test suites
 web-django/      Django 5 rebuild (v2): unmanaged models over the same database + admin
+docs/            the add-on contract: docs/add-ons.md
 ```
 
 The interface and CLI messages are currently in Russian.
