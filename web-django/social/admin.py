@@ -1020,16 +1020,23 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'post_url_link',
         'draft',
         'campaign_name',
+        'addon_name',
         'text_preview',
     )
     # `direction` first: 'Replies to us' is `direction = 'in'`, so the pane the
     # Node screen gives its own tab is one click away here.
     #
-    # `draft__campaign` last, mirroring `DraftsAdmin`'s own campaign filter:
-    # this changelist is the record of what actually went out, so "which
-    # campaign did we send this under" is a question asked of it, and on a
-    # changelist that is a filter rather than a column.
-    list_filter = ('direction', 'network', 'kind', 'draft__campaign')
+    # `draft__campaign`, mirroring `DraftsAdmin`'s own campaign filter: this
+    # changelist is the record of what actually went out, so "which campaign
+    # did we send this under" is a question asked of it, and on a changelist
+    # that is a filter rather than a column.
+    #
+    # `addon` last: "which add-on filed this report" is what makes
+    # `AddonsAdmin`'s figures traceable, and it is a question about these rows
+    # — the figures count reports, and the reports are here. It is a filter
+    # because the column beside it answers one row at a time; `direction`
+    # stays first, because one click to the replies is the older question.
+    list_filter = ('direction', 'network', 'kind', 'draft__campaign', 'addon')
     search_fields = ('id', 'person', 'text', 'post_url')
     # `draft` renders the related draft's own label and `campaign_name` reads
     # that draft's campaign, so load BOTH hops with the interaction. The
@@ -1106,6 +1113,33 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         excludes would make the column and the filter disagree.
         """
         return _campaign_name(obj.draft)
+
+    @admin.display(description='add-on', ordering='addon')
+    def addon_name(self, obj):
+        """Which add-on filed the report, read from the row's own column.
+
+        `AddonsAdmin` says "runner-a: 1 send, 1 reply", and those two reports
+        are rows HERE — so until this column and the filter beside it, a figure
+        read there could not be traced to the message behind it. The cell and
+        the filter answer the same question at two grains, and they must agree:
+        the filter is on the column this renders.
+
+        `obj.addon_id`, not `obj.addon`: `addons.name` IS the primary key (an
+        add-on identifies itself by the name it passes to `soc approved
+        --addon`), so the raw column already reads as the name — no join, and
+        no fetch per row. The related object would cost exactly that fetch,
+        because `addon` is deliberately NOT in `list_select_related`: the draft
+        and its campaign are loaded with the row since two columns render them,
+        while this one column reads its value off the row it already has.
+
+        None for the rows that honestly name nobody — every report written
+        before attribution existed, and every one filed without `--addon` — so
+        the admin renders its own empty marker rather than a blank cell.
+
+        A CLAIM the add-on states about itself, exactly as the model says: this
+        column shows what was filed, never who authenticated anything.
+        """
+        return obj.addon_id
 
     @admin.display(description='text', ordering='text')
     def text_preview(self, obj):
