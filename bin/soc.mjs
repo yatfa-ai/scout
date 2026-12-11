@@ -391,6 +391,81 @@ const commands = {
     out(row);
   },
 
+  // soc campaigns — the campaign list, ordered by id
+  //
+  // The read half of the pair, on the shape of commands.addons: one row per campaign, in id order,
+  // carrying the seven columns an operator needs to say "which campaign" — including the two
+  // limits the hand-out enforces and the `status` that is the operator's stop for one campaign's
+  // outreach. `id` leads the row because it is the handle `soc add --campaign` takes, and until
+  // this pair existed that flag was the only place a campaign id appeared in the console: a number
+  // nobody could list or create from here, so filing a draft under a campaign meant reading an id
+  // out of the database by hand.
+  async campaigns() {
+    out(await q(`select id, name, purpose, status, daily_cap, min_gap_min, created_at
+                   from campaigns order by id`));
+  },
+
+  // soc campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none]
+  //
+  // Create a campaign, or change what an existing one carries. Upsert on campaigns_name_uniq
+  // (schema.sql), modelled line for line on commands.addon: the name is the key the operator
+  // types, and every other flag is optional and leaves its column ALONE when omitted — the
+  // scout-41 trap, and here the columns that would reset are the operator's own stop and ceiling,
+  // so `soc campaign --name x --purpose "..."` on a paused campaign with a cap changes the purpose
+  // and nothing else. A purpose-only edit neither resumes the campaign nor lifts a limit.
+  //
+  // A NEW campaign is `active` and unlimited: the status defaults to active and both limits are
+  // inserted as NULL ("no limit of this kind") when their flags are absent. The three limit
+  // answers are limitFlag's, the helper commands.addon already resolves: omitted leaves the stored
+  // value, `none` clears it, and `n` is the new ceiling — with `0` a MEASURED zero ("hand this
+  // campaign nothing"), never a spelling of NULL. A trailing flag or a non-number is therefore a
+  // usage refusal (exit 2) that writes nothing.
+  //
+  // `--status` is validated HERE, before the write, against the three values the CHECK constraint
+  // allows. Without that check a typo reached the database and came back as a raw SQL error at
+  // exit 1 — the code that means "unexpected failure", for what is a usage mistake, and on the
+  // INSERT path the only signal there is. An unknown value is a usage refusal instead: exit 2, one
+  // line on stderr naming the value and the three it may be, and NOTHING written (the upsert is
+  // one statement, so a refusal before it cannot half-write).
+  //
+  // The command prints the campaign's row — the same seven keys `soc campaigns` prints — so the
+  // operator reads the id they will pass to `soc add --campaign` off the creating call itself.
+  // `id` is a bigserial, which node-postgres hands back as a JSON string, the way `id` is on
+  // `soc approved`'s rows and `campaign_id` on a draft.
+  async campaign() {
+    const name = need(flag('name'), '--name');
+    // `rest.includes('--status')` and not `flag('status')` alone (lib/cli.mjs#makeFlag returns
+    // undefined for a trailing flag), so `soc campaign --name x --status` cannot be read as "leave
+    // the status alone" — the shape in which the flag would silently keep its old value.
+    const status = rest.includes('--status') ? need(flag('status'), '--status active|paused|done') : null;
+    if (status !== null && !['active', 'paused', 'done'].includes(status)) {
+      console.error(`--status "${status}": expected active, paused or done`);
+      process.exit(2);
+    }
+    const cap = limitFlag('daily-cap');
+    const gap = limitFlag('min-gap-min');
+    const capGiven = cap !== undefined;
+    const gapGiven = gap !== undefined;
+    // Each limit travels as a PAIR of parameters — a "was it given" boolean and the value — for
+    // the reason commands.addon states: `coalesce` cannot tell "clear this limit" from "do not
+    // touch it", both of which arrive as NULL. `status` needs no pair: a campaign is always in
+    // exactly one of its three states, so NULL there means "leave it alone" and `coalesce` is the
+    // whole of it.
+    const row = await one(
+      `insert into campaigns (name, purpose, status, daily_cap, min_gap_min)
+       values ($1, $2, coalesce($3::text, 'active'),
+               case when $4::boolean then $5::int end,
+               case when $6::boolean then $7::int end)
+       on conflict (name) do update set
+         purpose     = coalesce($2, campaigns.purpose),
+         status      = coalesce($3::text, campaigns.status),
+         daily_cap   = case when $4::boolean then $5::int else campaigns.daily_cap end,
+         min_gap_min = case when $6::boolean then $7::int else campaigns.min_gap_min end
+       returning id, name, purpose, status, daily_cap, min_gap_min, created_at`,
+      [name, flag('purpose'), status, capGiven, capGiven ? cap : null, gapGiven, gapGiven ? gap : null]);
+    out(row);
+  },
+
   // soc sent <id> --url <url of what was sent> [--outcome "..."] [--addon <name>]
   //
   // `--addon` attributes the report: the name is written onto BOTH rows the report creates (the
@@ -650,6 +725,8 @@ const commands = {
   approved [--addon <name>]     what is approved and waiting to be sent, one row per draft: id, network, kind, target_person, target_url, target_note, body, campaign_id (--addon: refused with exit 3 if that add-on is unregistered, paused, at its daily cap or inside its minimum gap)
   addons                        the add-on registry: name, enabled, note, the per-add-on limits, and why a paused one is paused
   addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."] [--daily-cap <n>|none] [--min-gap-min <n>|none]   register an add-on, pause/resume it or set its limits; --enabled false records the reason, --enabled true clears it; omitting a flag leaves that field unchanged, "none" clears a limit (no limit of that kind)
+  campaigns                     the campaign list: id, name, purpose, status, the per-campaign limits, created_at
+  campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none]   create a campaign or change its purpose, status or limits; a new campaign is active and unlimited; omitting a flag leaves that field unchanged, "none" clears a limit, an unknown --status is a usage refusal
   pace [--network <network>] [--addon <name>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)

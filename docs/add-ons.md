@@ -56,7 +56,7 @@ The contract is these eight commands:
 | `soc inbound --network <network> --text "…" …` | report: a reply arrived |
 <!-- /contract:commands -->
 
-The rest of `soc help` — filing and editing drafts, the operator's queue, export — is the
+The rest of `soc help` — filing and editing drafts, campaigns, the operator's queue, export — is the
 console for the people who run Scout, not part of this contract.
 
 Two streams carry everything: results on stdout, refusals on stderr.
@@ -120,8 +120,10 @@ hand-out with `--addon` (next section). Each has three states:
 value (`--daily-cap` as the last token) is a usage refusal too: both exit 2 and write nothing.
 
 A campaign carries the same two limits under the same names — `campaigns.daily_cap` and
-`campaigns.min_gap_min` — with the same three states, and no `soc` command sets or reads them. The
-hand-out enforces them too, with one difference in shape from the add-on's:
+`campaigns.min_gap_min` — with the same three states. `soc campaign` sets them and `soc campaigns`
+reads them, on the same terms as the add-on's: an omitted flag leaves the stored value alone, `none`
+clears a limit, and a flag given without its value is a usage refusal. The hand-out enforces them
+too, with one difference in shape from the add-on's:
 [Two caps, two gaps](#two-caps-two-gaps) below says which.
 
 ## Work going out
@@ -178,8 +180,9 @@ driver hands back as strings. Compare them as strings and pass them on as they a
 
 The row is the whole of it. The draft's status (it is `approved` by construction), its `facts`, its
 `question` for the approver and the limits are not in the row. An add-on reads **its own** figures
-with `soc pace --addon <name>` and the registry with `soc addons`. A campaign's limits and figures
-are in no row and in no command's output:
+with `soc pace --addon <name>` and the registry with `soc addons`, and a campaign's status and limits
+with `soc campaigns`. A campaign's **figures** — how much it has sent, and how recently — are in no
+row and in no command's output:
 [What version 1 does not promise](#what-version-1-does-not-promise) says what that costs an add-on.
 
 The hand-out is a read, not a lease. Nothing is reserved: two calls in a row return the same rows,
@@ -240,7 +243,7 @@ way. They withhold differently, and the difference is the one thing an add-on mu
 | | The add-on's | The campaign's |
 |---|---|---|
 | Where they live | `addons.daily_cap`, `addons.min_gap_min` | `campaigns.daily_cap`, `campaigns.min_gap_min` |
-| Set and read with | `soc addon`, `soc addons`, `soc pace --addon <name>` | no `soc` command |
+| Set and read with | `soc addon`, `soc addons`, `soc pace --addon <name>` | `soc campaign`, `soc campaigns` |
 | What they count | the sends that add-on reported with `--addon` | every send of the campaign's drafts, whoever reported it |
 | At the cap | the **whole call** is refused: exit 3, nothing on stdout | the campaign's **balance**, oldest approved first, is handed out and the rest left out: exit 0 |
 | Inside the gap | the whole call is refused: exit 3 | all of the campaign's approved drafts are left out: exit 0 |
@@ -419,11 +422,12 @@ Two values the database refuses end in exit 1: a `--network` other than `linkedi
 - **Reporting is never gated by a stop on the hand-out.** A paused add-on can report, and a draft
   in a paused campaign — or in one at its cap or inside its gap — can be reported sent or failed.
   The stops sit on the hand-out alone.
-- **A campaign's limits are not readable through `soc`.** No command prints `campaigns.daily_cap` or
-  `campaigns.min_gap_min`, and `soc pace` reports the whole queue's figures or one add-on's, never a
-  campaign's. An add-on handed fewer rows than it expected cannot learn from `soc` why: a paused
-  campaign, one at its cap and one inside its gap all answer the same way, a shorter array at exit 0,
-  and `soc show <id>` reads a draft, not its campaign.
+- **A campaign's figures are not readable through `soc`.** `soc campaigns` prints a campaign's
+  status and its limits — `campaigns.daily_cap`, `campaigns.min_gap_min` — but no command prints how
+  much that campaign has sent or how recently, and `soc pace` reports the whole queue's figures or
+  one add-on's, never a campaign's. An add-on handed fewer rows than it expected therefore cannot
+  tell a campaign at its cap from one inside its gap: both answer the same way, a shorter array at
+  exit 0, and `soc show <id>` reads a draft, not its campaign.
 - **Only `soc inbound` is retry-safe.** A retried `soc sent` or `soc failed` exits 3.
 - **An unknown id is not an error** on `soc sent` and `soc failed`: exit 0, `no such draft`.
 - **The hand-out is not a lease.** Nothing is reserved between two calls.
