@@ -16,6 +16,11 @@ headline and the message count for 'People', the headline and the pain for
 'Leads'. 'Sent' is `LedgerAdmin` and 'Waiting on you' is the approval queue at
 `/queue/`.
 
+'People' carries one thing no Node pane does, because none could answer it:
+whose turn it is with a person. A person who replied and was never answered
+looked identical there to one we messaged who has not replied
+(`PeopleAdmin.turn` and `WhoseTurnFilter`).
+
 They also carry that screen's *click-through* (`_link`). The parity reference
 puts six anchors in front of the operator, and five of them belong to tables
 this admin owns: the person's profile in 'People' and 'Leads', the question's
@@ -45,6 +50,7 @@ from django.contrib.admin.utils import display_for_value
 from django.db.models import (
     Count,
     DateTimeField,
+    Exists,
     F,
     IntegerField,
     Max,
@@ -56,6 +62,7 @@ from django.db.models import (
 from django.db.models.functions import Coalesce, Now
 from django.utils.html import format_html, format_html_join
 
+from . import queue
 from .links import web_href
 from .models import Addons, Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions
 
@@ -360,6 +367,80 @@ class FrozenPrimaryKeyAdmin(admin.ModelAdmin):
         return readonly + (pk.name,)
 
 
+class WhoseTurnFilter(admin.SimpleListFilter):
+    """Whose move it is with a person — the 'turn' column, as a sidebar filter.
+
+    Four choices, one per state the column shows, and each choice selects
+    exactly the rows the column labels that way. Both read the two annotations
+    `PeopleAdmin.get_queryset` adds — `last_direction` and `has_open_draft` —
+    so the cell and the filter selecting it cannot disagree: there is one
+    definition of "whose turn", not a SQL one and a Python one.
+
+      * **needs a reply** — their message is the latest and no open draft of
+        ours is addressed to them: nothing is in the pipeline, and this is the
+        operator's worklist.
+      * **reply being written** — their message is the latest and an open
+        draft exists: the work is on its way and sits in `/queue/`.
+      * **waiting on them** — our message is the latest.
+      * **no messages yet** — no message in either direction, whatever drafts
+        may be queued for them: a draft is not a message.
+
+    "Open draft" is `queue.OPEN_STATUSES` (`waiting`, `approved`) and nothing
+    else — deliberately, not by omission. The approval queue is the operator's
+    view of what can be acted on, and this column is the same view: a draft
+    still in `draft` status is the agent composing it, is not on `/queue/`,
+    and can be neither approved nor skipped from there, so counting it would
+    mark a person "reply being written" while the queue holds nothing for
+    them. `soc add --status draft` mints exactly such a row
+    (`test/soc-add-status-guard.test.mjs`), and it stays out until the agent
+    hands it over. The constant is imported rather than re-spelled so this
+    definition and the queue's cannot drift apart.
+
+    ⚠️ "Latest" is a DISPLAY order, not a clock. `interactions.ts` is free text
+    — `soc` writes `YYYY-MM-DD HH:MM`, and older rows may carry a leading `~`
+    for an approximate stamp — so `-ts` is a text sort under the database's
+    collation, where (measured on this project's `C.UTF-8`) an approximate
+    stamp sorts after every plain one and so reads as the most recent. The
+    same order, with the same limit, as `PeopleAdmin.history` and
+    `InteractionsAdmin.ordering`; `views._prior_contact`'s docstring carries
+    the measurement. The column is deliberately NOT casting `ts` to
+    `timestamptz` to sort by a real instant: the column holds a UTC-naive
+    stamp, so a cast reads it in the SERVER's timezone and one stamp becomes
+    two different instants under two server settings — the trap `schema.sql`
+    documents on the add-on limits, which is why those read `drafts.sent_at`.
+
+    An unknown value — a stale bookmark, a hand-edited URL, `?turn=mine` —
+    narrows nothing and the changelist still renders with every row. The
+    parameter is claimed whatever its value, which is what keeps it out of
+    Django's `DisallowedModelAdminLookup` (its answer to a parameter no filter
+    owns is a redirect, not a page), and no choice reads as selected; `?turn=`
+    (empty) is the same case.
+    """
+
+    title = 'whose turn'
+    parameter_name = 'turn'
+
+    def lookups(self, request, model_admin):
+        return (
+            ('me', 'needs a reply'),
+            ('writing', 'reply being written'),
+            ('them', 'waiting on them'),
+            ('none', 'no messages yet'),
+        )
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value == 'me':
+            return queryset.filter(last_direction='in', has_open_draft=False)
+        if value == 'writing':
+            return queryset.filter(last_direction='in', has_open_draft=True)
+        if value == 'them':
+            return queryset.filter(last_direction='out')
+        if value == 'none':
+            return queryset.filter(last_direction__isnull=True)
+        return queryset
+
+
 @admin.register(People)
 class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     list_display = (
@@ -370,11 +451,15 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'headline_preview',
         'segment',
         'status',
+        'turn',
         'interaction_count',
         'first_seen',
         'created_at',
     )
-    list_filter = ('network', 'status', 'segment')
+    # 'whose turn' first: "who is waiting on me" is the question the outreach
+    # ledger exists to answer, and one click on it is worth more than the three
+    # descriptive filters beside it. `WhoseTurnFilter` carries the states.
+    list_filter = (WhoseTurnFilter, 'network', 'status', 'segment')
     # `profile` is here as well as in the listing: an operator who has the
     # LinkedIn URL and wants the person behind it had no way to search for it.
     search_fields = ('id', 'name', 'headline', 'relevance', 'profile')
@@ -477,18 +562,37 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         )
 
     def get_queryset(self, request):
-        """Annotate the message count the 'People' pane shows as `n`.
+        """Annotate what the changelist reads per person: the message count,
+        whose turn it is, and whether an open draft is addressed to them.
 
         `interactions.person` carries no foreign key in `schema.sql` (plain
-        `text`), so there is no reverse relation to aggregate: this is the
-        correlated subquery `web/server.mjs` writes by hand, and `Coalesce`
-        keeps a person nobody has written to at 0 rather than NULL.
+        `text`), so there is no reverse relation to aggregate and none to join:
+        the count is the correlated subquery `web/server.mjs` writes by hand,
+        and the latest direction is a second one over the same rows. `Coalesce`
+        keeps a person nobody has written to at 0 rather than NULL — while the
+        direction stays NULL for them, because "no messages yet" is a state the
+        column names and not a value to invent.
+
+        `has_open_draft` is an `Exists` over `drafts.target_person`, which IS a
+        real foreign key. Its status set is `queue.OPEN_STATUSES`, the queue's
+        own definition of "open", imported rather than re-spelled so the two
+        surfaces cannot drift; `WhoseTurnFilter`'s docstring carries why `draft`
+        is excluded, and the same reason applies to the cell that reads it.
+
+        All three ride the main query, so none of them costs a statement per
+        row — measured at five people and at sixty in
+        `tests/test_admin_whose_turn.py`.
         """
         counted = (
             Interactions.objects.filter(person=OuterRef('pk'))
             .values('person')
             .annotate(n=Count('*'))
             .values('n')
+        )
+        latest = (
+            Interactions.objects.filter(person=OuterRef('pk'))
+            .order_by('-ts', '-id')
+            .values('direction')[:1]
         )
         return (
             super()
@@ -498,7 +602,17 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
                     Subquery(counted, output_field=IntegerField()),
                     0,
                     output_field=IntegerField(),
-                )
+                ),
+                # `-ts` is the order every surface that reads this person's
+                # messages already uses, and `-id` only breaks a tie between
+                # two rows that carry the same free-text stamp. The limit on
+                # reading it as a clock is `WhoseTurnFilter`'s docstring.
+                last_direction=Subquery(latest, output_field=TextField()),
+                has_open_draft=Exists(
+                    Drafts.objects.filter(
+                        target_person=OuterRef('pk'), status__in=queue.OPEN_STATUSES
+                    )
+                ),
             )
         )
 
@@ -519,6 +633,38 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     @admin.display(description='messages', ordering='interaction_total')
     def interaction_count(self, obj):
         return obj.interaction_total
+
+    @admin.display(description='turn', ordering='last_direction')
+    def turn(self, obj):
+        """Whose move it is with this person, read off the row's two annotations.
+
+        Four states, and the admin's empty marker is none of them: "no messages
+        yet" is a measured state of a person nobody has written to, not a
+        missing value, so it gets its own words rather than `-`.
+
+          * **needs a reply** — their message is the latest and no open draft
+            of ours is addressed to them: nothing is in the pipeline, and this
+            is the operator's worklist.
+          * **reply being written** — their message is the latest and an open
+            draft exists: the work is on its way and sits in `/queue/`.
+          * **waiting on them** — our message is the latest.
+          * **no messages yet** — no message in either direction.
+
+        "Open" is `queue.OPEN_STATUSES` and "latest" is the `-ts` display order;
+        both, and the reason each is what it is, are `WhoseTurnFilter`'s
+        docstring — the filter selects on the same two annotations, so a
+        choice and the cell it selects read one definition.
+
+        `interactions.direction` is CHECK-constrained to `out`/`in`, so the
+        final branch is the `out` one. `ordering` is the `last_direction`
+        annotation: sorting groups the two reply states together (both are
+        `in`), then our own messages, then the people with none.
+        """
+        if obj.last_direction is None:
+            return 'no messages yet'
+        if obj.last_direction == 'in':
+            return 'reply being written' if obj.has_open_draft else 'needs a reply'
+        return 'waiting on them'
 
 
 @admin.register(Campaigns)
