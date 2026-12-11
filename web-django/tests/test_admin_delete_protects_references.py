@@ -19,13 +19,13 @@ refuse *before* touching the database and name the protecting rows.
 
 Two halves, the convention of the sibling modules:
 
-  1. metadata, no database — a census of every foreign key on the eight models,
+  1. metadata, no database — a census of every foreign key on the nine models,
      with the set pinned *whole*: a future `inspectdb` re-run that re-introduces
-     a `DO_NOTHING` key, or drops one of these nine, fails here. ⚠️
+     a `DO_NOTHING` key, or drops one of these ten, fails here. ⚠️
      `Leads.person` is a `OneToOneField`, so a census filtering with
      `type(field) is models.ForeignKey` would silently miss it — and it is the
-     one key whose column is `NOT NULL` (`person text NOT NULL REFERENCES
-     people(id)`), the one for which no `SET_NULL` alternative exists at all;
+     one of the two keys whose column is `NOT NULL` (`person text NOT NULL REFERENCES
+     people(id)`), for which no `SET_NULL` alternative exists at all;
      the census asserts that declared type too, so the trap stays named.
   2. rendered writes, against a scratch database built from `schema.sql` by
      `tests/_db.py` — every acceptance arm as a **triple**: the status code, the
@@ -85,8 +85,8 @@ OPERATOR = 'delete-tests-operator'
 # row they protect is an add-on, and `AddonsAdmin` is view-only, so its delete
 # is refused before `PROTECT` is ever consulted.)
 # `Leads.person` is the `OneToOneField` (schema.sql carries the unique index
-# `leads_person_uniq` over `leads(person)`), and the only `NOT NULL` column of
-# the nine.
+# `leads_person_uniq` over `leads(person)`), and with `Templates.campaign` one of
+# the two `NOT NULL` columns of the ten.
 FOREIGN_KEYS = {
     'Drafts.target_person': {'target': 'People', 'class': 'ForeignKey', 'null': True},
     # `drafts.campaign_id bigint REFERENCES campaigns(id)`, nullable and with
@@ -103,6 +103,10 @@ FOREIGN_KEYS = {
     'Questions.asker': {'target': 'People', 'class': 'ForeignKey', 'null': True},
     'Questions.source': {'target': 'Interactions', 'class': 'ForeignKey', 'null': True},
     'Leads.person': {'target': 'People', 'class': 'OneToOneField', 'null': False},
+    # `templates.campaign_id bigint NOT NULL REFERENCES campaigns(id)`: the one
+    # NOT NULL key to a campaign. Deleting a campaign that still has templates
+    # is refused by the database; `PROTECT` makes the admin refuse it too.
+    'Templates.campaign': {'target': 'Campaigns', 'class': 'ForeignKey', 'null': False},
 }
 
 # --- fixture ---------------------------------------------------------------
@@ -129,11 +133,11 @@ import django
 django.setup()
 from django.db import models
 from social.models import (
-    Addons, Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions,
+    Addons, Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions, Templates,
 )
 
 # Every model of the app, so a new foreign key anywhere shows up in the census.
-MODELS = (People, Campaigns, Addons, Drafts, Interactions, Questions, Ledger, Leads)
+MODELS = (People, Campaigns, Addons, Drafts, Interactions, Questions, Ledger, Leads, Templates)
 
 keys = {}
 for model in MODELS:
@@ -384,6 +388,7 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
                 'Questions.asker': 'asker',
                 'Questions.source': 'source',
                 'Leads.person': 'person',
+                'Templates.campaign': 'campaign_id',
             },
         )
 

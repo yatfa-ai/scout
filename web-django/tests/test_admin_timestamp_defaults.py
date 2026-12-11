@@ -1,9 +1,9 @@
 """The `DEFAULT now()` columns of `schema.sql`, mirrored in the models.
 
-`schema.sql` gives six columns a database-side default — `people.created_at`,
+`schema.sql` gives seven columns a database-side default — `people.created_at`,
 `drafts.created_at`, `campaigns.created_at`, `leads.created_at`, `leads
-.updated_at` and `addons.created_at`, each `timestamptz NOT NULL DEFAULT
-now()`. `inspectdb` cannot see a DB-side default, so the four adopted models
+.updated_at`, `addons.created_at` and `templates.created_at`, each `timestamptz NOT NULL
+DEFAULT now()`. `inspectdb` cannot see a DB-side default, so the four adopted models
 declared theirs as a bare `DateTimeField()`, and a `NOT NULL` field with no
 default is a *required*
 admin form field whose value Django always sends. Two consequences, both of
@@ -75,6 +75,9 @@ DB_DEFAULTED = {
     # is the declaration alone — that the mirror of `DEFAULT now()` is there
     # before any later write surface arrives.
     'Addons': {'created_at': 'db_default'},
+    # The stored message texts: written by hand, on a VIEW-ONLY admin like
+    # `addons`, so again the declaration alone is what this pins.
+    'Templates': {'created_at': 'db_default'},
 }
 
 # The `NOT NULL` time columns `schema.sql` gives no default: operator-supplied by
@@ -118,13 +121,14 @@ CHANGELIST_TIMESTAMPS = {
     'Leads': ['created_at', 'updated_at'],
 }
 
-# The one stamp that is scanned on a DETAIL page instead. `AddonsAdmin` gives
+# The two stamps scanned on a DETAIL page instead. `AddonsAdmin` gives
 # its changelist to the registry's figures rather than to the stamp, so
-# `addons.created_at` is read on the change page — which `editable=False`
+# `addons.created_at` is read on the change page (and `TemplatesAdmin`, view-only
+# the same way, names `templates.created_at` there too) — which `editable=False`
 # empties by default, hence the explicit `readonly_fields`. Pinned here for
 # the same reason as the changelist stamps above: nothing else would notice the
 # column becoming invisible from the whole admin.
-DETAIL_PAGE_TIMESTAMPS = {'Addons': ['created_at']}
+DETAIL_PAGE_TIMESTAMPS = {'Addons': ['created_at'], 'Templates': ['created_at']}
 
 # --- fixture ---------------------------------------------------------------
 
@@ -158,7 +162,7 @@ from django.contrib import admin
 from django.db.models import NOT_PROVIDED
 from django.db.models.functions import Now
 from social.models import (
-    Addons, Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions,
+    Addons, Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions, Templates,
 )
 
 
@@ -210,7 +214,7 @@ def read(model):
 print(json.dumps({
     m.__name__: read(m)
     for m in (
-        People, Drafts, Campaigns, Leads, Interactions, Questions, Ledger, Addons,
+        People, Drafts, Campaigns, Leads, Interactions, Questions, Ledger, Addons, Templates,
     )
 }))
 """
@@ -475,8 +479,8 @@ class ModelDeclarationTest(unittest.TestCase):
                 with self.subTest(model=model, column=column):
                     self.assertIn(column, self.admins[model]['list_display'])
 
-    def test_the_addons_stamp_is_read_on_its_detail_page_instead(self):
-        # The exception the constant names: `addons.created_at` is in no
+    def test_the_view_only_panes_stamp_is_read_on_its_detail_page_instead(self):
+        # The exception the constant names: `addons.created_at` and `templates.created_at` are in no
         # changelist, so without `readonly_fields` it would be visible nowhere
         # in the admin — a column the model declares and no surface reads.
         for model, columns in DETAIL_PAGE_TIMESTAMPS.items():

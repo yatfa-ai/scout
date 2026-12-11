@@ -35,6 +35,9 @@ EXPECTED_TABLES = {
     # `drafts` are modelled; `ledger.addon` stays unmodelled, by the decision
     # that added the model.
     'Addons': 'addons',
+    # The stored message texts, one per campaign and name; storage only, and
+    # `TemplatesAdmin` is view-only.
+    'Templates': 'templates',
 }
 
 
@@ -50,7 +53,7 @@ class ModelsAreUnmanagedTest(unittest.TestCase):
         managed = [name for name, meta in self.models.items() if meta['managed']]
         self.assertEqual(managed, [], f'managed models would let migrate alter social: {managed}')
 
-    def test_the_eight_existing_tables_are_mapped(self):
+    def test_the_nine_existing_tables_are_mapped(self):
         self.assertEqual(
             {name: meta['table'] for name, meta in self.models.items()},
             EXPECTED_TABLES,

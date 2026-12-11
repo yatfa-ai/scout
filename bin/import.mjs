@@ -1,4 +1,4 @@
-// Restore from JSONL backups (addons, people, campaigns, drafts, interactions, questions, ledger, leads) written by `soc export`,
+// Restore from JSONL backups (addons, people, campaigns, templates, drafts, interactions, questions, ledger, leads) written by `soc export`,
 // or load records an operator wrote themselves in the same shape (README: "Importing your own records").
 // Reads SCOUT_DATA_DIR (default ./data) or --dir <path>. Safe to re-run: existing rows are kept.
 import fs from 'node:fs';
@@ -91,6 +91,24 @@ try {
     }
   }
   await cli.query(`select setval(pg_get_serial_sequence('campaigns','id'), max(id)) from campaigns having max(id) is not null`);
+
+  // templates after campaigns: templates.campaign_id points at them. Ids are kept and the sequence
+  // moves past them, like the campaigns leg. Every column rides in this explicit list because `soc
+  // export` is `select *`: a column left out here is dropped on restore with exit 0 -- `status` and
+  // `approved_at` included, so a template restores in the review state the dump recorded and not
+  // silently back at the column default. `created_at` is the dump's own, not the column default.
+  // Templates have no operator-written shape (README: "Importing your own records" covers people,
+  // campaigns and drafts only), so a row without an id is refused rather than guessed at.
+  // `on conflict do nothing` (the id key and the (campaign, name) key alike) keeps the restore
+  // re-runnable and keeps a template already in this database exactly as the operator has it.
+  for (const { line, row: r } of readLines('templates')) {
+    if (r.id == null) throw new Error(`templates.jsonl line ${line}: a template needs its id (templates are restored from a \`soc export\` dump, not written by hand)`);
+    await cli.query(
+      `insert into templates (id,campaign_id,name,network,kind,body,status,approved_at,created_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict do nothing`,
+      [r.id, r.campaign_id, r.name, r.network, r.kind, r.body, r.status, r.approved_at ?? null, r.created_at]);
+  }
+  await cli.query(`select setval(pg_get_serial_sequence('templates','id'), max(id)) from templates having max(id) is not null`);
 
   // drafts before interactions: interactions.draft_id points at them, and drafts.fail_addon points
   // at addons (the first leg above). Ids are kept, the sequence moves past them. `fail_addon` is
@@ -209,7 +227,8 @@ try {
   const c = await q(`select (select count(*) from people) p, (select count(*) from interactions) i,
                             (select count(*) from questions) qn, (select count(*) from ledger) l,
                             (select count(*) from drafts) d, (select count(*) from leads) ld,
-                            (select count(*) from campaigns) c, (select count(*) from addons) a`);
+                            (select count(*) from campaigns) c, (select count(*) from addons) a,
+                            (select count(*) from templates) t`);
   console.log('imported:', JSON.stringify(c[0]));
   if (skippedDuplicates > 0) {
     console.log(`skipped ${skippedDuplicates} duplicate draft${skippedDuplicates === 1 ? '' : 's'} without an id `

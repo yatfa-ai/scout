@@ -53,7 +53,7 @@ first as its own positive control.
 
 `NoQueryPerRowTest` sits in that second half, but its claim is about COST
 rather than content: a changelist must not grow a query with its page. It
-covers seven of the eight changelists this admin owns — the five that resolve
+covers seven of the nine changelists this admin owns — the five that resolve
 something per row, through the two annotated values (the interaction's
 resolved person name, the person's message count) and the six
 `list_select_related` foreign-key hops (`interactions.draft` and the campaign
@@ -82,7 +82,10 @@ report was filed by, in the cell and in the sidebar.
 The eighth, the add-on registry, is measured in `tests/test_admin_addons.py`
 instead: its rows carry no foreign key for this module's bulk insert to
 populate, and what must not grow with its page is the six figures it counts,
-so that module's own cost guard seeds the reports those figures read.
+so that module's own cost guard seeds the reports those figures read. The
+ninth, the template list, is measured in `tests/test_admin_templates.py`: its
+one foreign key (`templates.campaign_id`) is what `list_select_related` loads,
+and that module's cost guard seeds its own rows.
 """
 
 import json
@@ -1757,9 +1760,9 @@ class DraftsStayViewOnlyTest(ChangelistTestCase):
 class ScratchSchemaTest(ChangelistTestCase):
     """Positive control: the harness really did build and seed the schema."""
 
-    def test_schema_sql_loaded_all_eight_tables(self):
+    def test_schema_sql_loaded_all_nine_tables(self):
         for table in ('people', 'campaigns', 'drafts', 'interactions', 'questions', 'ledger',
-                      'leads', 'addons'):
+                      'leads', 'addons', 'templates'):
             with self.subTest(table=table):
                 self.assertIn(table, database.tables())
 
