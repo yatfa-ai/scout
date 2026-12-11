@@ -1,0 +1,12 @@
+{
+  "from": "Scout <scout@example.org>",
+  "to": ["alice@example.net"],
+  "subject": "Hello from Scout",
+  "body_text": "Hi Alice,\n\nA short note.\n",
+  "body_html": "<p>Hi Alice,</p><p>A short note.</p>",
+  "signature_text": "Scout\nexample.org",
+  "signature_html": "<p>Scout<br>example.org</p>",
+  "attachments": ["mail/examples/notes.txt"],
+  "in_reply_to": "<earlier@example.net>",
+  "references": "<earlier@example.net>"
+}

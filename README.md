@@ -69,6 +69,20 @@ database, and neither do the usage checks of the `lead` CLI, the `soc revise` he
 guard and the `soc add` row checks need a real Postgres: set `TEST_DATABASE_URL` (they create and
 drop a scratch database) — without one those tests are skipped.
 
+The email package in `mail/` (Python stdlib only, no database) has its own tests, run from the
+repository root and separate from `npm test` and the Django suite:
+
+```sh
+python3 -m unittest discover -s mail/tests -t mail
+```
+
+## mail
+
+`mail/` holds `scout_mail`, the first slice of the email channel: a Python-stdlib-only package that
+builds an RFC 5322 message, renders it in a dry run that never opens a socket, and holds an SMTP
+transport (a library function, tested against a fake server; there is no send command). It sits
+outside `web-django/` on purpose and the Django app never imports it; see `mail/README.md`.
+
 ## web-django
 
 The Django 5 rebuild (v2) lives in `web-django/` and adopts this same `social` database: every
