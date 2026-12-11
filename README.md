@@ -102,7 +102,9 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   there too, view-only as well: its pause and limit levers stay with `soc addon`. It is the one
   surface that shows the full reason an add-on gave for a failed send, and that gathers what it
   has reported back — its failure count and last failure, and the replies it filed — beside its
-  sends in the last 24 hours and its last send. `templates` is listed there too, view-only: it shows
+  sends in the last 24 hours and its last send. The failure and reply counts link, when above
+  zero, to the drafts and the incoming interactions behind them; the 24-hour send count does not,
+  because the interactions list has no such window. `templates` is listed there too, view-only: it shows
   each stored message text with its campaign, network, kind and status, and has no approve
   button — see *Templates* below. The seven columns `schema.sql` gives a `DEFAULT now()` —
   `created_at` on `people`,
