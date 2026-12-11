@@ -665,6 +665,21 @@ class EmptySubmissionCensusTest(unittest.TestCase):
             'premise: `stats` is a JSONField, which is why the attribute lies about it',
         )
 
+    def test_people_attributes_cleans_an_empty_box_to_an_empty_object(self):
+        # Control, the opposite of `ALREADY_NULL`. `people.attributes` is NOT NULL
+        # (default `{}`), so the stock `forms.JSONField` answer to an empty box,
+        # None, would be a database error on save; the column's own "no value"
+        # state is the empty object, and it is not a nullable `TextField` either, so
+        # it is in no census above.
+        for form in ('add', 'change'):
+            with self.subTest(form=form):
+                self.assertEqual(self.admins['People'][form]['attributes'], 'other: {}')
+        self.assertEqual(
+            self.admins['People']['column_types']['attributes'],
+            ['JSONField', False],
+            'premise: `attributes` is a NOT NULL JSONField',
+        )
+
     def test_the_required_columns_stay_required(self):
         # Control. A non-null column's only "no value" state is `''`, so
         # nothing here may start accepting an empty submission.

@@ -149,6 +149,54 @@ function placeholderProblem(body) {
   return stray ? stray[0] : null;
 }
 
+// PER-TARGET ATTRIBUTES (schema.sql, `people.attributes`): the flags `soc person` reads them from.
+// Returns `{ set, unset }`: the string-valued object to merge and the keys to remove. Keys follow
+// the template placeholder syntax -- the same `[a-z][a-z0-9_]*` -- and values are strings; the first
+// token that breaks either rule is a usage refusal (exit 2) on stderr naming it as the operator
+// typed it, and it runs before the first query, so a refusal writes nothing.
+const ATTRIBUTE_KEY = /^[a-z][a-z0-9_]*$/;
+function attributeFlags() {
+  const refuse = msg => { console.error(msg); process.exit(2); };
+  const keyOrRefuse = (key, token) => {
+    if (!ATTRIBUTE_KEY.test(key)) refuse(`attribute key "${key}" in ${token}: a key is [a-z][a-z0-9_]*`);
+    return key;
+  };
+  // Every occurrence of a repeatable flag, value included. A flag with no value after it is
+  // refused here (lib/cli.mjs#makeFlag would hand back undefined and the flag would vanish).
+  const all = name => {
+    const values = [];
+    rest.forEach((tok, i) => {
+      if (tok !== '--' + name) return;
+      if (i + 1 >= rest.length) refuse(`--${name} needs a value`);
+      values.push(rest[i + 1]);
+    });
+    return values;
+  };
+  const set = Object.create(null);
+  if (rest.includes('--attrs')) {
+    const raw = all('attrs')[0];
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { refuse(`--attrs is not valid JSON: ${raw}`); }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      refuse(`--attrs must be a JSON object of string values, e.g. '{"first_name":"Ann"}': ${raw}`);
+    }
+    for (const [k, v] of Object.entries(parsed)) {
+      keyOrRefuse(k, '--attrs');
+      if (typeof v !== 'string') refuse(`attribute "${k}" in --attrs: the value must be a string, got ${JSON.stringify(v)}`);
+      set[k] = v;
+    }
+  }
+  for (const token of all('attr')) {
+    const eq = token.indexOf('=');
+    if (eq < 0) refuse(`--attr "${token}": expected key=value`);
+    set[keyOrRefuse(token.slice(0, eq), `--attr "${token}"`)] = token.slice(eq + 1);
+  }
+  const unset = [...new Set(all('unset').map(k => keyOrRefuse(k, `--unset "${k}"`)))];
+  const clash = unset.find(k => Object.hasOwn(set, k));
+  if (clash) refuse(`attribute "${clash}" is both set and --unset in one call`);
+  return { set: { ...set }, unset };
+}
+
 // The template vocabularies are `drafts`' own (schema.sql): the same networks, the same six kinds.
 const TEMPLATE_NETWORKS = ['linkedin', 'x', 'reddit'];
 const TEMPLATE_KINDS = ['post', 'comment', 'reply', 'thread', 'connect', 'dm'];
@@ -887,14 +935,35 @@ const commands = {
     out({ id });
   },
 
-  // soc person --id x --name ... --network ...
+  // soc person --id x --name ... --network ... [--status s] [--relevance r] [--attr key=value]... [--attrs '{"key":"value"}'] [--unset key]...
   // upsert: for an existing person only --status (always; without it the status resets to "watching") and --relevance (only if given); --name and the other fields are left unchanged
+  //
+  // PER-TARGET ATTRIBUTES (`people.attributes`, schema.sql): storage only -- nothing renders,
+  // approves or sends from them. `--attr key=value` (repeatable, split at the FIRST `=`, so a value
+  // may contain one) and `--attrs '<json object>'` both set string values; when both name a key,
+  // `--attr` wins. Keys follow the template placeholder syntax `[a-z][a-z0-9_]*` and values must be
+  // strings. Everything is validated before the first query: a bad token is a usage refusal (exit
+  // 2) naming it, and nothing is written.
+  //   * MERGE, never replace: supplied keys are laid over the stored object (`attributes || $n`),
+  //     so an earlier key survives a later call that does not name it.
+  //   * CLEARING a key: `--unset key` (repeatable) removes it. An empty value (`--attr topic=`) is
+  //     a stored empty string, NOT a removal. A key both set and unset in one call is refused.
+  //   * When attributes are supplied (or unset) WITHOUT --status, an EXISTING person's status is
+  //     left untouched -- the status reset above is the behaviour of a bare `soc person` only, which
+  //     stays byte for byte what it was. A NEW person is still created as "watching".
   async person() {
-    await q(`insert into people (id, name, network, profile, headline, followers, segment, relevance, first_seen, status)
-             values ($1,$2,$3,$4,$5,$6,$7,$8, current_date, $9)
-             on conflict (id) do update set status = excluded.status, relevance = coalesce(excluded.relevance, people.relevance)`,
+    const { set, unset } = attributeFlags();
+    const attrsGiven = Object.keys(set).length > 0 || unset.length > 0;
+    const statusGiven = rest.includes('--status');
+    await q(`insert into people (id, name, network, profile, headline, followers, segment, relevance, first_seen, status, attributes)
+             values ($1,$2,$3,$4,$5,$6,$7,$8, current_date, $9, $10::jsonb)
+             on conflict (id) do update set
+               status = case when $11::boolean or not $12::boolean then excluded.status else people.status end,
+               relevance = coalesce(excluded.relevance, people.relevance),
+               attributes = (people.attributes - $13::text[]) || $10::jsonb`,
       [need(flag('id'), '--id'), need(flag('name'), '--name'), need(flag('network'), '--network'), flag('profile'),
-       flag('headline'), flag('followers'), flag('segment'), flag('relevance'), flag('status', 'watching')]);
+       flag('headline'), flag('followers'), flag('segment'), flag('relevance'), flag('status', 'watching'),
+       JSON.stringify(set), statusGiven, attrsGiven, unset]);
     out('ok');
   },
 
@@ -948,7 +1017,7 @@ const commands = {
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)
   inbound --network --text [--id --person --url --reply-to --kind --ts --note --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
-  person --id --name --network [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching"
+  person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes are given, which leave the status alone. Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);
   },
 };

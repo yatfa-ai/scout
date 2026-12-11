@@ -188,7 +188,7 @@ record rolls back everything and exits 1.
 
 | File | Required | Optional keys, and what an absent one becomes |
 |------|----------|-----------------------------------------------|
-| `people.jsonl` | `id`, `name`, `network` | `status` → `watching`; `profile`, `headline`, `followers`, `segment`, `relevance`, `first_seen` → NULL |
+| `people.jsonl` | `id`, `name`, `network` | `status` → `watching`; `attributes` → `{}` (a JSON object of string values, see *Templates*); `profile`, `headline`, `followers`, `segment`, `relevance`, `first_seen` → NULL |
 | `campaigns.jsonl` | `name` | `id` — carry it only for a dump's own campaign. Without it the campaign is keyed by its name, and a re-run keeps the one already in the database. `purpose`, `daily_cap`, `min_gap_min` → NULL; `status` → `active`; `created_at` → now |
 | `drafts.jsonl` | `network`, `kind`, `body` | `id` — see below. `campaign` — the campaign **name**, resolved to `campaign_id`: the campaigns file is read first, so the name may be one you import in the same run or one already in the database. `status` → `waiting`; `created_at` → now; every other column → NULL |
 
@@ -241,6 +241,25 @@ command, no queue button, no admin page — moves a template to `approved`; appr
 approving one `drafts` row at a time in the queue. Approving a template and rendering drafts from
 it are later steps. Templates are not part of the "Importing your own records" shapes below: only
 a `soc export` dump restores them.
+
+**Per-target values** — the `Hi {{first_name}}` a template leaves open — live in `people.attributes`,
+a JSON object of string values on each person (`{}` when there are none). Keys follow the
+placeholder syntax `[a-z][a-z0-9_]*`. **Nothing reads them yet**: no template is filled in from
+them and no draft is created, so "one text, one approval" is unchanged.
+
+```sh
+node bin/soc.mjs person --id ann --name Ann --network linkedin --attr first_name=Ann --attr topic=approvals
+node bin/soc.mjs person --id ann --name Ann --network linkedin --attrs '{"company":"Acme"}'   # a JSON object of strings
+node bin/soc.mjs person --id ann --name Ann --network linkedin --unset topic                  # remove a key
+```
+
+Supplied attributes **merge** over the stored ones (an earlier key survives a later call that does
+not name it); `--attr topic=` stores an empty string, and `--unset topic` is how a key is cleared. A
+bad key, a non-string value, malformed `--attrs` or a key both set and unset is refused (exit 2)
+naming the token, before anything is written. Giving attributes without `--status` leaves an existing
+person's status alone; a bare `soc person` still resets it to `watching`, as before. They are exported
+and restored with everything else (an old dump, or a record you wrote yourself without the key,
+restores as `{}`), and the Django admin shows them on a person's page as a JSON box.
 
 ## Lead funnel
 

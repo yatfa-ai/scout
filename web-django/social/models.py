@@ -116,6 +116,12 @@ class People(models.Model):
     relevance = models.TextField(blank=True, null=True, verbose_name='relevance')
     first_seen = models.DateField(blank=True, null=True, verbose_name='first seen')
     status = models.TextField(default='watching', verbose_name='status')
+    # Per-target values (`first_name`, `topic`, ...): a JSON object of string values,
+    # `{}` when there are none (NOT NULL in `schema.sql`, hence no `null=True`).
+    # Storage only -- nothing reads it to render, approve or send a draft. Keys follow
+    # the template placeholder syntax `[a-z][a-z0-9_]*` and values are strings;
+    # `soc person --attr` and the admin form (`social.admin.AttributesField`) check it.
+    attributes = models.JSONField(default=dict, blank=True, verbose_name='attributes')
     created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
 
     class Meta:
