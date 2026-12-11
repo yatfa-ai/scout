@@ -765,6 +765,8 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         'draft_count',
         'awaiting_decision_count',
         'sent_count',
+        'people_contacted',
+        'people_replied',
         'daily_cap',
         'min_gap_min',
         'sent_24h',
@@ -821,6 +823,21 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
                     ),
                 ),
                 last_sent_at=Max('drafts__sent_at', filter=Q(drafts__status='sent')),
+                contacted_total=Count(
+                    'drafts__target_person',
+                    distinct=True,
+                    filter=Q(drafts__status='sent'),
+                ),
+                replied_total=Count(
+                    'drafts__target_person',
+                    distinct=True,
+                    filter=Q(
+                        drafts__status='sent',
+                        drafts__target_person__in=Interactions.objects.filter(
+                            direction='in'
+                        ).values('person'),
+                    ),
+                ),
             )
         )
 
@@ -852,6 +869,32 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         `ledger`, neither of which carries a campaign of its own.
         """
         return obj.sent_total
+
+    @admin.display(description='people contacted', ordering='contacted_total')
+    def people_contacted(self, obj):
+        """Distinct people addressed by a SENT draft of this campaign.
+
+        Counted by person, not by message: five sent drafts to one person read
+        1. A person contacted in two campaigns counts in both, and a draft
+        with no `target_person` counts for nobody. Zero reads `0`, not the
+        empty marker.
+        """
+        return obj.contacted_total
+
+    @admin.display(description='people replied', ordering='replied_total')
+    def people_replied(self, obj):
+        """Contacted people (see `people_contacted`) with an inbound interaction.
+
+        ⚠️ Attributed by PERSON, not by thread: `soc inbound` writes
+        `direction='in'` rows without a `draft_id` (`--reply-to` is optional),
+        so a reply cannot be tied to a campaign's draft. Any inbound
+        interaction whose `person` is a contacted person counts, whichever
+        campaign it answers, and one that predates our first message still
+        counts, because `interactions.ts` is free text and is not compared.
+        An inbound row with no person matches nobody. A person who is in two
+        campaigns and replied once reads 1 in each.
+        """
+        return obj.replied_total
 
     @admin.display(description='sent, last 24h', ordering='sent_24h_total')
     def sent_24h(self, obj):

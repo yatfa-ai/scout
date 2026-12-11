@@ -10,7 +10,7 @@ whole of the campaign ops surface (knowledge scout-3 decision 3), and the
 question the spine exists to answer — "which campaign is this draft part of?" —
 is answered on the drafts changelist.
 
-Seven claims, each the behaviour rather than a configuration tuple:
+Eight claims, each the behaviour rather than a configuration tuple:
 
   1. the campaigns changelist renders a campaign's own columns, and its
      `status` filter narrows to one lifecycle state — the operator's way to
@@ -44,7 +44,12 @@ Seven claims, each the behaviour rather than a configuration tuple:
      draft's stamp, or the empty marker for a campaign that never sent; and
      the whole set costs no query per campaign — the same one-join claim as
      the progress figures, re-measured because these two ride a filtered
-     aggregate.
+     aggregate;
+  8. each row states how many distinct PEOPLE its sent drafts addressed and how
+     many of them have an inbound interaction — attributed by person, because
+     an inbound row names no draft — counted once per person however many
+     drafts and replies there are, never for a draft that has not gone out,
+     and at a cost that does not grow with the page.
 
 Claim 4 is asserted here on the rendered form, and `campaigns.purpose` is also
 in the whole-set census of `tests/test_admin_empty_text_is_null.py`, which is
@@ -100,6 +105,8 @@ CAMPAIGNS_LISTING = {
         'draft_count',
         'awaiting_decision_count',
         'sent_count',
+        'people_contacted',
+        'people_replied',
         'daily_cap',
         'min_gap_min',
         'sent_24h',
@@ -199,6 +206,14 @@ print(json.dumps({
     'last_sent': {
         'description': getattr(model_admin.last_sent, 'short_description', None),
         'ordering': getattr(model_admin.last_sent, 'admin_order_field', None),
+    },
+    'people_contacted': {
+        'description': getattr(model_admin.people_contacted, 'short_description', None),
+        'ordering': getattr(model_admin.people_contacted, 'admin_order_field', None),
+    },
+    'people_replied': {
+        'description': getattr(model_admin.people_replied, 'short_description', None),
+        'ordering': getattr(model_admin.people_replied, 'admin_order_field', None),
     },
 }))
 """
@@ -571,6 +586,17 @@ class CampaignsAdminIsRegisteredTest(unittest.TestCase):
                     ordering,
                     f'{column} must sort by its own annotation',
                 )
+
+    def test_the_reply_figures_carry_headers_and_sort_by_their_own_annotations(self):
+        # Sorting 'people replied' by `contacted_total` would order campaigns by
+        # how many people they wrote to, not by how many answered.
+        for column, label, ordering in (
+            ('people_contacted', 'people contacted', 'contacted_total'),
+            ('people_replied', 'people replied', 'replied_total'),
+        ):
+            with self.subTest(column=column):
+                self.assertEqual(self.admin[column]['description'], label)
+                self.assertEqual(self.admin[column]['ordering'], ordering)
 
     def test_it_inherits_the_empty_text_guard_and_not_the_frozen_key_one(self):
         # `purpose` is nullable, so an emptied textarea must store NULL; the
@@ -1063,6 +1089,218 @@ class CampaignSendingColumnsTest(CampaignChangelistTestCase):
     def _remove_campaigns(self, campaign_ids):
         database.sql('delete from drafts where campaign_id = any(%s)', (campaign_ids,))
         database.sql('delete from campaigns where id = any(%s)', (campaign_ids,))
+
+
+class CampaignReplyFiguresTest(CampaignChangelistTestCase):
+    """Claim 8: how many PEOPLE a campaign reached, and how many of them answered.
+
+    A reply cannot be tied to a campaign through `interactions.draft_id` or
+    `in_reply_to` (`soc inbound` writes `direction='in'` rows without either),
+    so both figures go by person: `drafts.target_person` of a SENT draft of
+    the campaign, and `interactions.person` of an inbound row. The cost guard
+    cannot see which people a figure counts, so these examples seed the
+    shapes that separate the right rule from its near neighbours: several
+    sent drafts to one person, a draft that has not gone out, an inbound row
+    with no person, and one person in two campaigns.
+
+    Seeded per example, like the progress figures, so the pane examples above
+    keep reading the two-campaign fixture they assert on whole.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.campaign_ids = []
+        self.person_ids = []
+        self.interaction_ids = []
+        self.addCleanup(self._remove_everything)
+
+    def _remove_everything(self):
+        # Drafts first: `campaign_id` and `target_person` are both `PROTECT`ed.
+        if self.campaign_ids:
+            database.sql('delete from drafts where campaign_id = any(%s)', (self.campaign_ids,))
+        if self.interaction_ids:
+            database.sql('delete from interactions where id = any(%s)', (self.interaction_ids,))
+        if self.person_ids:
+            database.sql('delete from people where id = any(%s)', (self.person_ids,))
+        if self.campaign_ids:
+            database.sql('delete from campaigns where id = any(%s)', (self.campaign_ids,))
+
+    def campaign(self, name):
+        campaign_id = database.sql(
+            'insert into campaigns (name) values (%s) returning id', (name,)
+        )[0]['id']
+        self.campaign_ids.append(campaign_id)
+        return campaign_id
+
+    def person(self, key):
+        person_id = f'reply-test:{key}'
+        database.sql(
+            "insert into people (id, name, network) values (%s, %s, 'linkedin')",
+            (person_id, key),
+        )
+        self.person_ids.append(person_id)
+        return person_id
+
+    def draft(self, campaign_id, person_id, status='sent'):
+        database.sql(
+            """insert into drafts (network, kind, status, campaign_id, target_person, body)
+               values ('linkedin', 'dm', %s, %s, %s, %s)""",
+            (status, campaign_id, person_id, f'a {status} dm'),
+        )
+
+    def inbound(self, person_id):
+        interaction_id = f'reply-test-in-{len(self.interaction_ids)}-{os.getpid()}'
+        database.sql(
+            """insert into interactions (id, ts, network, direction, kind, person)
+               values (%s, '2026-01-01 00:00', 'linkedin', 'in', 'dm', %s)""",
+            (interaction_id, person_id),
+        )
+        self.interaction_ids.append(interaction_id)
+
+    def figures(self, name):
+        """(people contacted, people replied) cells of the campaign called `name`."""
+        row = next(
+            row for row in self.campaign_rows() if self.campaign_cell(row, 'name') == name
+        )
+        return (
+            self.campaign_cell(row, 'people_contacted'),
+            self.campaign_cell(row, 'people_replied'),
+        )
+
+    def test_a_person_with_two_sent_drafts_and_two_replies_counts_once(self):
+        alpha = self.campaign('Reply Alpha')
+        ann = self.person('ann')
+        self.draft(alpha, ann)
+        self.draft(alpha, ann)
+        self.inbound(ann)
+        self.inbound(ann)
+        self.assertEqual(
+            self.figures('Reply Alpha'),
+            ('1', '1'),
+            'the figures count people: a plain Count would read 2 and 2',
+        )
+
+    def test_a_contacted_person_who_never_replied_raises_only_the_contacted_figure(self):
+        alpha = self.campaign('Reply Alpha')
+        ann, bob = self.person('ann'), self.person('bob')
+        self.draft(alpha, ann)
+        self.draft(alpha, bob)
+        self.inbound(ann)
+        self.assertEqual(self.figures('Reply Alpha'), ('2', '1'))
+
+    def test_a_draft_that_has_not_gone_out_contacts_nobody_and_its_target_replying_changes_nothing(self):
+        alpha = self.campaign('Reply Alpha')
+        cy = self.person('cy')
+        self.draft(alpha, cy, status='waiting')
+        self.inbound(cy)
+        self.assertEqual(
+            self.figures('Reply Alpha'),
+            ('0', '0'),
+            'only a SENT draft addresses a person; a waiting one is a plan',
+        )
+
+    def test_a_person_contacted_in_two_campaigns_counts_in_each_with_one_reply(self):
+        alpha, beta = self.campaign('Reply Alpha'), self.campaign('Reply Beta')
+        dee = self.person('dee')
+        self.draft(alpha, dee)
+        self.draft(beta, dee)
+        self.inbound(dee)
+        self.assertEqual(self.figures('Reply Alpha'), ('1', '1'))
+        self.assertEqual(self.figures('Reply Beta'), ('1', '1'))
+
+    def test_an_outbound_interaction_is_not_a_reply(self):
+        alpha = self.campaign('Reply Alpha')
+        eve = self.person('eve')
+        self.draft(alpha, eve)
+        interaction_id = f'reply-test-out-{os.getpid()}'
+        database.sql(
+            """insert into interactions (id, ts, network, direction, kind, person)
+               values (%s, '2026-01-01 00:00', 'linkedin', 'out', 'dm', %s)""",
+            (interaction_id, eve),
+        )
+        self.interaction_ids.append(interaction_id)
+        self.assertEqual(self.figures('Reply Alpha'), ('1', '0'))
+
+    def test_a_campaign_with_no_drafts_reads_zero_and_zero_not_the_empty_marker(self):
+        self.campaign('Reply Empty')
+        self.assertEqual(self.figures('Reply Empty'), ('0', '0'))
+
+    def test_an_inbound_row_with_no_person_changes_nothing(self):
+        # `interactions.person` is nullable and carries no foreign key; a NULL
+        # in the subquery must not erase every match (a NOT IN would) or
+        # create one.
+        alpha = self.campaign('Reply Alpha')
+        fay, gus = self.person('fay'), self.person('gus')
+        self.draft(alpha, fay)
+        self.draft(alpha, gus)
+        self.inbound(fay)
+        before = self.figures('Reply Alpha')
+        self.inbound(None)
+        self.assertEqual(before, ('2', '1'))
+        self.assertEqual(self.figures('Reply Alpha'), before)
+
+    def test_the_reply_columns_sit_after_sent_and_sort_by_their_figures(self):
+        page = self.probe(SORT_EVERY_COLUMN)
+        self.assertEqual(page['order'], CAMPAIGNS_LISTING['list_display'])
+        for column, label in (
+            ('people_contacted', 'people contacted'),
+            ('people_replied', 'people replied'),
+        ):
+            with self.subTest(column=column):
+                header = page['headers'][column]
+                self.assertEqual(header['label'].lower(), label)
+                self.assertTrue(header['sortable'], f'{column} must be sortable')
+                self.assertEqual(header['status'], 200)
+
+        # Real orderings, not just a link that renders: three campaigns that
+        # contacted 3, 2 and 1 people; people 0 and 1 reply, so the replied
+        # figures are 2, 2 and 1.
+        many, mid, few = (
+            self.campaign('Reply Many'), self.campaign('Reply Mid'), self.campaign('Reply Few')
+        )
+        people = [self.person(f'p{index}') for index in range(3)]
+        for person_id in people:
+            self.draft(many, person_id)
+        for person_id in people[:2]:
+            self.draft(mid, person_id)
+        self.draft(few, people[0])
+        self.inbound(people[0])
+        self.inbound(people[1])
+        names = ('Reply Many', 'Reply Mid', 'Reply Few')
+
+        def order_by(column, descending):
+            index = CAMPAIGNS_LISTING['list_display'].index(column) + ACTION_CHECKBOX
+            rows = self.campaign_rows(f'?o={"-" if descending else ""}{index}&q=Reply+')
+            return [self.campaign_cell(row, 'name') for row in rows if self.campaign_cell(row, 'name') in names]
+
+        self.assertEqual(order_by('people_contacted', True), ['Reply Many', 'Reply Mid', 'Reply Few'])
+        self.assertEqual(order_by('people_contacted', False), ['Reply Few', 'Reply Mid', 'Reply Many'])
+        # 'few' replied 1 against 2 and 2: last descending, first ascending.
+        self.assertEqual(order_by('people_replied', True)[-1], 'Reply Few')
+        self.assertEqual(order_by('people_replied', False)[0], 'Reply Few')
+
+    def test_the_reply_columns_cost_the_same_statements_at_three_and_at_thirty_campaigns(self):
+        def seed(count):
+            for index in range(count):
+                campaign_id = self.campaign(f'Reply Volume {len(self.campaign_ids)}')
+                person_id = self.person(f'vol{len(self.person_ids)}')
+                self.draft(campaign_id, person_id)
+                self.inbound(person_id)
+
+        seed(3)
+        three = self.probe(QUERY_COUNT)
+        self.assertEqual(three['status'], 200)
+        seed(27)
+        thirty = self.probe(QUERY_COUNT)
+        self.assertEqual(thirty['status'], 200)
+        self.assertGreater(thirty['rows'], three['rows'])
+        self.assertEqual(
+            thirty['queries'],
+            three['queries'],
+            'the IN (subquery) must stay inside the one statement: '
+            f'{three["queries"]} → {thirty["queries"]} statements',
+        )
+        self.assertEqual(three['queries'], 5)
 
 
 class DraftsNameTheirCampaignTest(CampaignChangelistTestCase):

@@ -98,7 +98,7 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   failure reported with no `--addon` names none and says so. It is a record of the last
   attempt that nothing clears when the draft is approved again, not a sign the draft is failing
   now. `campaigns` is listed there as well, reached through the tab row's *Admin* link
-  rather than a tab of its own, and it is the only surface that creates one. `addons` is listed
+  rather than a tab of its own, and it is the only surface that creates one. Its pane also counts *people contacted* (distinct people addressed by a sent draft of the campaign) and *people replied* (those of them with any inbound interaction): replies are attributed by person, not by thread, since an inbound message need not name a draft, so a person contacted in two campaigns counts in both. `addons` is listed
   there too, view-only as well: its pause and limit levers stay with `soc addon`. It is the one
   surface that shows the full reason an add-on gave for a failed send, and that gathers what it
   has reported back — its failure count and last failure, and the replies it filed — beside its
