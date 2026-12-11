@@ -108,6 +108,46 @@ function unknownFlagMessage(name) {
   return null;
 }
 
+// THE TEMPLATE PLACEHOLDER SYNTAX (schema.sql, `templates`): `{{field}}`, `field` matching
+// [a-z][a-z0-9_]*. Only the SYNTAX exists -- nothing substitutes a placeholder anywhere -- and
+// this is its one check, run by `soc template` before it writes. Returns the first offending token
+// as the operator typed it, or null for a body whose every `{{` / `}}` belongs to a well-formed
+// placeholder (a body with no placeholder at all is fine, and so is a lone `{` or `}`).
+//   * a brace pair around anything but a valid field name is malformed: `{{Name}}`, `{{ name }}`,
+//     `{{}}`, `{{a-b}}`;
+//   * a `{{` or `}}` left over once the pairs are taken out is unbalanced: `{{name`, `name}}`;
+//   * three or more braces in a row are refused too (`{{{name}}}`), so no token is read two ways.
+const PLACEHOLDER_PAIR = /\{\{[^{}]*\}\}/g;
+const PLACEHOLDER_OK = /^\{\{[a-z][a-z0-9_]*\}\}$/;
+function placeholderProblem(body) {
+  const triple = body.match(/\S*(?:\{\{\{|\}\}\})\S*/);
+  if (triple) return triple[0];
+  for (const m of body.matchAll(PLACEHOLDER_PAIR)) {
+    if (!PLACEHOLDER_OK.test(m[0])) return m[0];
+  }
+  const leftover = body.replace(PLACEHOLDER_PAIR, ' ');
+  const stray = leftover.match(/\S*(?:\{\{|\}\})\S*/);
+  return stray ? stray[0] : null;
+}
+
+// The template vocabularies are `drafts`' own (schema.sql): the same networks, the same six kinds.
+const TEMPLATE_NETWORKS = ['linkedin', 'x', 'reddit'];
+const TEMPLATE_KINDS = ['post', 'comment', 'reply', 'thread', 'connect', 'dm'];
+
+// A campaign named the way an operator says it: its id, or its name. Digits are tried as an id
+// first (compared as text, so an out-of-range number is a miss and not a bigint overflow), then as
+// a name -- a campaign called "2024" stays reachable. An unknown campaign is a state refusal
+// (exit 3, a message on stderr), never the bare foreign-key error a write would answer with.
+async function campaignByRef(ref) {
+  const c = await one(
+    `select id, name from campaigns where id::text = $1 or name = $1 order by (id::text = $1) desc limit 1`, [ref]);
+  if (!c) {
+    console.error(`no campaign "${ref}": run soc campaigns to list them, or soc campaign --name "${ref}" to create one`);
+    process.exit(3);
+  }
+  return c;
+}
+
 const commands = {
   async migrate() {
     const sql = fs.readFileSync(path.join(root, 'schema.sql'), 'utf8');
@@ -518,6 +558,89 @@ const commands = {
     out(row);
   },
 
+  // soc templates [--campaign <id|name>]
+  //
+  // The template list as JSON, ordered by id: each row names its campaign (id and name) and
+  // carries the body shortened to 90 characters the way `soc queue` shortens a draft's -- the
+  // whole text is `soc template`'s own output. `--campaign` narrows to one campaign and, like
+  // every campaign reference in this file, refuses an unknown one (exit 3) rather than printing
+  // an empty list that reads as "no templates yet".
+  async templates() {
+    const ref = rest.includes('--campaign') ? need(flag('campaign'), '--campaign <id|name>') : null;
+    const campaign = ref === null ? null : await campaignByRef(ref);
+    out(await q(
+      `select t.id, t.campaign_id, c.name as campaign, t.name, t.network, t.kind, t.status, t.approved_at,
+              left(t.body, 90) as body, t.created_at
+         from templates t join campaigns c on c.id = t.campaign_id
+        where ($1::bigint is null or t.campaign_id = $1)
+        order by t.id`, [campaign?.id ?? null]));
+  },
+
+  // soc template --campaign <id|name> --name <n> --network <n> --kind <k> (--body "..." | --body-file f) [--status draft|waiting]
+  //
+  // Store a template, or revise one: upsert on (campaign, name), templates_campaign_name_uniq.
+  // STORAGE ONLY. A template is not approvable and nothing renders a draft from it: no command and
+  // no page moves a template to `approved`, nothing substitutes a `{{field}}`, and `drafts` --
+  // whose rows are approved one text at a time -- is not touched by this command.
+  //
+  // Refusals, in this order, and every one before the first query except the campaign lookup:
+  //   * a missing flag, an unknown --network or --kind, an unbalanced or malformed `{{...}}` in
+  //     the body: usage refusals, exit 2, the offending value named on stderr;
+  //   * a --status other than draft or waiting: exit 3, `soc add`'s own refusal -- a template is
+  //     created and revised as draft or waiting only, `approved` is not a status this command can
+  //     set;
+  //   * an unknown campaign: exit 3, with a message.
+  // A refusal writes nothing.
+  //
+  // Without --status a NEW template is `waiting`, and a REVISED one keeps its status -- except
+  // that revising an `approved` template (a state no command reaches today) puts it back to
+  // `waiting` and clears approved_at, the `soc revise` rule: new text is not the text that was
+  // approved. network, kind and body are replaced by every call; only the campaign and name are
+  // the key. The command prints the template's row without the body (`soc templates` shortens it,
+  // and the text is what the operator just typed).
+  async template() {
+    const ref = need(flag('campaign'), '--campaign <id|name>');
+    const name = need(flag('name'), '--name');
+    const network = need(flag('network'), '--network');
+    const kind = need(flag('kind'), '--kind');
+    if (!TEMPLATE_NETWORKS.includes(network)) {
+      console.error(`--network "${network}": expected ${TEMPLATE_NETWORKS.join(', ')}`);
+      process.exit(2);
+    }
+    if (!TEMPLATE_KINDS.includes(kind)) {
+      console.error(`--kind "${kind}": expected ${TEMPLATE_KINDS.join(', ')}`);
+      process.exit(2);
+    }
+    const bodyFile = flag('body-file');
+    const body = bodyFile ? fs.readFileSync(bodyFile, 'utf8').trim() : need(flag('body'), '--body or --body-file');
+    const bad = placeholderProblem(body);
+    if (bad !== null) {
+      console.error(`body has a malformed placeholder "${bad}": a placeholder is {{field}} with field matching [a-z][a-z0-9_]*, and every {{ needs its }}`);
+      process.exit(2);
+    }
+    // `rest.includes('--status')` and not `flag('status')` alone (lib/cli.mjs#makeFlag returns
+    // undefined for a trailing flag), so a valueless --status is a refusal and never "leave it".
+    const status = rest.includes('--status') ? flag('status') : null;
+    if (status !== null && !['draft', 'waiting'].includes(status)) {
+      console.error(`status "${status}" cannot be set on a template: a template is created and revised as draft or waiting`);
+      process.exit(3);
+    }
+    const campaign = await campaignByRef(ref);
+    out(await one(
+      `insert into templates (campaign_id, name, network, kind, body, status)
+       values ($1, $2, $3, $4, $5, coalesce($6::text, 'waiting'))
+       on conflict (campaign_id, name) do update set
+         network     = excluded.network,
+         kind        = excluded.kind,
+         body        = excluded.body,
+         status      = case when $6::text is not null then $6::text
+                            when templates.status = 'approved' then 'waiting'
+                            else templates.status end,
+         approved_at = null
+       returning id, campaign_id, name, network, kind, status, approved_at, created_at`,
+      [campaign.id, name, network, kind, body, status]));
+  },
+
   // soc sent <id> --url <url of what was sent> [--outcome "..."] [--addon <name>]
   //
   // `--addon` attributes the report: the name is written onto BOTH rows the report creates (the
@@ -760,7 +883,7 @@ const commands = {
   async export() {
     const dir = flag('dir', dataDir);
     fs.mkdirSync(dir, { recursive: true });
-    for (const [t, order] of [['addons', 'name'], ['people', 'id'], ['campaigns', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
+    for (const [t, order] of [['addons', 'name'], ['people', 'id'], ['campaigns', 'id'], ['templates', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
       const rows = await q(`select * from ${t} order by ${order}`);
       fs.writeFileSync(path.join(dir, t + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
     }
@@ -779,6 +902,8 @@ const commands = {
   addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."] [--daily-cap <n>|none] [--min-gap-min <n>|none]   register an add-on, pause/resume it or set its limits; --enabled false records the reason, --enabled true clears it; omitting a flag leaves that field unchanged, "none" clears a limit (no limit of that kind)
   campaigns                     the campaign list: id, name, purpose, status, the per-campaign limits, created_at
   campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none]   create a campaign or change its purpose, status or limits; a new campaign is active and unlimited; omitting a flag leaves that field unchanged, "none" clears a limit, an unknown --status is a usage refusal
+  templates [--campaign <id|name>]   the template list: id, campaign, name, network, kind, status, approved_at, the body shortened, created_at (storage only: a template is not approvable and nothing renders a draft from it)
+  template --campaign <id|name> --name <n> --network <n> --kind <k> --body|--body-file <text> [--status draft|waiting]   store a template or revise it by (campaign, name); a {{field}} placeholder is checked for syntax and never filled in; --status draft|waiting only, and revising an approved template puts it back to waiting
   pace [--network <network>] [--addon <name>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)

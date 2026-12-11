@@ -45,6 +45,12 @@ DRAFT_STATUS_CHOICES = [
     ('skipped', 'rejected'),
 ]
 
+TEMPLATE_STATUS_CHOICES = [
+    ('draft', 'draft'),
+    ('waiting', 'awaiting decision'),
+    ('approved', 'approved'),
+]
+
 CAMPAIGN_STATUS_CHOICES = [
     ('active', 'active'),
     ('paused', 'paused'),
@@ -65,10 +71,10 @@ LEAD_STAGE_CHOICES = [
     ('dead', 'did not work out'),
 ]
 
-# Mirrors of the six `DEFAULT now()` columns in schema.sql: `people
+# Mirrors of the seven `DEFAULT now()` columns in schema.sql: `people
 # .created_at`, `drafts.created_at`, `campaigns.created_at`, `leads
-# .created_at`, `leads.updated_at` and `addons.created_at`, each `timestamptz
-# NOT NULL DEFAULT now()`. Four of them came through `inspectdb`, which cannot
+# .created_at`, `leads.updated_at`, `addons.created_at` and `templates
+# .created_at`, each `timestamptz NOT NULL DEFAULT now()`. Four of them came through `inspectdb`, which cannot
 # see a database-side default, so it emitted a bare `DateTimeField()` for each
 # of them — and a `NOT NULL` field with no default is a *required* admin form
 # field whose value Django always sends, so the database default could never
@@ -166,6 +172,56 @@ class Campaigns(models.Model):
         db_table = 'campaigns'
         verbose_name = 'campaign'
         verbose_name_plural = 'campaigns'
+
+    def __str__(self):
+        return f'{self.name} [{self.status}]'
+
+
+class Templates(models.Model):
+    """A message text written once for a campaign: STORAGE ONLY.
+
+    `schema.sql` says what the table is and what it is not; this model is how
+    the admin reads it. A template is a stored body with `{{field}}`
+    placeholders, a network, a kind and a review status — and nothing else
+    reads it: no draft is rendered from it, no placeholder is ever filled, and
+    no code path approves it. `status` carries `approved` and `approved_at`
+    exists so a later slice does not have to alter the table, but today the
+    only writer is `soc template` (`bin/soc.mjs#commands.template`), which
+    creates and revises a template as `draft` or `waiting` only. "One text, one
+    approval" is therefore unchanged: `queue.approve` still moves exactly one
+    `drafts` row.
+
+    `TemplatesAdmin` is view-only for that reason — the admin has no approve
+    button because there is nothing yet for it to approve.
+
+    The key is the surrogate `bigserial`; the (campaign, name) uniqueness of
+    `templates_campaign_name_uniq` is deliberately not declared as a Django
+    `unique_together`: no form here ever writes a row, and `managed = False`
+    keeps Django out of the DDL either way. `models.PROTECT` is the mirror of
+    the plain `REFERENCES campaigns(id)` — the same choice `Drafts.campaign`
+    explains: deleting a campaign that still has templates is refused by the
+    database, so the admin must refuse it with the rows named.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    campaign = models.ForeignKey(
+        Campaigns, models.PROTECT, db_column='campaign_id', verbose_name='campaign'
+    )
+    name = models.TextField(verbose_name='name')
+    network = models.TextField(choices=NETWORK_CHOICES, verbose_name='network')
+    kind = models.TextField(choices=DRAFT_KIND_CHOICES, verbose_name='type')
+    body = models.TextField(verbose_name='text')
+    status = models.TextField(
+        choices=TEMPLATE_STATUS_CHOICES, default='waiting', verbose_name='status'
+    )
+    approved_at = models.DateTimeField(blank=True, null=True, verbose_name='approved')
+    created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
+
+    class Meta:
+        managed = False
+        db_table = 'templates'
+        verbose_name = 'template'
+        verbose_name_plural = 'templates'
 
     def __str__(self):
         return f'{self.name} [{self.status}]'

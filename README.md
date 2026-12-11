@@ -43,6 +43,7 @@ node bin/soc.mjs migrate        # apply schema.sql (idempotent)
 npm run web                     # http://127.0.0.1:4177
 node bin/soc.mjs help           # CLI reference (incl. `pace`: last send and sends in 24h, for add-ons that pace themselves)
 node bin/soc.mjs campaigns      # the campaigns: id, name, purpose, status and limits (`soc campaign --name …` creates or changes one)
+node bin/soc.mjs templates      # the stored message templates (`soc template …` stores one; see Templates)
 ```
 
 ## Configuration
@@ -77,7 +78,7 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   unapprove, edit and skip, each a form POST through the same guarded transitions as the Node
   web app (`web/server.mjs`, the parity reference). `/` redirects there, and for a visitor who
   is not logged in it ends at the admin login and comes back to the queue afterwards.
-- **The admin over the eight tables.** Five of its panes are on the queue's tab row: the send
+- **The admin over the nine tables.** Five of its panes are on the queue's tab row: the send
   log (*Sent*), leads, market questions, the replies to us (`direction = in`) and people. Its
   changelists carry the content the Node screen puts in front of the operator, so each pane is
   readable without opening a detail page. The interactions changelist — the record of what
@@ -96,16 +97,19 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   there too, view-only as well: its pause and limit levers stay with `soc addon`. It is the one
   surface that shows what an add-on has reported back — the drafts whose last send attempt it
   reported as failed, with the reason and the time, and the replies it filed — beside its sends
-  in the last 24 hours and its last send. The six columns `schema.sql` gives a `DEFAULT now()` —
+  in the last 24 hours and its last send. `templates` is listed there too, view-only: it shows
+  each stored message text with its campaign, network, kind and status, and has no approve
+  button — see *Templates* below. The seven columns `schema.sql` gives a `DEFAULT now()` —
   `created_at` on `people`,
-  `drafts`, `campaigns`, `leads` and `addons`, plus `leads.updated_at` — are the database's to
+  `drafts`, `campaigns`, `leads`, `addons` and `templates`, plus `leads.updated_at` — are the database's to
   fill, so adding a person, a campaign or a lead needs no hand-typed timestamp, a correction
   leaves `created_at` exactly as it was, and advancing a lead bumps `updated_at` the way
   `bin/lead.mjs` does on both of its write paths — which is what makes the just-advanced lead
-  the first row of a changelist ordered by `-updated_at`. Five of the six stay changelist
+  the first row of a changelist ordered by `-updated_at`. Five of the seven stay changelist
   columns, where they are scanned, and are no longer on the detail pages; `addons.created_at`
-  is the exception — the add-on changelist gives its row to those figures, so the stamp is
-  read on the detail page instead.
+  and `templates.created_at` are the exceptions — the add-on changelist gives its row to those
+  figures and the template changelist to the template's own columns, so each stamp is read on
+  the detail page instead.
 
 **The Node app (`npm run web`, port 4177) remains the primary UI** until the acceptance-parity
 slice of the rebuild is done.
@@ -137,10 +141,10 @@ does not have yet. Creating them is a one-time
 cd web-django && python manage.py migrate && python manage.py createsuperuser
 ```
 
-This is safe and was verified on a copy of the schema: all eight Scout models are unmanaged,
+This is safe and was verified on a copy of the schema: all nine Scout models are unmanaged,
 so `migrate` emits no DDL for them — it only adds Django's own `auth_*`, `django_*` tables, and
-`people`, `campaigns`, `drafts`, `interactions`, `questions`, `ledger`, `leads` and `addons` come
-out byte-identical, constraints, indexes and rows included. The schema of those eight still
+`people`, `campaigns`, `drafts`, `interactions`, `questions`, `ledger`, `leads`, `addons` and `templates`
+come out byte-identical, constraints, indexes and rows included. The schema of those nine still
 changes only through `schema.sql`.
 
 Its tests:
@@ -167,8 +171,8 @@ runs. `npm test` is untouched: `node --test` discovers JS tests only.
 ## Backup and restore
 
 ```sh
-node bin/soc.mjs export         # addons, people, campaigns, interactions, questions, drafts, ledger, leads -> data/*.jsonl
-node bin/import.mjs             # load them all back, campaigns before the drafts naming them (safe to re-run)
+node bin/soc.mjs export         # addons, people, campaigns, templates, interactions, questions, drafts, ledger, leads -> data/*.jsonl
+node bin/import.mjs             # load them all back, campaigns before the templates and drafts naming them (safe to re-run)
 ```
 
 `data/` is git-ignored: it contains real contacts and message text, so it does not belong in
@@ -210,6 +214,33 @@ import back with a message naming the line and the name — never a silently emp
 
 `node bin/import.mjs` prints `imported:` with the row counts per table, then the number of skipped
 duplicates when there was one.
+
+## Templates
+
+A message written once for a campaign and meant for many targets can be **stored** as a
+template: one `templates` row per (campaign, name) with a network, a kind (the same vocabularies
+as a draft), a `body` and a status of `draft`, `waiting` or `approved`.
+
+```sh
+node bin/soc.mjs template --campaign Alpha --name intro --network linkedin --kind connect \
+  --body "Hi {{first_name}}, saw your post on {{topic}}."      # or --body-file f.txt; --status draft|waiting
+node bin/soc.mjs templates [--campaign Alpha]                   # the list, the body shortened
+```
+
+`--campaign` takes the campaign's id or its name, and an unknown one is refused (exit 3). Running
+`soc template` again with the same campaign and name revises that template. A template is created
+and revised as `draft` or `waiting` only (any other `--status` is refused, exit 3), and revising
+one that is `approved` puts it back to `waiting` and clears `approved_at`, as `soc revise` does for
+a draft. A placeholder is `{{field}}` with `field` matching `[a-z][a-z0-9_]*`; a body with an
+unbalanced or malformed `{{…}}` is refused (exit 2) naming the token. The `templates` rows are
+exported and restored with everything else, and the Django admin lists them view-only.
+
+**A template is not yet approvable or renderable, and "one text, one approval" is unchanged.**
+Nothing substitutes a placeholder, nothing creates a draft from a template, and nothing — no
+command, no queue button, no admin page — moves a template to `approved`; approving still means
+approving one `drafts` row at a time in the queue. Approving a template and rendering drafts from
+it are later steps. Templates are not part of the "Importing your own records" shapes below: only
+a `soc export` dump restores them.
 
 ## Lead funnel
 
