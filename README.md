@@ -92,12 +92,17 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   who replied and was never answered no longer looks like one still waiting on us. `drafts` is
   listed
   there too, but view-only — the queue owns its writes, and it shows which campaign each draft
-  belongs to. `campaigns` is listed there as well, reached through the tab row's *Admin* link
+  belongs to. For a draft whose last send attempt came back failed it also says when and which
+  add-on reported it (*last failure*), and its sidebar filters by that add-on and by *a failure
+  on record*, so the `addons` pane's "N failures" can be traced to the messages behind it; a
+  failure reported with no `--addon` names none and says so. It is a record of the last
+  attempt that nothing clears when the draft is approved again, not a sign the draft is failing
+  now. `campaigns` is listed there as well, reached through the tab row's *Admin* link
   rather than a tab of its own, and it is the only surface that creates one. `addons` is listed
   there too, view-only as well: its pause and limit levers stay with `soc addon`. It is the one
-  surface that shows what an add-on has reported back — the drafts whose last send attempt it
-  reported as failed, with the reason and the time, and the replies it filed — beside its sends
-  in the last 24 hours and its last send. `templates` is listed there too, view-only: it shows
+  surface that shows the full reason an add-on gave for a failed send, and that gathers what it
+  has reported back — its failure count and last failure, and the replies it filed — beside its
+  sends in the last 24 hours and its last send. `templates` is listed there too, view-only: it shows
   each stored message text with its campaign, network, kind and status, and has no approve
   button — see *Templates* below. The seven columns `schema.sql` gives a `DEFAULT now()` —
   `created_at` on `people`,
