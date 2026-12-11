@@ -114,6 +114,10 @@ status is the truth — read it with `soc show <id>`, and report again only if i
 `soc inbound` is retry-safe: the same report twice stores one row and answers `"inserted": false`.
 Its default id carries the minute, so that holds for a retry inside the same minute; pass your own
 `--id` to make it safe for good.
+Several replies at once go in one call, `soc inbound --file <path|->`: one JSON object per line, one
+transaction for the whole file, and the same retry-safety line by line (`"inserted": 0` when the whole
+file is sent again). Give every line an `id` of your own, as the example does, and a retry is safe for
+good (docs/add-ons.md has the line format).
 
 **6. Run one instance per add-on name.** Two instances are handed the same rows. The only thing that
 stops a message being sent twice is `soc sent` refusing a draft that is no longer `approved` — and
@@ -185,10 +189,13 @@ refused it and nothing on screen showed it — a BOM became part of the first li
 `soc inbound` refuses, and the same reply saved again with other line endings was a second reply,
 because its key had moved with the file. The text is the **last** field and may contain commas, so
 the line is split without a limit and joined back — a limit would silently drop everything after
-the fifth comma. `--id` is `${ADDON_NAME}-` plus a hash of the line, so the same CSV read twice is
-the same report and stores one reply. `--ts` is passed through rather than left to default: the CSV
-carries the minute the reply was written, and the default would stamp Scout's own clock on it
-instead.
+the fifth comma. Every line becomes one JSON object of a JSONL document, and the whole document goes
+to **one** `soc inbound --file - --addon <name>` call on stdin (`spawnSync`'s `input:`): one process
+and one transaction for all the replies, where a call per line costs a process start and a connection
+each and leaves a stored prefix when the run dies. The `id` of each line is `${ADDON_NAME}-` plus a
+hash of the CSV line, so the same CSV read twice is the same report and stores one reply (the receipt
+then answers `"inserted": 0`). `ts` is passed through rather than left to default: the CSV carries
+the minute the reply was written, and the default would stamp Scout's own clock on it instead.
 
 ## What stays with the add-on
 

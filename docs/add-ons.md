@@ -55,7 +55,7 @@ The contract is these eight commands:
 | `soc pace [--addon <name>]` | read how much was sent and how recently |
 | `soc sent <id> --url <url> …` | report: it went out |
 | `soc failed <id> --reason "…" …` | report: the attempt did not go out |
-| `soc inbound --network <network> --text "…" …` | report: a reply arrived |
+| `soc inbound --network <network> --text "…" …` or `soc inbound --file <path\|->` | report: a reply arrived, or a batch of them |
 <!-- /contract:commands -->
 
 The rest of `soc help` — filing and editing drafts, campaigns, the operator's queue, export — is the
@@ -306,7 +306,7 @@ from the record. For the same reason none of the three looks at the campaign.
 |--------|----------|----------------|
 | `soc sent` | it went out | exit 3: the draft is no longer `approved` |
 | `soc failed` | the attempt did not go out | exit 3: the draft is no longer `approved` |
-| `soc inbound` | a reply arrived | exit 0 and `"inserted": false`; nothing is stored twice |
+| `soc inbound` | a reply arrived | exit 0 and `"inserted": false` (`--file`: `"inserted": 0`); nothing is stored twice |
 
 ### `soc sent <id> --url <url> [--outcome "..."] [--addon <name>]`
 
@@ -391,6 +391,57 @@ retry that names another add-on, or none, is still the same row and keeps its fi
 Two values the database refuses end in exit 1: a `--network` other than `linkedin`, `x` or
 `reddit`, and a `--reply-to` that names no existing interaction.
 
+### `soc inbound --file <path|-> [--addon <name>]`
+
+A batch of replies in one call: JSONL, one report per line, read from the file at `<path>` or from
+stdin when the argument is `-`. One process, one database connection, and one transaction for the
+whole file, where the flag form above costs a process start and a connection per reply and leaves a
+stored prefix behind when it dies halfway.
+
+Each line is a JSON object using the flag names without the dashes, with `--reply-to` spelled
+`reply_to`: `network` and `text` (required, non-empty), and optionally `id`, `person`, `url`,
+`reply_to`, `kind`, `ts`, `note`. Every value is a string. The defaults are the flag form's: `kind` is
+`reply`, and `ts` is the current UTC minute, read once per run so every line without a `ts` shares it.
+
+```
+{"network":"linkedin","person":"p-ann","url":"https://…/post","ts":"2026-12-10 09:22","text":"thanks, this helps","id":"my-addon-0001"}
+{"network":"linkedin","person":"p-bob","url":"https://…/post","text":"and the price?","reply_to":"my-addon-0001"}
+```
+
+`--addon <name>` stays a flag and applies to every line; a line that carries `addon` is refused
+(one call, one reporter). Any other per-report flag together with `--file` is exit 2. Blank lines
+are skipped.
+
+**The file is checked whole before the first write.** A line that is not a JSON object, a key
+outside the list above, a value that is not a string, a missing or empty `network` or `text`, or an
+empty `id` is exit 2: one line on stderr naming the 1-based line (an unknown key also names the
+accepted keys), nothing on stdout, nothing written. An unregistered `--addon` is exit 3, also before
+any write. An empty file is exit 0 with `"count": 0`.
+
+**One transaction.** If the database refuses a line (a `network` other than `linkedin`, `x` or
+`reddit`, a `reply_to` that names no interaction) the whole file is rolled back and the call is exit 1
+with the line number in the message: either every line is stored or none is. A `reply_to` may name an
+interaction filed by an earlier line of the same file.
+
+The receipt (exit 0) lists the lines in input order:
+
+```json
+{
+  "count": 2,
+  "inserted": 2,
+  "results": [
+    { "id": "my-addon-0001", "inserted": true },
+    { "id": "li-in-202612100922-9d6b4b87942d", "inserted": true }
+  ]
+}
+```
+
+**Retry-safe line by line, and the same report by flag or by file is one row.** Each line is stored
+with `on conflict (id) do nothing`, so sending the whole file again answers `"inserted": 0` and stores
+nothing. A line without an `id` gets the same derived id the flag form gives the same report, so a
+reply reported once with flags and once in a file is one row. That derived id carries the minute, so
+give every line its own `id` when a retry may come more than a minute later.
+
 ## Exit codes and streams
 
 | Code | Meaning | stdout | stderr |
@@ -461,7 +512,7 @@ about who is calling (identity is still a claim).
   one add-on's, never a campaign's. An add-on handed fewer rows than it expected therefore cannot
   tell a campaign at its cap from one inside its gap: both answer the same way, a shorter array at
   exit 0, and `soc show <id>` reads a draft, not its campaign.
-- **Only `soc inbound` is retry-safe.** A retried `soc sent` or `soc failed` exits 3.
+- **Only `soc inbound` is retry-safe,** the batch form included. A retried `soc sent` or `soc failed` exits 3.
 - **An unknown id is not an error** on `soc sent` and `soc failed`: exit 0, `no such draft`.
 - **The hand-out is not a lease.** Nothing is reserved between two calls.
 
