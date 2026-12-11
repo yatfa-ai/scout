@@ -35,6 +35,12 @@ sentence — goes into `django.contrib.messages`, and `queue.html` renders the
 messages block. A silent refusal would leave the operator pressing a button
 that does nothing.
 
+The card also says WHO the draft is for and what happened with that person
+before: the recipient, linked to their admin change page, and one line about
+the earlier messages and the other open drafts to them. That too is
+information for the approver and gates nothing — Approve is the same decision
+it was — and `queue_page`'s docstring says what it costs.
+
 One deliberate deviation from the parity reference: the card's «target» anchor is
 minted only from a `target_url` that `links.web_href` accepts as one, and the
 rejected value is shown as text instead. `web/index.html` escapes that column
@@ -42,21 +48,35 @@ but does not check its scheme, and three of the eleven drafts in the project's
 own backup store prose there; `links.py` carries the rest of the reason.
 """
 
+from collections import Counter
+
 from django.contrib import messages
+from django.contrib.admin.utils import quote
 from django.contrib.admin.views.decorators import staff_member_required
+from django.db.models import Count, Max
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_POST
 
 from . import queue
 from .links import web_href
-from .models import Drafts
+from .models import Drafts, Interactions
 
 # The query string's whole vocabulary. `?needs=me` is the only recognised
 # value of `needs`, and anything else — a mistyped `?needs=mine`, an unknown
 # parameter — narrows nothing: this page is the project's only write surface,
 # so a stale or hand-edited URL must still show the operator their queue.
 NEEDS_HUMAN_VALUE = 'me'
+
+# What the card calls one group of earlier messages with a person, by
+# `interactions.direction`: our own outgoing message was sent, theirs is a
+# reply — the words the Node screen's panes already use («Sent» is the send
+# log, «Replies to us» is `direction = 'in'`). Singular and plural, because a
+# group is counted: «1 reply», «2 replies». «sent» does not inflect.
+EARLIER_MESSAGE = {
+    'out': ('sent', 'sent'),
+    'in': ('reply', 'replies'),
+}
 
 
 def _draft_id(request):
@@ -226,6 +246,154 @@ def _needs_chip(campaign_id, needs_human):
     }
 
 
+def _person_href(person_id):
+    """The admin change page of the person `person_id` names, as an in-app path.
+
+    The id goes through `django.contrib.admin.utils.quote` — the admin's own
+    escaping of a primary key for a URL segment — because `people.id` is
+    free-form text: a `/` in it would otherwise end the path segment early
+    and address another route, and a `_` would be read back as the escape
+    itself (`od/d_id` becomes `od_2Fd_5Fid`). The admin's lookup `unquote`s
+    the segment again, so the link opens the row it names.
+    """
+    return reverse('admin:social_people_change', args=[quote(person_id)])
+
+
+def _earlier_segment(direction, campaign_name, count):
+    """One group of earlier messages as the card words it: `1 sent (Alpha)`,
+    `1 reply`, `2 replies (Beta)`."""
+    singular, plural = EARLIER_MESSAGE.get(direction, (direction, direction))
+    noun = singular if count == 1 else plural
+    return f'{count} {noun}' + (f' ({campaign_name})' if campaign_name else '')
+
+
+def _open_draft_segments(counts):
+    """Open drafts to one person, by campaign name, as the card words them:
+    `1 draft in Beta`, `2 drafts in Alpha, 1 draft with no campaign`.
+
+    Ordered by name with the campaign-less group last, so a line reads the
+    same on every card that carries it.
+    """
+    ordered = sorted(counts.items(), key=lambda item: (item[0] is None, item[0]))
+    segments = []
+    for name, count in ordered:
+        if not count:
+            continue
+        where = f' in {name}' if name else ' with no campaign'
+        segments.append(f'{count} draft' + ('' if count == 1 else 's') + where)
+    return segments
+
+
+def _prior_contact(drafts):
+    """What the card says about WHO each open draft is for, as
+    `{person id: contact}` for every person an open draft names — `{}`, and no
+    query, when none does.
+
+    A `contact` is `{recipient, earlier, open_by_campaign}`:
+
+    * `recipient` — `{label, href}`: `People.__str__` (`name (network)`) and
+      the person's admin change page.
+    * `earlier` — the messages already exchanged with that person, one string
+      per (direction, campaign) group, oldest contact first.
+    * `open_by_campaign` — how many open drafts are addressed to that person
+      per campaign name (`None` for a campaign-less one), this page's own
+      drafts INCLUDED: the card takes the one it is rendered on back out, and
+      what is left is its «also open».
+
+    `drafts` is the WHOLE open queue, before any narrowing: «also open» is a
+    statement about the person and not about the slice the operator filtered
+    to, and reading it off the rows already loaded is why it costs nothing.
+
+    The messages cost ONE statement whatever the page holds.
+    `interactions.person` carries no foreign key in `schema.sql` — plain text
+    holding the `people.id` — so the page's recipients are matched on the
+    column, the same join-less match as `PeopleAdmin.history` and the People
+    changelist's message count. Grouped by person, direction and the campaign
+    of the message's draft (`interactions.draft` → `drafts.campaign`, the rule
+    `admin._campaign_name` states), the statement returns one row per shape
+    the card counts, so its size follows the shapes and not the messages.
+
+    ⚠️ `.values('draft__campaign__name')` is what joins `drafts` and
+    `campaigns` — two LEFT OUTER JOINs, so a reply (no draft) and a
+    pre-campaign message land in a campaign-less group instead of dropping
+    out. A `select_related('draft__campaign')` on top of it would change
+    nothing: under `.values()` Django selects exactly the named columns, and
+    the two querysets compile to the same SQL (measured on this project).
+
+    Ordered by each group's latest stamp, oldest first — the order the contact
+    happened in, which is how one line about a person should read («1 sent
+    (Alpha), 1 reply»). `interactions.ts` is free text — `soc` writes
+    `YYYY-MM-DD HH:MM`, and older rows may carry a leading `~` — so this is a
+    display order and not a clock: a text sort under the database's collation,
+    where (measured on this project's `C.UTF-8`) an approximate stamp sorts
+    after every plain one and so reads as the most recent. The remaining keys
+    only make the order deterministic.
+    """
+    contacts = {}
+    for draft in drafts:
+        person = draft.target_person
+        if person is None:
+            continue
+        contact = contacts.setdefault(
+            person.pk,
+            {
+                'recipient': {'label': str(person), 'href': _person_href(person.pk)},
+                'earlier': [],
+                'open_by_campaign': Counter(),
+            },
+        )
+        campaign_name = draft.campaign.name if draft.campaign is not None else None
+        contact['open_by_campaign'][campaign_name or None] += 1
+    if not contacts:
+        # Nobody to read about, so nothing is read. Stated here rather than
+        # left to Django — which happens to elide an empty `IN ()` too —
+        # because whether this page reads the history at all is the page's
+        # own rule and not the ORM's.
+        return contacts
+    earlier = (
+        Interactions.objects.filter(person__in=list(contacts))
+        .values('person', 'direction', 'draft__campaign__name')
+        .annotate(count=Count('id'), last=Max('ts'))
+        .order_by('last', 'person', 'direction', 'draft__campaign__name')
+    )
+    for row in earlier:
+        contacts[row['person']]['earlier'].append(
+            _earlier_segment(row['direction'], row['draft__campaign__name'], row['count'])
+        )
+    return contacts
+
+
+def _contact_for(draft, contacts):
+    """`(recipient, earlier, also_open)` for one card — `(None, None, None)`
+    for a draft that names no person.
+
+    The last two are the halves of the card's one line about the person, and
+    each is a string only when it has something to say BEYOND this draft:
+
+    * `earlier` — the messages already exchanged with them, oldest contact
+      first: `1 sent (Alpha), 1 reply`.
+    * `also_open` — the OTHER open drafts addressed to them, by campaign:
+      `1 draft in Beta, 1 draft with no campaign`. This draft is taken out of
+      the open count it was counted into, so a person whose only open draft
+      is this one says nothing here.
+
+    A person never contacted whose single open draft is this card therefore
+    gets no line at all.
+    """
+    contact = contacts.get(draft.target_person_id)
+    if contact is None:
+        return None, None, None
+    others = contact['open_by_campaign'].copy()
+    campaign_name = draft.campaign.name if draft.campaign is not None else None
+    others[campaign_name or None] -= 1
+    segments = _open_draft_segments(others)
+    return (
+        contact['recipient'],
+        ', '.join(contact['earlier']) or None,
+        ', '.join(segments) or None,
+    )
+
+
 @staff_member_required
 def queue_page(request):
     """The approval queue: every `waiting` and `approved` draft, ordered by id,
@@ -240,11 +408,19 @@ def queue_page(request):
     ⚠️ The narrowing is applied to the already-materialised list, NOT in SQL.
     The page is unpaginated by design, so every open draft is the operator's
     working set and is loaded either way: filtering in Python costs the same
-    three queries in every filter state, where narrowing in SQL would need a
-    fourth for the chip row — and the chips are then derived from the very rows
+    statements in every filter state, where narrowing in SQL would need one
+    more for the chip row — and the chips are then derived from the very rows
     the cards are built from (see `_open_campaigns`). `tests/test_queue_filter.py`
-    pins the count. SQL-side narrowing is the measured alternative at one more
-    constant query.
+    pins the count: 4 while an open draft names a person, 3 while none does.
+    SQL-side narrowing is the measured alternative at one more constant query.
+
+    The card also says WHO the draft is for and what happened with that person
+    before: the recipient, linked to their admin change page, and one line
+    about earlier messages and other open drafts to them. Information for the
+    approver and nothing more — Approve behaves exactly as it did without it.
+    `_prior_contact` carries the cost and the reasons, and the statement it
+    adds is the fourth above, skipped outright when no open draft names a
+    person.
     """
     campaign_id, needs_human = _queue_filter(request)
     # `select_related('campaign')` because the card renders the campaign's own
@@ -256,12 +432,23 @@ def queue_page(request):
     # with the join, 56 without it. The same reason, for the same column, as
     # `DraftsAdmin.list_select_related` in `social/admin.py`; that example is
     # what keeps it here.
+    #
+    # `'target_person'` for the same reason about the card's recipient:
+    # `People.__str__` reads the person's own `name` and `network`, so without
+    # the join every card that names a person costs one more query.
+    # `tests/test_queue_prior_contact.py` measures the whole card on a queue
+    # of 8 open drafts naming 6 people and on one of 60 naming 58: the same
+    # statements, the person included in the one that reads the drafts.
     drafts = list(
-        Drafts.objects.select_related('campaign')
+        Drafts.objects.select_related('campaign', 'target_person')
         .filter(status__in=queue.OPEN_STATUSES)
         .order_by('id')
     )
     open_campaigns = _open_campaigns(drafts)
+    # Before the narrowing, from the whole open queue: «also open» is about the
+    # person and not about the filtered slice, and whether to read the
+    # messages at all is a property of the queue rather than of the filter.
+    contacts = _prior_contact(drafts)
     if campaign_id is not None:
         drafts = [draft for draft in drafts if draft.campaign_id == campaign_id]
     if needs_human:
@@ -275,6 +462,10 @@ def queue_page(request):
         # because a Django template cannot call a function with an argument,
         # and set on the already-materialised row, so it costs no query.
         draft.target_href = web_href(draft.target_url)
+        # The card's recipient and its one line about them — all None for a
+        # draft that names no person. Attached the same way, from rows the
+        # page already holds, so they cost no query either.
+        draft.recipient, draft.earlier, draft.also_open = _contact_for(draft, contacts)
     return render(
         request,
         'social/queue.html',
@@ -291,7 +482,7 @@ def queue_page(request):
             'needs_human': needs_human,
             # The filtered campaign as a row, so the header can name it. None
             # for a campaign id that exists but has no open draft: naming it
-            # would cost the fourth query this page refuses to grow.
+            # would cost a query this page refuses to grow.
             'active_campaign': next(
                 (campaign for campaign in open_campaigns if campaign.id == campaign_id),
                 None,

@@ -13,6 +13,12 @@ and the help paragraph's exception — because `commands.approved` in
 `bin/soc.mjs` withholds an approved draft whose campaign is `paused` or `done`
 and the Node card would keep promising that send.
 
+A second one, of the same kind: the Node card renders neither `target_person`
+nor the message history, so it cannot say who a draft is for or whether they
+were contacted before. This card says both — the recipient in its meta row, one
+line about the person under the note — and the comments on those two elements
+carry what each costs and what it deliberately does not do.
+
 The nav row mirrors `TABS` in `web/index.html`, with the five panes the Node
 screen renders from `/api/state` pointing at the admin changelists that carry
 the same content. «Waiting» is this page, so it is the current tab and not a
@@ -48,6 +54,7 @@ working after a decision.
   .meta { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:8px; }
   .tag { border:1px solid var(--line); border-radius:6px; padding:0 8px; }
   .note { margin:6px 0 10px; }
+  .contact { color:var(--mute); font-size:13px; margin:6px 0 10px; }
   pre.text, textarea { width:100%; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px; font:14px/1.55 "Segoe UI",system-ui,sans-serif; color:var(--ink); white-space:pre-wrap; margin:0; }
   textarea { min-height:140px; resize:vertical; }
   .facts, .ask { font-size:13px; color:var(--mute); margin-top:10px; }
@@ -146,6 +153,18 @@ the same row. {% endcomment %}
     `select_related('campaign')` in the view, so this tag costs no query;
     `tests/test_queue_campaign.py` pins both halves. {% endcomment %}
     {% if draft.campaign %}<span class="tag">{{ draft.campaign }}</span>{% endif %}
+    {% comment %} Who the draft is for, on a card whose draft names a person:
+    the `People` row (`name (network)`) linked to that person's admin change
+    page. `drafts.target_person` is nullable — a post, or a draft filed
+    without `--person`, names nobody — so the guard is what keeps an empty
+    «for» off that card. The view loads the person with the draft
+    (`select_related('target_person')`) and mints the href through the
+    admin's own `quote` of the primary key (`_person_href` in
+    `social/views.py`), because `people.id` is free text; the template only
+    renders what it is given, so the label is escaped like any other value
+    and the href is an in-app path. `tests/test_queue_prior_contact.py` pins
+    all of it. {% endcomment %}
+    {% if draft.recipient %}<span class="recipient">for <a href="{{ draft.recipient.href }}">{{ draft.recipient.label }}</a></span>{% endif %}
     {% comment %} «target» is an anchor only when `target_href` is set — the view
     puts the scheme-checked value there (`social/links.py`). A `target_url`
     the check rejects is prose, not an address, so it reads as itself: in
@@ -180,6 +199,21 @@ the same row. {% endcomment %}
     {% if draft.status == 'approved' and draft.campaign and draft.campaign.status != 'active' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — held: the agent will not send it while the campaign is {{ draft.campaign.status }}</span>{% elif draft.status == 'approved' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — agent will send</span>{% endif %}
   </div>
   {% if draft.target_note %}<div class="note">{{ draft.target_note }}</div>{% endif %}
+  {% comment %} What happened with this person before, beyond this draft:
+  earlier messages with them and the other open drafts to them — «Earlier with
+  this person: 1 sent (Alpha), 1 reply; also open: 1 draft in Beta», or only
+  the half that has something to say: a person never contacted who has a
+  second draft waiting reads «Also open to this person: 1 draft in Alpha»,
+  and one whose only open draft is this card gets no line at all.
+  Information for the approver and nothing more — nothing here refuses or
+  warns, Approve is the button it was, and whether to act on a second contact
+  is the owner's decision rather than this card's. Each half is ONE string the
+  view composed from the page's one history statement and the rows it already
+  held (`_prior_contact` in `social/views.py`), escaped on the way out like
+  every other value, so a campaign name that is markup reads as text.
+  `.contact` and not `.ask`: that is the block the card's warnings use, and
+  this is not one. {% endcomment %}
+  {% if draft.earlier or draft.also_open %}<div class="contact">{% if draft.earlier %}Earlier with this person: {{ draft.earlier }}{% if draft.also_open %}; also open: {{ draft.also_open }}{% endif %}{% else %}Also open to this person: {{ draft.also_open }}{% endif %}</div>{% endif %}
   {% comment %} The newline between the start tag and the body is load-bearing,
   and there must be exactly one: HTML tree construction drops a single newline
   immediately after a `pre` or `textarea` start tag, so a body whose own first

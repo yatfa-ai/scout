@@ -37,9 +37,13 @@ row set:
 
 Plus the chip row (the campaigns that actually have open work, derived from the
 rendered rows so chips and cards describe the same population) and the page's
-cost: `3` queries in every filter state, which is what `ef0cb5f` cost before
-the filter existed. Narrowing the already-materialised list is what keeps it
-there — narrowing in SQL needs a fourth query for the chip row.
+cost: `4` statements in every filter state. Three are what `ef0cb5f` cost
+before the filter existed; the fourth is the recipients' message history,
+which the card has carried since slice 11 and which runs whenever an open
+draft names a person — so the fixture gives one draft a person, and
+`tests/test_queue_prior_contact.py` measures the statement skipped outright
+when none does. Narrowing the already-materialised list is what keeps the cost
+level — narrowing in SQL needs one more statement for the chip row.
 
 ⚠️ Every content claim is asserted on EXTRACTED elements — cards matched by
 their hidden draft id, chips by their `href` and label — never on page text,
@@ -92,6 +96,14 @@ CAMPAIGNS = {
     'writes': ('Write-path rehearsal', 'active'),
 }
 
+# The one person an open draft is addressed to — `people.id`, name, network.
+# The card's line about a recipient (`tests/test_queue_prior_contact.py`)
+# costs one statement whenever ANY open draft names a person and none when
+# none does; one named draft is what puts the page at `PAGE_STATEMENTS` in
+# every filter state instead of one statement below it in the states that
+# hide that draft.
+PERSON = ('li:filter', 'Filter Person', 'linkedin')
+
 # key -> (campaign key or None, status). The `waiting`/`approved` rows are the
 # open queue the page renders; `sent` and `skipped` are the controls that must
 # never appear whatever the filter.
@@ -113,10 +125,23 @@ DRAFTS = {
     'write_unapprove': ('writes', 'approved'),
 }
 
+# The one open draft addressed to `PERSON`: it is on the bare queue, under
+# `?needs=me` and in its own campaign's slice, so a card carrying a recipient
+# is rendered in most of the measured states — while the history statement
+# that card needs is due in ALL of them, the empty slice included, because it
+# is read for the open queue and not for the filter.
+PERSON_DRAFTS = ('partners_waiting_two',)
+
 OPEN_STATUSES = ('waiting', 'approved')
 
 NEW_BODY = 'text rewritten by the operator from a filtered page'
 SKIP_REASON = 'not now — wrong campaign'
+
+# What one render of `/queue/` costs, in every filter state: the session, the
+# user, the open drafts with their campaigns and people, and the recipients'
+# message history. Pinned as a number and not only as "the same in every
+# state", so a fifth statement cannot arrive unnoticed behind an equal count.
+PAGE_STATEMENTS = 4
 
 # Every column a write can touch, so "exactly one draft moved" is a claim about
 # the rows rather than about a redirect.
@@ -252,6 +277,7 @@ def tearDownModule():
 
 
 def _seed():
+    database.sql('insert into people (id, name, network) values (%s, %s, %s)', PERSON)
     for key, (name, status) in CAMPAIGNS.items():
         campaign_ids[key] = database.sql(
             'insert into campaigns (name, status) values (%s, %s) returning id',
@@ -259,11 +285,18 @@ def _seed():
         )[0]['id']
     for key, (campaign_key, status) in DRAFTS.items():
         draft_ids[key] = database.sql(
-            """insert into drafts (network, kind, status, body, campaign_id, approved_at)
+            """insert into drafts (network, kind, status, body, campaign_id, approved_at,
+                                  target_person)
                values ('linkedin', 'comment', %s, %s, %s,
-                       case when %s = 'approved' then now() else null end)
+                       case when %s = 'approved' then now() else null end, %s)
                returning id""",
-            (status, f'draft for the filter check: {key}', campaign_ids.get(campaign_key), status),
+            (
+                status,
+                f'draft for the filter check: {key}',
+                campaign_ids.get(campaign_key),
+                status,
+                PERSON[0] if key in PERSON_DRAFTS else None,
+            ),
         )[0]['id']
 
 
@@ -796,12 +829,14 @@ class FilterSurvivesADecisionTest(QueueFilterTestCase):
 
 
 class QueueFilterQueryCountTest(QueueFilterTestCase):
-    """The filter costs nothing: 3 queries in every state, as at `ef0cb5f`.
+    """The filter costs nothing: `PAGE_STATEMENTS` (4) statements in every state.
 
-    Narrowing the already-materialised list is what keeps it there. Narrowing
-    in SQL is correct too and costs a fourth query, because the chip row then
-    needs its own `Campaigns` read; this example is what notices the
-    difference.
+    Three of them are what the page cost at `ef0cb5f`; the fourth is the
+    recipients' message history (slice 11), which depends on the open queue
+    and not on the filter. Narrowing the already-materialised list is what
+    keeps the cost level. Narrowing in SQL is correct too and costs one
+    statement more, because the chip row then needs its own `Campaigns` read;
+    this example is what notices the difference.
     """
 
     def states(self):
@@ -827,6 +862,13 @@ class QueueFilterQueryCountTest(QueueFilterTestCase):
             1,
             f'the filter changed what the page costs: {counts}',
         )
+        self.assertEqual(set(counts.values()), {PAGE_STATEMENTS}, 'and this is what it costs')
+        # Positive control on the number: the fourth statement is the history,
+        # and it was really read — for the one person the fixture's open
+        # drafts name.
+        history = [sql for sql in measured['']['sql'] if 'FROM "interactions"' in sql]
+        self.assertEqual(len(history), 1, f'the history must be read once: {history}')
+        self.assertIn(f"'{PERSON[0]}'", history[0])
         # Positive control: the states really do render different pages, so an
         # equal cost is a statement about the page and not about a filter that
         # did nothing.
@@ -872,10 +914,14 @@ class QueueFilterQueryCountTest(QueueFilterTestCase):
     def test_the_page_reads_drafts_once_whatever_the_filter(self):
         # Names the mechanism, so a page that happened to cost the same by
         # reading `campaigns` separately could not be mistaken for this one.
+        # The open-draft read is selected on its own `FROM`: since slice 11 a
+        # second statement on this page JOINS `drafts` (the card's history
+        # statement, finding each message's campaign), and "mentions drafts"
+        # would count that join as a second read.
         for query in ('', f'?campaign={campaign_ids["partners"]}', '?needs=me'):
             with self.subTest(query=query):
                 measured = self.probe(QUERY_COUNT, PROBE_QUERY=query)
-                drafts_queries = [sql for sql in measured['sql'] if '"drafts"' in sql]
+                drafts_queries = [sql for sql in measured['sql'] if 'FROM "drafts"' in sql]
                 self.assertEqual(
                     len(drafts_queries), 1, f'the page must read drafts once: {drafts_queries}'
                 )
