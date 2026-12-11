@@ -30,6 +30,16 @@ function soc(args) {
   return JSON.parse(r.stdout);
 }
 
+// 0. The contract version. `soc contract` needs no database and prints the integer this add-on was
+//    written against; a Scout that reports another one may mean a changed output or refusal, so stop
+//    with a clear message before touching the queue (docs/add-ons.md, "What the version number is").
+const CONTRACT_VERSION = 1;
+const scoutVersion = soc(['contract']).contract_version;
+if (scoutVersion !== CONTRACT_VERSION) {
+  console.error(`this add-on was written for add-on contract version ${CONTRACT_VERSION}, but Scout at ${SCOUT_DIR} reports ${scoutVersion}: not running`);
+  process.exit(1);
+}
+
 // 1. The hand-out. --addon makes the registry apply, and its refusal (exit 3) is "not now": paused,
 //    at the daily cap, inside the minimum gap. Printed, and the run ends at 0 with nothing written.
 const rows = soc(['approved', '--addon', ADDON_NAME]);

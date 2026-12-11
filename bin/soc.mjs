@@ -4,8 +4,16 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pool, q, one, close, root, dataDir } from '../lib/db.mjs';
 import { makeFlag, makeGuards } from '../lib/cli.mjs';
+
+// lib/db.mjs opens a connection pool at module load and throws without a DATABASE_URL, so it is
+// imported lazily, in the dispatch at the bottom, and only for a command that touches the database.
+// `soc contract` and `soc help` are answered without one (NO_DATABASE below).
+let db = null;
+const q = (text, params) => db.q(text, params);
+const one = (text, params) => db.one(text, params);
+const close = () => (db ? db.close() : undefined);
+const NO_DATABASE = new Set(['help', 'contract']);
 
 const [cmd, ...rest] = process.argv.slice(2);
 const flag = makeFlag(rest);
@@ -58,6 +66,15 @@ const limitFlag = name => {
   return Number(v);
 };
 
+// THE KEYS OF A `soc approved` ROW, in order. ONE constant, read by the SELECT in commands.approved
+// (both its inner and outer select lists), by `soc help`'s approved line and by `soc contract`, so
+// the list an add-on is told about cannot disagree with the rows it receives. Adding a key means
+// appending it here at the END (docs/add-ons.md, "What the version number is"); every key must be a
+// column of `drafts`.
+// The add-on contract's version, the integer in the title of docs/add-ons.md ("version 1").
+const CONTRACT_VERSION = 1;
+const HANDOUT_KEYS = ['id', 'network', 'kind', 'target_person', 'target_url', 'target_note', 'body', 'campaign_id'];
+
 // THE CONTRACT'S FLAG TABLE, checked once before a contract command runs.
 //
 // lib/cli.mjs#makeFlag is a LOOKUP (`rest.indexOf('--' + name)`) and never looks at any other
@@ -97,8 +114,9 @@ const CONTRACT_FLAGS = {
 // carries none. A token that follows an accepted flag is consumed as that flag's value and is never
 // inspected itself; a positional token (a draft id) is not a flag and is skipped.
 function unknownFlagMessage(name) {
-  if (!Object.hasOwn(CONTRACT_FLAGS, name)) return null;   // not a contract command: stay lenient
-  const accepted = CONTRACT_FLAGS[name];
+  // `contract` is not one of the eight (it describes them) but takes no flags either.
+  if (name !== 'contract' && !Object.hasOwn(CONTRACT_FLAGS, name)) return null;   // not a contract command: stay lenient
+  const accepted = name === 'contract' ? [] : CONTRACT_FLAGS[name];
   for (let i = 0; i < rest.length; i++) {
     if (accepted.includes(rest[i])) { i += 1; continue; }  // the flag, then its value
     if (rest[i].startsWith('--')) {
@@ -110,7 +128,7 @@ function unknownFlagMessage(name) {
 
 const commands = {
   async migrate() {
-    const sql = fs.readFileSync(path.join(root, 'schema.sql'), 'utf8');
+    const sql = fs.readFileSync(path.join(db.root, 'schema.sql'), 'utf8');
     await q(sql);
     out('schema applied');
   },
@@ -359,8 +377,8 @@ const commands = {
     // Nothing is written, and withholding everything is an EMPTY QUEUE at exit 0 -- the same shape
     // as the lifecycle clause above, and the reason the output keys, order and exit code are
     // unchanged. The reports are never gated: a send that already happened must stay recordable.
-    out(await q(`select r.id, r.network, r.kind, r.target_person, r.target_url, r.target_note, r.body, r.campaign_id
-                   from (select d.id, d.network, d.kind, d.target_person, d.target_url, d.target_note, d.body, d.campaign_id,
+    out(await q(`select ${HANDOUT_KEYS.map(k => 'r.' + k).join(', ')}
+                   from (select ${HANDOUT_KEYS.map(k => 'd.' + k).join(', ')},
                                 d.approved_at, c.daily_cap, c.min_gap_min, p.sent_24h, p.mins_since_last,
                                 row_number() over (partition by d.campaign_id order by d.approved_at, d.id) as rn
                            from drafts d left join campaigns c on c.id = d.campaign_id
@@ -561,7 +579,7 @@ const commands = {
   // is cli.query(...), and a raw client has no one(), so the single-row read unwraps .rows itself.
   async sent() {
     const id = need(rest[0], 'id');
-    const cli = await pool.connect();
+    const cli = await db.pool.connect();
     try {
       await cli.query('begin');
       const d = (await cli.query(`select * from drafts where id = $1 for update`, [id])).rows[0] ?? null;
@@ -640,7 +658,7 @@ const commands = {
   // (scout-101 put `commands.sent` on this same frame, for the same two reasons.)
   async failed() {
     const id = need(rest[0], 'id');
-    const cli = await pool.connect();
+    const cli = await db.pool.connect();
     try {
       await cli.query('begin');
       const d = (await cli.query(`select * from drafts where id = $1 for update`, [id])).rows[0] ?? null;
@@ -758,13 +776,32 @@ const commands = {
 
   // soc export — JSONL backup into the data directory (SCOUT_DATA_DIR, default ./data)
   async export() {
-    const dir = flag('dir', dataDir);
+    const dir = flag('dir', db.dataDir);
     fs.mkdirSync(dir, { recursive: true });
     for (const [t, order] of [['addons', 'name'], ['people', 'id'], ['campaigns', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
       const rows = await q(`select * from ${t} order by ${order}`);
       fs.writeFileSync(path.join(dir, t + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
     }
     out('exported to ' + dir);
+  },
+
+  // soc contract — what an add-on may rely on, as one JSON object. Read-only, no flags, NO DATABASE:
+  // an add-on runs it at start-up to refuse a Scout whose contract it was not written against.
+  // `commands` and `handout_keys` are the constants the dispatch check and the approved SELECT use,
+  // so they cannot drift from what the console enforces. The integer changes only when an existing
+  // output or refusal changes meaning or a key is removed or reordered (docs/add-ons.md).
+  async contract() {
+    out({
+      contract_version: CONTRACT_VERSION,
+      commands: CONTRACT_FLAGS,
+      handout_keys: HANDOUT_KEYS,
+      exit_codes: {
+        0: 'ok',
+        1: 'unexpected failure, or the database refused or was unreachable',
+        2: 'usage: unknown command or flag, or a required argument is missing',
+        3: 'refusal by the registry (unregistered or paused add-on, cap or gap) or by draft state',
+      },
+    });
   },
 
   async help() {
@@ -774,7 +811,8 @@ const commands = {
   show <id>
   add --network --kind --url --note --body-file|--body [--facts --question --person --campaign] [--status draft|waiting]
   revise <id> --body-file|--body   (waiting|approved only; sent/skipped/draft cannot be edited)
-  approved [--addon <name>]     what is approved and waiting to be sent, one row per draft: id, network, kind, target_person, target_url, target_note, body, campaign_id (--addon: refused with exit 3 if that add-on is unregistered, paused, at its daily cap or inside its minimum gap)
+  approved [--addon <name>]     what is approved and waiting to be sent, one row per draft: ${HANDOUT_KEYS.join(', ')} (--addon: refused with exit 3 if that add-on is unregistered, paused, at its daily cap or inside its minimum gap)
+  contract                      the add-on contract as one JSON object, no database needed: contract_version, commands (each with its accepted flags), handout_keys, exit_codes; takes no flags
   addons                        the add-on registry: name, enabled, note, the per-add-on limits, and why a paused one is paused
   addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."] [--daily-cap <n>|none] [--min-gap-min <n>|none]   register an add-on, pause/resume it or set its limits; --enabled false records the reason, --enabled true clears it; omitting a flag leaves that field unchanged, "none" clears a limit (no limit of that kind)
   campaigns                     the campaign list: id, name, purpose, status, the per-campaign limits, created_at
@@ -790,14 +828,18 @@ const commands = {
 };
 
 try {
-  const fn = commands[cmd ?? 'help'];
+  const name = cmd ?? 'help';
+  const fn = Object.hasOwn(commands, name) ? commands[name] : undefined;
   if (!fn) { console.error('unknown command: ' + cmd); await commands.help(); process.exitCode = 2; }
   else {
     // The contract's flag check, once, before the command: an unknown flag on one of the eight
     // contract commands is refused here, so it can reach neither the database nor a write.
     const refusal = unknownFlagMessage(cmd);
     if (refusal) { console.error(refusal); process.exitCode = 2; }
-    else await fn();
+    else {
+      if (!NO_DATABASE.has(name)) db = await import('../lib/db.mjs');
+      await fn();
+    }
   }
 } catch (e) {
   console.error('error:', e.message);

@@ -4,15 +4,17 @@ Scout is the queue and the record. It never contacts a social network. The progr
 approved work out — posting a comment, sending a connection request — are **add-ons**: separate
 programs, outside this repository, that anyone may write and run at their own responsibility.
 
-This is the reference description of how an add-on and Scout talk. "Version 1" names this document
-and nothing else: no output of `soc` carries a version, so an add-on cannot ask which version it is
-talking to (see [What version 1 does not promise](#what-version-1-does-not-promise)). To write an
+This is the reference description of how an add-on and Scout talk. "Version 1" is the integer
+`soc contract` prints as `contract_version`, so an add-on can ask which version it is talking to
+(see [What the version number is](#what-the-version-number-is)). To write an
 add-on rather than read about one, start with the guide,
 [Writing an add-on](writing-an-add-on.md), which walks `examples/outbox-addon.mjs` through the whole
 cycle.
 
 The commands are `bin/soc.mjs`, run as `node bin/soc.mjs <command>` (written `soc <command>` from
-here on). `soc help` — a bare `soc` prints the same text — carries a one-line synopsis of each.
+here on). `soc help` — a bare `soc` prints the same text — carries a one-line synopsis of each, and
+`soc contract` prints the version, the contract commands with their flags, the hand-out keys and the
+exit codes as JSON; both work without a database.
 Every behaviour below was measured against `soc` on a scratch database, and
 [the last section](#how-this-document-is-checked) says how two tables in this file are kept true.
 
@@ -404,6 +406,36 @@ Two values the database refuses end in exit 1: a `--network` other than `linkedi
   a refusal as an empty queue. The one exception is the unknown command (exit 2), which prints the
   help on stdout and its reason on stderr.
 
+## What the version number is
+
+`soc contract` is read-only, takes no flags (an unknown flag is exit 2, like the eight contract
+commands) and needs no database or `DATABASE_URL`. It prints one JSON object, two-space indented:
+
+```json
+{
+  "contract_version": 1,
+  "commands": { "approved": ["--addon"], "show": [], "...": "..." },
+  "handout_keys": ["id", "network", "kind", "target_person", "target_url", "target_note", "body", "campaign_id"],
+  "exit_codes": { "0": "ok", "1": "…", "2": "…", "3": "…" }
+}
+```
+
+- `contract_version` is an integer, and it names this contract: the number in this document's title.
+- `commands` is the eight commands of the table above, each with the flags it accepts — the same
+  table that makes any other flag exit 2.
+- `handout_keys` is the ordered list of keys of a `soc approved` row, read from the constant the
+  SELECT uses.
+- `exit_codes` is the table of [Exit codes and streams](#exit-codes-and-streams), one line each.
+
+**When it changes.** The integer changes only when an existing output or refusal changes meaning, or
+when a key is removed or reordered. Adding a command, a flag or a trailing key to the hand-out does
+**not** change it, so an add-on must ignore keys and commands it does not know.
+
+**What it is not.** It is not an envelope: no other output carries it. It is not negotiation: there
+is no minimum-version flag, and Scout never refuses a caller for the version it was written against.
+It is a marker an add-on reads and compares with the one it was written for, and it proves nothing
+about who is calling (identity is still a claim).
+
 ## What version 1 does not promise
 
 - **Identity is a claim, not a check.** `--addon <name>` is a name the caller states. Nothing
@@ -415,8 +447,9 @@ Two values the database refuses end in exit 1: a `--network` other than `linkedi
 - **No authentication.** Whoever can run `soc` can read the queue and report. The permission is the
   database connection (`DATABASE_URL`, which `lib/db.mjs#loadEnv` reads from the environment or
   from Scout's `.env`).
-- **No version marker.** No output is wrapped in anything that names a version: `soc approved`
-  prints a bare JSON array. "Version 1" is this document's name alone.
+- **No version in any other output.** Only `soc contract` names the version. No other output is
+  wrapped in anything that carries it: `soc approved` prints a bare JSON array, and an add-on that
+  wants the version asks `soc contract` once, at start-up.
 - **Ids are strings in the hand-out.** `id` and `campaign_id` are strings in `soc approved` and
   `soc show`; the `id` in a `sent` or `failed` receipt is a number.
 - **Reporting is never gated by a stop on the hand-out.** A paused add-on can report, and a draft
@@ -448,3 +481,8 @@ measuring `soc` against a scratch database. The `approved` help line names the r
 `--addon` refusals, not the campaign's lifecycle or its limits, so a change to those stops moves no
 table here and turns no example red: it has to be re-measured, and the prose above rewritten to
 match.
+
+`test/soc-contract.test.mjs` pins `soc contract` itself: it runs without `DATABASE_URL`, its
+`commands` equal the first table of this document and `CONTRACT_FLAGS`, its `contract_version`
+equals the integer in this document's title and, with a database, its `handout_keys` equal the keys
+of a real `soc approved` row.

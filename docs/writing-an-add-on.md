@@ -76,6 +76,14 @@ reason that begins with `--` is still a reason. Read exit 2 as a malformed call:
 do not retry it in a loop — and the first time you run anything, read your own rows back
 (`select addon, count(*) from ledger group by addon`) to confirm the attribution landed.
 
+**Check the contract version first.** `node bin/soc.mjs contract` prints the version of the add-on
+contract this Scout speaks (`contract_version`, an integer) with the commands, the hand-out keys and
+the exit codes, and it needs no database. Run it once at start-up and stop with a clear message when
+the version is not the one you wrote against; the example does exactly that. The integer changes only
+when an existing output or refusal changes meaning, or a key is removed or reordered — a new command
+or a new trailing key does not change it, so ignore what you do not know.
+([What the version number is](add-ons.md#what-the-version-number-is) has the rules.)
+
 ## The loop
 
 **1. Take the work.** `soc approved --addon <name>` prints a JSON array, one row per approved draft,
