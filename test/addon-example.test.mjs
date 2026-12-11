@@ -307,6 +307,33 @@ test('a second run with the same CSV stores no second reply', { timeout: 60_000 
     'the reply must be stored under the key the example derived from the row');
 });
 
+test('a CSV of several replies is brought back in one batch: every row stored once, the same file again stores nothing',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    // Step 3 sends the whole CSV to one `soc inbound --file -` call (one transaction), so the rows are
+    // checked here, not the call count: all three replies stored, attributed, and a second run adds none.
+    await reset();
+    await socOk(['addon', '--name', NAME, '--note', 'the teaching example']);
+    const outbox = path.join(workDir, 'outbox-batch');
+    const csv = writeCsv(path.join(workDir, 'replies-batch.csv'), [
+      ['linkedin', PERSON, POST, TS, TEXT],
+      ['x', PERSON, POST, TS, 'and a second, longer reply, with commas'],
+      ['reddit', PERSON, POST, '2026-05-06 11:23', 'a third'],
+    ]);
+
+    const first = await example(outbox, csv);
+    assert.equal(first.code, 0, `the example must exit 0, got ${first.code}:\n${first.output}`);
+    assert.deepEqual(await sql(`select network, text, addon from interactions where direction = 'in' order by network`), [
+      { network: 'linkedin', text: TEXT, addon: NAME },
+      { network: 'reddit', text: 'a third', addon: NAME },
+      { network: 'x', text: 'and a second, longer reply, with commas', addon: NAME },
+    ], 'every CSV row must be stored once, whole, and attributed to the add-on');
+
+    const second = await example(outbox, csv);
+    assert.equal(second.code, 0, `the second run must exit 0, got ${second.code}:\n${second.output}`);
+    assert.equal((await counts()).i, 3, 'the same CSV again must store no reply');
+  });
+
 test('a reply file with CRLF line endings and a byte-order mark is stored exactly, and is still one reply',
   { timeout: 60_000 }, async t => {
     if (!dbUrl) return t.skip(dbNeeded);

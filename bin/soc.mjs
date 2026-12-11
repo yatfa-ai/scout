@@ -106,7 +106,7 @@ const CONTRACT_FLAGS = {
   pace: ['--network', '--addon'],
   sent: ['--url', '--outcome', '--addon'],
   failed: ['--reason', '--addon'],
-  inbound: ['--network', '--text', '--id', '--person', '--url', '--reply-to', '--kind', '--ts', '--note', '--addon'],
+  inbound: ['--network', '--text', '--id', '--person', '--url', '--reply-to', '--kind', '--ts', '--note', '--file', '--addon'],
   addon: ['--name', '--note', '--enabled', '--reason', '--daily-cap', '--min-gap-min'],
   addons: [],
 };
@@ -125,6 +125,114 @@ function unknownFlagMessage(name) {
     }
   }
   return null;
+}
+
+// ---- soc inbound: the parts the single report and the --file batch share ------------------------
+//
+// ONE derivation of a reply's default id, used by both doors, so the same report filed by flags and
+// by file lands on the SAME id and the second is a no-op. A short sha256 digest over the report's
+// own content (network, ts, kind, person, url, reply-to, text), NUL-joined so two fields cannot run
+// together; an absent field digests as the empty string. The id is `<net2>-in-<ts digits>-<digest>`.
+// `addon` is deliberately NOT in it: who reported a reply does not make it a different reply.
+function inboundId({ network, ts, kind, person, url, replyTo, text }) {
+  const digest = createHash('sha256')
+    .update([network, ts, kind, person, url, replyTo, text].map(v => v ?? '').join('\0'))
+    .digest('hex').slice(0, 12);
+  return `${network.slice(0, 2)}-in-${ts.replace(/\D/g, '').slice(0, 12)}-${digest}`;
+}
+
+// The default `ts`: the current UTC minute.
+const currentMinute = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
+
+// The one INSERT of a reply (the caller appends `returning id`), shared by both doors.
+const INBOUND_INSERT = `insert into interactions (id, ts, network, direction, kind, person, post_url, in_reply_to, text, note, addon)
+             values ($1,$2,$3,'in',$4,$5,$6,$7,$8,$9,$10) on conflict (id) do nothing`;
+
+// A line of an inbound --file uses the per-report flag names without dashes, `reply-to` spelled
+// `reply_to`. `addon` is not one of them: one call, one reporter, and that is the --addon flag.
+const INBOUND_LINE_KEYS = ['network', 'text', 'id', 'person', 'url', 'reply_to', 'kind', 'ts', 'note'];
+const INBOUND_PER_REPORT_FLAGS = CONTRACT_FLAGS.inbound.filter(f => f !== '--file' && f !== '--addon');
+
+// The whole file, parsed and checked, BEFORE the first statement: every non-blank line is a JSON
+// object with only known keys, string values, and a non-empty `network` and `text` (and `id`, when
+// given). Returns [{ line, ... }] with the 1-based physical line number; the first failure is a usage
+// refusal (exit 2, one line on stderr naming the line), so a bad file writes nothing.
+function parseInboundFile(raw) {
+  const refuse = (n, msg) => { console.error(`--file line ${n}: ${msg}`); process.exit(2); };
+  const reports = [];
+  raw.replace(/^\uFEFF/, '').split(/\r?\n/).forEach((text, i) => {
+    const n = i + 1;
+    if (!text.trim()) return;                    // blank lines (a trailing newline included) are skipped
+    let obj;
+    try { obj = JSON.parse(text); } catch (e) { refuse(n, `not valid JSON (${e.message})`); }
+    if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) refuse(n, 'expected a JSON object');
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === 'addon') refuse(n, 'a line cannot carry "addon": one call, one reporter -- pass --addon <name> on the command');
+      if (!INBOUND_LINE_KEYS.includes(k)) refuse(n, `unknown key "${k}"; accepted: ${INBOUND_LINE_KEYS.join(' ')}`);
+      if (typeof v !== 'string') refuse(n, `"${k}" must be a string, got ${JSON.stringify(v)}`);
+    }
+    for (const k of ['network', 'text', 'id']) {
+      if (Object.hasOwn(obj, k) && obj[k] === '') refuse(n, `"${k}" must not be empty`);
+    }
+    for (const k of ['network', 'text']) {
+      if (!Object.hasOwn(obj, k)) refuse(n, `"${k}" is required`);
+    }
+    reports.push({ line: n, ...obj });
+  });
+  return reports;
+}
+
+// soc inbound --file <path|-> [--addon <name>]: the JSONL batch. Everything is validated first (see
+// parseInboundFile) and the add-on resolved (exit 3 when unregistered) before the first statement;
+// then every report is written in ONE transaction, each `on conflict (id) do nothing`, so a database
+// refusal rolls the whole file back and the retry of a whole file answers `inserted: 0`.
+// ⚠️ Inside the transaction every statement goes through the dedicated `cli`, never q()/one(), which
+// run on another pooled connection and would wrap nothing (the frame commands.sent uses).
+async function inboundBatch() {
+  const refuse = msg => { console.error(msg); process.exit(2); };
+  const file = flag('file');
+  if (file == null || file === '') refuse('required: --file <path|->');
+  const clash = rest.filter(t => INBOUND_PER_REPORT_FLAGS.includes(t));
+  if (clash.length) refuse(`--file cannot be combined with ${clash[0]}: each line of the file carries its own report (only --addon applies to every line)`);
+  const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
+
+  let raw;
+  try { raw = fs.readFileSync(file === '-' ? 0 : file, 'utf8'); }
+  catch (e) { refuse(`--file ${file === '-' ? '(stdin)' : file}: ${e.message}`); }
+  const reports = parseInboundFile(raw);
+
+  if (addon !== null && !await one(`select name from addons where name = $1`, [addon])) {
+    console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
+    process.exit(3);
+  }
+  if (!reports.length) return out({ count: 0, inserted: 0, results: [] });
+
+  const defaultTs = currentMinute();               // once per run: every line without a ts shares it
+  const results = [];
+  const cli = await db.pool.connect();
+  let line = null;
+  try {
+    await cli.query('begin');
+    for (const r of reports) {
+      line = r.line;
+      const ts = r.ts ?? defaultTs;
+      const kind = r.kind ?? 'reply';
+      const person = r.person ?? null;
+      const url = r.url ?? null;
+      const replyTo = r.reply_to ?? null;
+      const id = r.id ?? inboundId({ network: r.network, ts, kind, person, url, replyTo, text: r.text });
+      const res = await cli.query(`${INBOUND_INSERT} returning id`,
+        [id, ts, r.network, kind, person, url, replyTo, r.text, r.note ?? null, addon]);
+      results.push({ id, inserted: res.rows.length === 1 });
+    }
+    await cli.query('commit');
+  } catch (e) {
+    await cli.query('rollback').catch(() => {});   // the connection may already be gone; the error below is the one to report
+    throw new Error(line === null ? e.message : `--file line ${line}: ${e.message} (nothing was written)`);
+  } finally {
+    cli.release();
+  }
+  out({ count: results.length, inserted: results.filter(r => r.inserted).length, results });
 }
 
 // THE TEMPLATE PLACEHOLDER SYNTAX (schema.sql, `templates`): `{{field}}`, `field` matching
@@ -868,6 +976,7 @@ const commands = {
   },
 
   // soc inbound --network linkedin --person id --text "..." --url ... [--id key] [--reply-to interaction_id] [--kind ...] [--ts ...] [--note ...] [--addon <name>]
+  // soc inbound --file <path|-> [--addon <name>]     a JSONL batch of the same reports, one transaction (see inboundBatch)
   //
   // The reply-received report, and the one report of the three an add-on genuinely retries: a network
   // read that saw the same reply twice, a crashed run resumed, an operator re-running the line by hand.
@@ -892,7 +1001,7 @@ const commands = {
   //
   // `--addon` attributes the in-interaction, on the same terms as commands.sent: optional (bare
   // `inbound` stores NULL), an unregistered name refused with exit 3 and no row, a PAUSED add-on
-  // accepted and attributed. ⚠️ The guard here is NOT commands.sent's code: this command is a
+  // accepted and attributed. ⚠️ The guard here is NOT commands.sent's code: the single-report path is a
   // single pooled insert, with no transaction, no `cli` and nothing to roll back, so the lookup is
   // a plain one() and the refusal is the message plus process.exit(3). It is resolved before the
   // insert, so a refusal -- usage (exit 2, trailing `--addon`) or registry (exit 3) -- writes
@@ -900,7 +1009,8 @@ const commands = {
   // it a different reply, so a retry naming the add-on is still the same row and still answers
   // `inserted: false` with its first report's attribution intact (`do nothing` updates no column).
   async inbound() {
-    const ts = flag('ts', new Date().toISOString().slice(0, 16).replace('T', ' '));
+    if (rest.includes('--file')) return inboundBatch();
+    const ts = flag('ts', currentMinute());
     const network = need(flag('network'), '--network');
     const kind = flag('kind', 'reply');
     const person = flag('person');
@@ -913,13 +1023,8 @@ const commands = {
       console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
       process.exit(3);
     }
-    const digest = createHash('sha256')
-      .update([network, ts, kind, person, url, replyTo, text].map(v => v ?? '').join('\0'))
-      .digest('hex').slice(0, 12);
-    const id = flag('id', `${network.slice(0, 2)}-in-${ts.replace(/\D/g, '').slice(0, 12)}-${digest}`);
-    const rows = await q(
-      `insert into interactions (id, ts, network, direction, kind, person, post_url, in_reply_to, text, note, addon)
-             values ($1,$2,$3,'in',$4,$5,$6,$7,$8,$9,$10) on conflict (id) do nothing returning id`,
+    const id = flag('id', inboundId({ network, ts, kind, person, url, replyTo, text }));
+    const rows = await q(`${INBOUND_INSERT} returning id`,
       [id, ts, network, kind, person, url, replyTo, text, note, addon]);
     out({ id, inserted: rows.length === 1 });
   },
@@ -1015,7 +1120,7 @@ const commands = {
   pace [--network <network>] [--addon <name>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)
-  inbound --network --text [--id --person --url --reply-to --kind --ts --note --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --addon: who filed it, refused with exit 3 if unregistered)
+  inbound --network --text [--id --person --url --reply-to --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes are given, which leave the status alone. Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);
