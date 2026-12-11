@@ -7,7 +7,7 @@ constraints and DEFAULTs in `schema.sql`, `on_delete` mirroring the foreign
 keys' delete behaviour there, English verbose names for the admin, and
 `__str__` for readable rows.
 
-`Campaigns` and `Addons` postdate that adoption and were written by hand to
+`Campaigns`, `Addons` and `Templates` postdate that adoption and were written by hand to
 the same conventions; everything below applies to them too.
 
 Every model is `managed = False`. Django owns no DDL here: `schema.sql` plus

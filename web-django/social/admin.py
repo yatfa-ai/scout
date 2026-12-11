@@ -337,13 +337,13 @@ class FrozenPrimaryKeyAdmin(admin.ModelAdmin):
     untouched, including its duplicate-key error.
 
     ⚠️ The discriminator is `pk.formfield() is None`, not `pk.editable`. Every
-    one of this project's eight models reports `editable = True` on its
+    one of this project's nine models reports `editable = True` on its
     primary key, `BigAutoField` included — `AutoFieldMixin.formfield` returns
     None instead, which is how a generated id stays out of forms. Freezing on
     `editable` would therefore add a readonly `id` row to the `campaigns`,
-    `drafts`, `leads` and `ledger` detail pages, which never showed one;
-    `formfield() is None` splits the eight cleanly 4/4. Of the four on the
-    text side, three are the writable admins that inherit this and the fourth
+    `drafts`, `leads`, `ledger` and `templates` detail pages, which never
+    showed one; `formfield() is None` splits the nine cleanly 4/5. Of the four
+    on the text side, three are the writable admins that inherit this and the fourth
     is `addons`, whose admin is view-only and inherits nothing: it renders no
     form, so there is no key to freeze. Both halves — the split, and the
     view-only exception — are pinned by
