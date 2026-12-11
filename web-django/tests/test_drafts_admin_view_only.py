@@ -58,7 +58,12 @@ def read(model):
         'view': model_admin.has_view_permission(request),
         'actions': sorted(model_admin.get_actions(request)),
         'list_display': list(model_admin.list_display),
-        'list_filter': list(model_admin.list_filter),
+        # A `list_filter` entry may be a filter CLASS (the People changelist's
+        # "whose turn" filter is), which JSON cannot carry; name it.
+        'list_filter': [
+            entry.__name__ if isinstance(entry, type) else entry
+            for entry in model_admin.list_filter
+        ],
         'search_fields': list(model_admin.search_fields),
         'ordering': list(model_admin.ordering),
     }

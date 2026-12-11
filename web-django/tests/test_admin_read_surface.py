@@ -112,7 +112,7 @@ LIST_DISPLAY = {
     ],
     'People': [
         'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status',
-        'interaction_count', 'first_seen', 'created_at',
+        'turn', 'interaction_count', 'first_seen', 'created_at',
     ],
     'Leads': [
         'id', 'person', 'person_profile_link', 'stage', 'person_headline', 'pain_preview',
@@ -130,9 +130,10 @@ LIST_DISPLAY = {
     ],
 }
 
-# Every column these two slices add, per model, with the field each one must
-# sort by: the content previews and the resolved values first, then the five
-# anchors and the "asked by" fallback.
+# Every admin-callable column the changelists carry, per model, with the field
+# each one must sort by: the content previews and the resolved values first,
+# then the five anchors, the "asked by" fallback, and the columns the later
+# slices added — the interaction's add-on, the person's turn.
 NEW_COLUMNS = {
     'Interactions': {
         'person_name': 'person_label',
@@ -154,6 +155,10 @@ NEW_COLUMNS = {
         'headline_preview': 'headline',
         'interaction_count': 'interaction_total',
         'profile_link': 'profile',
+        # Whose turn it is with a person, sorted by the direction of their
+        # latest message — an annotation like the count above it, so the header
+        # sorts without a per-row query.
+        'turn': 'last_direction',
     },
     'Leads': {
         'person_headline': 'person__headline',
@@ -369,6 +374,18 @@ from django.contrib import admin
 from social.models import Drafts, Interactions, Leads, Ledger, People, Questions
 
 
+def filter_name(entry):
+    # `list_filter` entries are field names, filter classes, or
+    # `(field, filter class)` pairs; only the first is JSON-serializable as it
+    # stands, and the class form is what the People changelist's "whose turn"
+    # filter is.
+    if isinstance(entry, type):
+        return entry.__name__
+    if isinstance(entry, (tuple, list)):
+        return '%s:%s' % (entry[0], entry[1].__name__)
+    return entry
+
+
 def read(model):
     model_admin = admin.site._registry[model]
     columns = {}
@@ -381,7 +398,7 @@ def read(model):
             }
     return {
         'list_display': list(model_admin.list_display),
-        'list_filter': list(model_admin.list_filter),
+        'list_filter': [filter_name(entry) for entry in model_admin.list_filter],
         'list_select_related': list(getattr(model_admin, 'list_select_related', None) or []),
         'ordering': list(model_admin.ordering or []),
         'columns': columns,

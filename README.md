@@ -85,7 +85,11 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   draft, and its sidebar filters by one; a reply, and anything written before campaigns
   existed, names none and says so. It names the add-on each report was filed by as well, and
   its sidebar filters by one, so the figures the `addons` pane shows can be traced to the rows
-  behind them; a report filed with no `--addon` names none and says so. `drafts` is listed
+  behind them; a report filed with no `--addon` names none and says so. The people changelist says
+  whose turn it is with each person — *needs a reply*, *reply being written* (an open draft
+  waits in the queue), *waiting on them* or *no messages yet* — and filters by it, so a person
+  who replied and was never answered no longer looks like one still waiting on us. `drafts` is
+  listed
   there too, but view-only — the queue owns its writes, and it shows which campaign each draft
   belongs to. `campaigns` is listed there as well, reached through the tab row's *Admin* link
   rather than a tab of its own, and it is the only surface that creates one. `addons` is listed
