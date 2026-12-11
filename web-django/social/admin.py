@@ -64,8 +64,10 @@ from django.db.models import (
     TextField,
 )
 from django.db.models.functions import Coalesce, Now
+from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html, format_html_join
+from django.utils.http import urlencode
 
 from . import queue
 from .links import web_href
@@ -1141,6 +1143,11 @@ class AddonsAdmin(admin.ModelAdmin):
         The same window and the same clock as the gate's own count
         (`ADDON_PACE_SQL`), so the number the operator reads here is the
         number `soc approved` compares against `daily_cap`.
+
+        ⚠️ Not a link, unlike `failed` and `replies`: this is a 24-hour window
+        on `drafts.sent_at`, while `interactions.ts` is text and the
+        Interactions changelist has no equivalent window, so a link would open
+        a list larger than the number shown.
         """
         return obj.sent_24h_total
 
@@ -1154,6 +1161,23 @@ class AddonsAdmin(admin.ModelAdmin):
         """
         return obj.last_sent_at
 
+    @staticmethod
+    def _figure_link(total, changelist, query):
+        """`total` as an anchor to `changelist` filtered by `query`, or plain at zero.
+
+        ⚠️ Only the two figures whose rows the target changelist can select
+        exactly are linked: `failed` and `replies`. `sent_24h` is deliberately
+        NOT. It is a 24-hour window on `drafts.sent_at`, while
+        `interactions.ts` is text and the Interactions changelist has no
+        equivalent window, so a link would open a list larger than the number
+        shown.
+        """
+        if not total:
+            return total
+        return format_html(
+            '<a href="{}?{}">{}</a>', reverse(changelist), urlencode(query), total
+        )
+
     @admin.display(description='failed, last attempt', ordering='failed_total')
     def failed(self, obj):
         """Drafts whose LAST send attempt this add-on reported as failed.
@@ -1165,8 +1189,20 @@ class AddonsAdmin(admin.ModelAdmin):
         re-approval or on a later send, so a draft that failed and then went
         out is still counted: the column reads "these came back", and
         `last_failed` says when the newest one did.
+
+        A positive count is a link to the drafts changelist filtered by
+        `fail_addon` — the very column the count is taken over
+        (`Drafts.filter(fail_addon=OuterRef('pk'))`) — so the list it opens has
+        exactly as many rows as the figure shows. Zero stays a plain `0`: a link
+        to an empty list would promise rows that are not there. The name goes
+        through `urlencode`, so one with a space or an `&` survives the query
+        string, and the anchor through `format_html`, the module's convention.
         """
-        return obj.failed_total
+        return self._figure_link(
+            obj.failed_total,
+            'admin:social_drafts_changelist',
+            {'fail_addon__name__exact': obj.name},
+        )
 
     @admin.display(description='last failed', ordering='last_failed_at')
     def last_failed(self, obj):
@@ -1175,8 +1211,17 @@ class AddonsAdmin(admin.ModelAdmin):
 
     @admin.display(description='replies', ordering='replies_total')
     def replies(self, obj):
-        """The in-direction interactions this add-on filed (`soc inbound`)."""
-        return obj.replies_total
+        """The in-direction interactions this add-on filed (`soc inbound`).
+
+        A positive count links to the interactions changelist filtered by this
+        add-on and `direction=in`, which selects the same rows the count does
+        (`Interactions.filter(addon=..., direction='in')`). Zero stays plain.
+        """
+        return self._figure_link(
+            obj.replies_total,
+            'admin:social_interactions_changelist',
+            {'addon__name__exact': obj.name, 'direction__exact': 'in'},
+        )
 
     @admin.display(description='last reply', ordering='last_reply_ts')
     def last_reply(self, obj):
