@@ -392,6 +392,18 @@ test('an outbox that cannot be written is reported failed: the draft goes back t
       'nothing went out — no ledger row, no out-interaction — and the reply was still brought back');
   });
 
+test('the example stops with a clear message, before reading the queue, when soc contract reports another version', { timeout: 30_000 }, async () => {
+  // A stand-in checkout whose `soc` answers only `contract`, with version 2: any other command would
+  // exit non-zero, so a run that went on to the hand-out would not print the version message.
+  const standIn = path.join(workDir, 'stand-in-other-version');
+  fs.mkdirSync(path.join(standIn, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(standIn, 'bin', 'soc.mjs'),
+    "if (process.argv[2] !== 'contract') process.exit(9);\nconsole.log(JSON.stringify({ contract_version: 2 }));\n");
+  const r = await example(path.join(workDir, 'outbox-version'), path.join(workDir, 'no-such.csv'), NAME, standIn);
+  assert.equal(r.code, 1, `got ${r.code}:\n${r.output}`);
+  assert.match(r.stderr, /written for add-on contract version 1, but Scout at .* reports 2/);
+});
+
 test('the example imports nothing outside node built-ins and uses no network API', () => {
   const src = fs.readFileSync(examplePath, 'utf8');
 
