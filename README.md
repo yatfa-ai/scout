@@ -42,6 +42,7 @@ cp .env.example .env            # set DATABASE_URL
 node bin/soc.mjs migrate        # apply schema.sql (idempotent)
 npm run web                     # http://127.0.0.1:4177
 node bin/soc.mjs help           # CLI reference (incl. `pace`: last send and sends in 24h, for add-ons that pace themselves)
+node bin/soc.mjs campaigns      # the campaigns: id, name, purpose, status and limits (`soc campaign --name …` creates or changes one)
 ```
 
 ## Configuration
