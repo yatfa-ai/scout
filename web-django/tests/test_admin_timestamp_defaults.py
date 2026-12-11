@@ -94,7 +94,7 @@ OPERATOR_SUPPLIED = {
 ADD_FORM_FIELDS = {
     'People': [
         'id', 'name', 'network', 'profile', 'headline', 'followers', 'segment',
-        'relevance', 'first_seen', 'status',
+        'relevance', 'first_seen', 'status', 'attributes',
     ],
     'Leads': ['person', 'stage', 'source_url', 'pain', 'next_step'],
     # The campaigns add form is where a campaign comes into existence, and

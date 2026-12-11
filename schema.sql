@@ -303,3 +303,12 @@ CREATE TABLE IF NOT EXISTS templates (
   created_at  timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS templates_campaign_name_uniq ON templates(campaign_id, name);
+
+-- Per-target values: a free-form string-valued object on each person (`first_name`, `topic`, ...),
+-- the place a template's `{{field}}` placeholder would one day take its value from. STORAGE ONLY.
+-- Nothing reads this column to render, approve or send anything: no template is filled in from it,
+-- and "one text, one approval" (web-django/social/queue.py#approve updates exactly one `drafts`
+-- row) is untouched. Keys follow the placeholder syntax `[a-z][a-z0-9_]*` and values are strings;
+-- `soc person --attr/--attrs` checks both before it writes. The database itself only requires the
+-- column to be a JSON object (NOT NULL, default `{}`), so an old row reads as `{}`, never NULL.
+ALTER TABLE people ADD COLUMN IF NOT EXISTS attributes jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(attributes) = 'object');

@@ -47,16 +47,22 @@ try {
        r.daily_cap ?? null, r.min_gap_min ?? null]);
   }
 
-  // `status` is the one column the minimal operator record leaves out (README: "Importing your own
+  // `attributes` rides in the explicit column list because `soc export` is `select *`: left out, a
+  // restore would drop every person's per-target values with exit 0. It is bound as JSON text, as the
+  // interactions leg binds `stats`, and an absent key (a dump written before the column existed, or
+  // an operator-written record) restores as `{}`: the column is NOT NULL, so an explicit NULL would
+  // roll the whole import back.
+  //
+  // `status` is the one other column the minimal operator record leaves out (README: "Importing your own
   // records"), and it is NOT NULL: an absent key arrives as an explicit NULL, which overrides the
   // column default and rolls the whole import back. So the default is written here, where the record
   // can actually take it; a record that carries a status is inserted exactly as before.
   for (const p of read('people')) {
     await cli.query(
-      `insert into people (id,name,network,profile,headline,followers,segment,relevance,first_seen,status)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict (id) do nothing`,
+      `insert into people (id,name,network,profile,headline,followers,segment,relevance,first_seen,status,attributes)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb) on conflict (id) do nothing`,
       [p.id, p.name, p.network, p.profile, p.headline, p.followers, p.segment, p.relevance, p.first_seen,
-       p.status ?? 'watching']);
+       p.status ?? 'watching', JSON.stringify(p.attributes ?? {})]);
   }
 
   // campaigns before drafts: drafts.campaign_id points at them. Ids are kept (so each draft's

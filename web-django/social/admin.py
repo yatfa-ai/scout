@@ -44,10 +44,13 @@ Long text is shown as one truncated line (`_preview`): a changelist cell is a
 scanning surface, and the full value is one click away on the detail page.
 """
 
+import re
 from datetime import timedelta
 
+from django import forms
 from django.contrib import admin
 from django.contrib.admin.utils import display_for_value
+from django.core.exceptions import ValidationError
 from django.db.models import (
     Count,
     DateTimeField,
@@ -208,6 +211,43 @@ def _link(url, label):
     # `_preview` of a whitespace-only value is the empty string, which would
     # render as a blank cell; the empty marker is the honest cell there.
     return _preview(url) or None
+
+
+# `people.attributes` keys follow the template placeholder syntax (schema.sql, `templates`), the
+# same pattern `soc person --attr` checks in bin/soc.mjs.
+ATTRIBUTE_KEY = re.compile(r'[a-z][a-z0-9_]*')
+
+
+class AttributesField(forms.JSONField):
+    """The admin box for `people.attributes`: a JSON object of string values.
+
+    Two things the stock `forms.JSONField` gets wrong for this column. An empty
+    box cleans to None, and `attributes` is NOT NULL (default `{}`), so an
+    operator clearing the box would hit a database error on save; here an empty
+    box is `{}`. And it accepts any JSON (a list, a number), where the column's
+    CHECK allows only an object. The same two rules `soc person` applies are
+    checked here, so the admin cannot store a key a placeholder could never name
+    or a value that is not a string. Storage only: nothing reads the object.
+    """
+
+    def to_python(self, value):
+        if value in self.empty_values:
+            return {}
+        parsed = super().to_python(value)
+        if parsed is None:
+            return {}
+        if not isinstance(parsed, dict):
+            raise ValidationError('Enter a JSON object, for example {"first_name": "Ann"}.', code='invalid')
+        for key, item in parsed.items():
+            if not ATTRIBUTE_KEY.fullmatch(key):
+                raise ValidationError(
+                    'Attribute key "%(key)s": a key is [a-z][a-z0-9_]*.', code='invalid', params={'key': key}
+                )
+            if not isinstance(item, str):
+                raise ValidationError(
+                    'Attribute "%(key)s": the value must be a string.', code='invalid', params={'key': key}
+                )
+        return parsed
 
 
 class EmptyTextIsNullAdmin(admin.ModelAdmin):
@@ -476,6 +516,11 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     # LinkedIn URL and wants the person behind it had no way to search for it.
     search_fields = ('id', 'name', 'headline', 'relevance', 'profile')
     ordering = ('-created_at',)
+
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        if db_field.name == 'attributes':
+            kwargs.setdefault('form_class', AttributesField)
+        return super().formfield_for_dbfield(db_field, request, **kwargs)
 
     def get_readonly_fields(self, request, obj=None):
         """The frozen primary key plus, on the change form, the history row.
