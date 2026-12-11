@@ -61,6 +61,7 @@ from django.db.models import (
     TextField,
 )
 from django.db.models.functions import Coalesce, Now
+from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 
 from . import queue
@@ -1166,6 +1167,37 @@ class AddonsAdmin(admin.ModelAdmin):
         return reason
 
 
+class FailureOnRecordFilter(admin.SimpleListFilter):
+    """"Last attempt" on the Drafts changelist: a failure is on record.
+
+    One choice, `a failure on record`, selecting `failed_at IS NOT NULL` — the
+    same condition the `last failure` column renders a value for, so the cell
+    and the filter selecting it cannot disagree.
+
+    ⚠️ It is a LAST-ATTEMPT record, not a state. `soc failed` stamps
+    `fail_reason`/`failed_at`/`fail_addon` and returns the draft to `waiting`;
+    nothing clears them on re-approval, so a draft that failed once and then
+    went out reads "a failure on record" for good. The label says what is
+    stored and never "currently failing".
+
+    An unknown value (`?failure=nonsense`, `?failure=`) narrows nothing and the
+    changelist still renders every row: the parameter is claimed whatever its
+    value, which keeps it out of Django's redirect for a parameter no filter
+    owns, and no choice reads as selected.
+    """
+
+    title = 'last attempt'
+    parameter_name = 'failure'
+
+    def lookups(self, request, model_admin):
+        return (('recorded', 'a failure on record'),)
+
+    def queryset(self, request, queryset):
+        if self.value() == 'recorded':
+            return queryset.filter(failed_at__isnull=False)
+        return queryset
+
+
 @admin.register(Drafts)
 class DraftsAdmin(admin.ModelAdmin):
     """View-only: the approval queue owns every write to `drafts`.
@@ -1186,8 +1218,12 @@ class DraftsAdmin(admin.ModelAdmin):
 
     list_display = (
         'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at', 'sent_at',
+        'last_failure',
     )
-    list_filter = ('status', 'network', 'kind', 'campaign')
+    # `fail_addon` and the "last attempt" filter last: "which add-on reported
+    # this failure" is what makes `AddonsAdmin`'s "N failures" traceable to the
+    # drafts behind it, the way `InteractionsAdmin` filters on `addon`.
+    list_filter = ('status', 'network', 'kind', 'campaign', 'fail_addon', FailureOnRecordFilter)
     search_fields = ('body', 'target_note', 'target_url')
     # `campaign` and `target_person` each render the related row's own label,
     # so load both with the draft: without this each column costs one query
@@ -1195,6 +1231,33 @@ class DraftsAdmin(admin.ModelAdmin):
     # default).
     list_select_related = ('campaign', 'target_person')
     ordering = ('-created_at',)
+
+    @admin.display(description='last failure', ordering='failed_at')
+    def last_failure(self, obj):
+        """The last send attempt that did not go out, and who reported it.
+
+        `AddonsAdmin` says "runner-a: 1 failure"; those reports are rows HERE,
+        and a failed draft returns to `waiting` looking exactly like a
+        never-attempted one, so this is the only place the figure traces to a
+        message. Reads `failed_at` plus `obj.fail_addon_id` — `addons.name` IS
+        the key, so the raw column already reads as the name and
+        `fail_addon` stays out of `list_select_related` (no join, no fetch per
+        row).
+
+          * "2026-12-10 14:02 by runner-a" — a failure attributed to an add-on;
+          * "2026-12-10 14:02 (no add-on)" — reported without `--addon`;
+          * the admin's empty marker — no failure on record.
+
+        ⚠️ A LAST-ATTEMPT record, never "currently failing": nothing clears it
+        on re-approval, so an approved or sent draft can still carry one. The
+        attribution is a claim the add-on makes about itself, as on the model.
+        """
+        if obj.failed_at is None:
+            return self.get_empty_value_display()
+        when = timezone.localtime(obj.failed_at).strftime('%Y-%m-%d %H:%M')
+        if obj.fail_addon_id is None:
+            return f'{when} (no add-on)'
+        return f'{when} by {obj.fail_addon_id}'
 
     def has_add_permission(self, request):
         return False

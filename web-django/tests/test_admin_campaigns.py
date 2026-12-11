@@ -119,6 +119,7 @@ ACTION_CHECKBOX = 1
 # `get_actions` — so a drafts row is one cell narrower.
 DRAFTS_LIST_DISPLAY = [
     'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at', 'sent_at',
+    'last_failure',
 ]
 DRAFTS_ACTION_CHECKBOX = 0
 

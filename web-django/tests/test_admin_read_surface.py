@@ -129,7 +129,7 @@ LIST_DISPLAY = {
     # belongs on a view-only admin.
     'Drafts': [
         'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at',
-        'sent_at',
+        'sent_at', 'last_failure',
     ],
 }
 
@@ -169,6 +169,8 @@ NEW_COLUMNS = {
         'person_profile_link': 'person__profile',
     },
     'Ledger': {'url_link': 'url'},
+    # The last send attempt that did not go out, sorted by when it failed.
+    'Drafts': {'last_failure': 'failed_at'},
 }
 
 MODEL_URLS = {
@@ -1009,7 +1011,8 @@ class AdminListingTest(unittest.TestCase):
         # "Which campaign" is the question this spine exists to answer, and on
         # a changelist that is a filter rather than a column.
         self.assertEqual(
-            self.admins['Drafts']['list_filter'], ['status', 'network', 'kind', 'campaign']
+            self.admins['Drafts']['list_filter'],
+            ['status', 'network', 'kind', 'campaign', 'fail_addon', 'FailureOnRecordFilter'],
         )
 
     def test_leads_keep_their_own_ordering(self):
