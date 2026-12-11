@@ -2,9 +2,11 @@
 
 Per the v2 conventions (knowledge scout-3) the admin is how people, leads,
 questions, campaigns and the send log are maintained; only the approval queue
-gets a custom UI, and it has one: `/queue/`. All seven tables are registered
-here, `drafts` view-only because that queue owns its writes (see
-`DraftsAdmin`).
+gets a custom UI, and it has one: `/queue/`. All eight tables are registered
+here: `drafts` view-only because that queue owns its writes (see
+`DraftsAdmin`), and `addons` view-only because its levers belong to `soc
+addon` — though its health and last report, which no CLI command shows, are
+read here (see `AddonsAdmin`).
 
 The changelists carry the content the Node screen (`web/index.html`, the
 parity reference) puts in front of the operator, so each of its panes is
@@ -40,12 +42,22 @@ from datetime import timedelta
 
 from django.contrib import admin
 from django.contrib.admin.utils import display_for_value
-from django.db.models import Count, IntegerField, Max, OuterRef, Q, Subquery, TextField
+from django.db.models import (
+    Count,
+    DateTimeField,
+    F,
+    IntegerField,
+    Max,
+    OuterRef,
+    Q,
+    Subquery,
+    TextField,
+)
 from django.db.models.functions import Coalesce, Now
 from django.utils.html import format_html, format_html_join
 
 from .links import web_href
-from .models import Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions
+from .models import Addons, Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions
 
 admin.site.site_header = 'Yatfa Scout admin'
 admin.site.site_title = 'Yatfa Scout'
@@ -307,12 +319,16 @@ class FrozenPrimaryKeyAdmin(admin.ModelAdmin):
     untouched, including its duplicate-key error.
 
     ⚠️ The discriminator is `pk.formfield() is None`, not `pk.editable`. Every
-    one of this project's six models reports `editable = True` on its primary
-    key, `BigAutoField` included — `AutoFieldMixin.formfield` returns None
-    instead, which is how a generated id stays out of forms. Freezing on
-    `editable` would therefore add a readonly `id` row to the `drafts`,
-    `leads` and `ledger` detail pages, which never showed one; `formfield()
-    is None` splits the six cleanly 3/3. Both halves are pinned by
+    one of this project's eight models reports `editable = True` on its
+    primary key, `BigAutoField` included — `AutoFieldMixin.formfield` returns
+    None instead, which is how a generated id stays out of forms. Freezing on
+    `editable` would therefore add a readonly `id` row to the `campaigns`,
+    `drafts`, `leads` and `ledger` detail pages, which never showed one;
+    `formfield() is None` splits the eight cleanly 4/4. Of the four on the
+    text side, three are the writable admins that inherit this and the fourth
+    is `addons`, whose admin is view-only and inherits nothing: it renders no
+    form, so there is no key to freeze. Both halves — the split, and the
+    view-only exception — are pinned by
     `tests/test_admin_primary_key_frozen.py`.
 
     Renaming a row on purpose is not provided here, and this is not a
@@ -653,6 +669,303 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         readable exactly when an operator is wondering why nothing went out.
         """
         return obj.last_sent_at
+
+
+@admin.register(Addons)
+class AddonsAdmin(admin.ModelAdmin):
+    """View-only: the registry's health and last report, read; its levers written by `soc addon`.
+
+    An add-on registers itself, pauses and resumes, and takes its limits
+    through `soc addon` (`bin/soc.mjs#commands.addon`), the one writer of this
+    table. Before this slice that CLI and `soc addons` were also the only way
+    to READ it — and `soc addons` prints the eight registry columns with no
+    figure, so "is it sending, when did it last report, has it been failing"
+    had no answer anywhere. This pane is that answer, standing on the same
+    rows `soc approved` enforces against: an operator who sees a paused add-on
+    reads the reason and the stamp `soc addon --enabled false --reason`
+    recorded, and one about to raise or lift a limit reads the very figure
+    the gate compares it with.
+
+    View-only on the `DraftsAdmin` precedent, for a different reason: there
+    the queue owns every write, and here the levers are deliberately
+    CLI-shaped — `--enabled false` records the reason and the stamp together,
+    `--enabled true` clears both, an omitted flag leaves its field alone and
+    `none` clears a limit. A generic change form would write those columns
+    one at a time and none of those rules. So the listing and the detail page
+    stay, for inspection, and nothing writes; `get_actions` empties with the
+    delete permission, so the changelist offers no bulk action over the
+    registry either.
+
+    Neither mixin applies. `EmptyTextIsNullAdmin` guards what a form cleans
+    and this admin builds none. `FrozenPrimaryKeyAdmin` would freeze `name` on
+    a change form that cannot be reached — the key is `text`, so on *type* it
+    does reach a form, which is why `tests/test_admin_primary_key_frozen.py`
+    carries this admin as that census's view-only exception.
+    """
+
+    list_display = (
+        'name',
+        'state',
+        'note_preview',
+        'daily_cap',
+        'min_gap_min',
+        'sent_24h',
+        'last_sent',
+        'failed',
+        'last_failed',
+        'replies',
+        'last_reply',
+    )
+    # `created_at` is `editable=False`, which takes it out of the default
+    # detail-page fieldsets (`models.py` says why), and the changelist above
+    # gives the row to the figures instead of to the stamp — so the detail
+    # page is the one place on this surface where it is read.
+    readonly_fields = ('created_at', 'last_failure')
+    # `soc addons` prints the registry ordered by name, and the pane follows:
+    # an alphabetical roster is the one an operator scans for a name.
+    ordering = ('name',)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_queryset(self, request):
+        """Annotate every figure on the pane, in one query.
+
+        Six of the eleven columns stand on a registry row and none of them is
+        the row's own: two on what the add-on SENT, two on the attempts it
+        reported FAILED, two on the REPLIES it filed. Each is a correlated
+        subquery riding the main query — the shape `bin/soc.mjs
+        #ADDON_PACE_SQL` itself has (`where i.addon = $1`) — so the page costs
+        the same statements at any number of add-ons and no figure is ever
+        read per row.
+
+        Why subqueries and not the join aggregates `CampaignsAdmin` uses one
+        table over: these figures come from TWO reverse relations,
+        `Interactions.addon` and `Drafts.fail_addon`, and two LEFT JOINs in
+        one aggregate statement multiply each other's rows (an add-on with
+        three sends and two failed drafts joins to six), so a plain `Count`
+        over either side reads the product. `distinct=True` would repair the
+        number and still pay the product; a subquery per figure never meets
+        the other side.
+
+        ⚠️ `sent_24h` and `last_sent` mirror `ADDON_PACE_SQL` EXACTLY, because
+        those are the figures `soc approved` compares `daily_cap` and
+        `min_gap_min` against, and a pane that disagreed with the gate on some
+        row would be worse than no pane:
+
+          * an OUT-direction interaction attributed to the add-on, joined
+            through its draft to `drafts.sent_at` — never `interactions.ts` or
+            `ledger.at`, the two text stamps a cast reads in the server's
+            timezone (the rule `ADDON_PACE_SQL` states and `schema.sql`
+            repeats), and never `ledger.addon`, which reaches no draft;
+          * no `status = 'sent'` filter. This is where the pane deliberately
+            differs from `CampaignsAdmin`: the gate reads the stamp alone, so
+            a draft carrying a `sent_at` its status does not vouch for counts
+            here exactly as it counts there.
+
+        The window is cut on the DATABASE's clock (`Now()`, which renders as
+        `STATEMENT_TIMESTAMP()` on PostgreSQL) for the reason
+        `CampaignsAdmin.get_queryset` gives: it is the clock the gate reads.
+
+        `failed` and `last_failed` read the THIRD report, `soc failed`, which
+        writes no row of its own: it stamps the draft (`fail_reason`,
+        `failed_at`) and names its author in `drafts.fail_addon`. So the count
+        is of DRAFTS carrying this add-on's LAST-attempt record — one record
+        per draft, overwritten by the next attempt and cleared by nothing, not
+        even by a later successful send — and never a history of failures.
+        The stamp and the full reason on the detail page (`last_failure`)
+        come from one ordering, so they always name the same attempt.
+
+        `replies` and `last_reply` read the IN-direction interactions the
+        add-on filed (`soc inbound --addon`). `last_reply` is `interactions.ts`
+        AS STORED — text, operator-supplied through `--ts`, sometimes with a
+        leading `~` — which is why it is a column of its own beside the two
+        timestamptz ones rather than merged with them: a `Max` over text orders
+        bytewise, the same order the interactions changelist already sorts by
+        (`-ts`), and says nothing about the instant.
+
+        A row attributed to nobody (`addon IS NULL` — the honest reading for
+        every report filed before attribution existed or without the flag)
+        belongs to no add-on: it enters none of these subqueries, so it
+        appears in no figure and the pane's figures fall short of the fleet's
+        by exactly the unattributed reports.
+
+        `Coalesce` on the three counts: a subquery over no rows answers NULL,
+        and "nothing sent in the window" is a measurement — `0` — not a
+        missing value. The three `last_*` columns want the opposite: NULL
+        means "never", which the admin renders as its empty marker.
+        """
+        sent = Interactions.objects.filter(addon=OuterRef('pk'), direction='out')
+        received = Interactions.objects.filter(addon=OuterRef('pk'), direction='in')
+        failed = Drafts.objects.filter(fail_addon=OuterRef('pk'))
+        # NULLS LAST is load-bearing: PostgreSQL puts NULLs FIRST in a
+        # descending sort, so without it a row whose `fail_addon` is set and
+        # whose `failed_at` is not (nothing in this project writes one, a
+        # hand edit can) would stand in as the latest attempt with no stamp.
+        latest_failure = failed.order_by(F('failed_at').desc(nulls_last=True), '-pk')
+        # `.order_by()` on each count and each `Max` clears any default
+        # ordering, so the subquery groups by the attribution column alone.
+        return (
+            super()
+            .get_queryset(request)
+            .annotate(
+                sent_24h_total=Coalesce(
+                    Subquery(
+                        sent.filter(draft__sent_at__gt=Now() - timedelta(hours=24))
+                        .order_by()
+                        .values('addon')
+                        .annotate(n=Count('*'))
+                        .values('n'),
+                        output_field=IntegerField(),
+                    ),
+                    0,
+                    output_field=IntegerField(),
+                ),
+                last_sent_at=Subquery(
+                    sent.order_by()
+                    .values('addon')
+                    .annotate(latest=Max('draft__sent_at'))
+                    .values('latest'),
+                    output_field=DateTimeField(),
+                ),
+                failed_total=Coalesce(
+                    Subquery(
+                        failed.order_by()
+                        .values('fail_addon')
+                        .annotate(n=Count('*'))
+                        .values('n'),
+                        output_field=IntegerField(),
+                    ),
+                    0,
+                    output_field=IntegerField(),
+                ),
+                last_failed_at=Subquery(
+                    latest_failure.values('failed_at')[:1],
+                    output_field=DateTimeField(),
+                ),
+                # The detail page's full reason (`last_failure`); it rides the
+                # same query rather than costing the change page a second one.
+                last_fail_reason=Subquery(
+                    latest_failure.values('fail_reason')[:1],
+                    output_field=TextField(),
+                ),
+                replies_total=Coalesce(
+                    Subquery(
+                        received.order_by()
+                        .values('addon')
+                        .annotate(n=Count('*'))
+                        .values('n'),
+                        output_field=IntegerField(),
+                    ),
+                    0,
+                    output_field=IntegerField(),
+                ),
+                last_reply_ts=Subquery(
+                    received.order_by()
+                    .values('addon')
+                    .annotate(latest=Max('ts'))
+                    .values('latest'),
+                    output_field=TextField(),
+                ),
+            )
+        )
+
+    @admin.display(description='state', ordering='enabled')
+    def state(self, obj):
+        """`active` or `paused`: the registry's own two words for its one flag.
+
+        `soc approved` refuses a paused add-on as "paused" and `soc addon
+        --enabled false` is what makes it one, so the column says what the CLI
+        says rather than a third vocabulary of its own.
+        """
+        return 'active' if obj.enabled else 'paused'
+
+    @admin.display(description='note', ordering='note')
+    def note_preview(self, obj):
+        return _preview(obj.note)
+
+    @admin.display(description='sent, last 24h', ordering='sent_24h_total')
+    def sent_24h(self, obj):
+        """Sends in the last 24 hours — the figure an add-on's daily cap counts.
+
+        The same window and the same clock as the gate's own count
+        (`ADDON_PACE_SQL`), so the number the operator reads here is the
+        number `soc approved` compares against `daily_cap`.
+        """
+        return obj.sent_24h_total
+
+    @admin.display(description='last sent', ordering='last_sent_at')
+    def last_sent(self, obj):
+        """When this add-on last sent a draft, or the empty marker if never.
+
+        The instant its minimum gap is measured back from (`ADDON_PACE_SQL`'s
+        `mins_since_last`), so it stays readable exactly when an operator is
+        wondering why nothing went out.
+        """
+        return obj.last_sent_at
+
+    @admin.display(description='failed, last attempt', ordering='failed_total')
+    def failed(self, obj):
+        """Drafts whose LAST send attempt this add-on reported as failed.
+
+        Not a history count. `soc failed` keeps one record per draft —
+        `fail_reason`, `failed_at`, `fail_addon` — and the next attempt
+        overwrites it, so this is how many drafts currently carry a failure
+        with this add-on's name on it. Nothing clears the record on
+        re-approval or on a later send, so a draft that failed and then went
+        out is still counted: the column reads "these came back", and
+        `last_failed` says when the newest one did.
+        """
+        return obj.failed_total
+
+    @admin.display(description='last failed', ordering='last_failed_at')
+    def last_failed(self, obj):
+        """When the newest of those attempts was reported, or the empty marker."""
+        return obj.last_failed_at
+
+    @admin.display(description='replies', ordering='replies_total')
+    def replies(self, obj):
+        """The in-direction interactions this add-on filed (`soc inbound`)."""
+        return obj.replies_total
+
+    @admin.display(description='last reply', ordering='last_reply_ts')
+    def last_reply(self, obj):
+        """The `ts` of the newest reply this add-on filed, AS STORED.
+
+        Text, not an instant: `interactions.ts` is whatever the report passed
+        to `--ts`, sometimes with a leading `~`, and it is never cast (the
+        reason `ADDON_PACE_SQL` keeps its window off it). It is therefore
+        sorted and shown beside the two `timestamptz` columns rather than
+        merged with them — "last reply" cannot be compared with "last sent".
+        """
+        return obj.last_reply_ts
+
+    @admin.display(description='last failure')
+    def last_failure(self, obj):
+        """The full reason of the newest failure this add-on reported.
+
+        The changelist's `last_failed` is that attempt's stamp; this is its
+        reason whole, because `soc failed` stores what the add-on said (a
+        rate limit, a login wall) and that sentence is what explains a
+        paused add-on. Both come from one ordering (`get_queryset`), so they
+        always describe the same attempt.
+
+        Only a saved row can reach this — the admin is view-only, so no add
+        form exists — but an unsaved instance is still answered honestly
+        rather than trusted not to arrive. A missing reason is answered as
+        the admin's own empty marker because a readonly METHOD that returns
+        None renders as the word "None", where a readonly *field* does not.
+        """
+        reason = None if obj is None or obj.pk is None else obj.last_fail_reason
+        if reason is None:
+            return self.get_empty_value_display()
+        return reason
 
 
 @admin.register(Drafts)

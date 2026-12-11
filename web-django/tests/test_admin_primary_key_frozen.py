@@ -31,9 +31,12 @@ Two halves, the convention of the sibling modules:
      Postgres). `drafts`, `ledger`, `leads` and `campaigns` are the control:
      their `BigAutoField` key reaches no form, so freezing must not give their
      detail pages a key row they never had — which is why `CampaignsAdmin`
-     does not inherit the mixin at all. That half also pins *why* the guard
-     reads `pk.formfield() is None` — `pk.editable` is `True` on all seven
-     models and discriminates nothing.
+     does not inherit the mixin at all. `addons` is a second control of
+     another kind: its key is `text` and so reaches a form by *type*, but
+     `AddonsAdmin` is view-only, renders no form, and inherits nothing
+     either. That half also pins *why* the guard reads `pk.formfield() is
+     None` — `pk.editable` is `True` on all eight models and discriminates
+     nothing.
   2. rendered writes, against a scratch database built from `schema.sql` by
      `tests/_db.py` — the change page's own HTML, both destructive arms, both
      add-form arms, and an ordinary edit on each of the five writable admins.
@@ -77,6 +80,13 @@ OPERATOR_SUPPLIED_KEY = {
 # no-op — and this is where that decision is pinned rather than assumed.
 DATABASE_GENERATED_KEY = ('Drafts', 'Ledger', 'Leads', 'Campaigns')
 
+# The third kind: a `text PRIMARY KEY` (`addons.name`) that reaches a form by
+# type, on an admin that is view-only (`AddonsAdmin`, like `DraftsAdmin`). The
+# guard's discriminator cannot tell it from the three writable ones above, so
+# the exception is pinned by name: the mixin is not inherited, the key is not
+# frozen, and it never reaches a *rendered* form because there is none.
+VIEW_ONLY_TEXT_KEY = 'Addons'
+
 # --- fixture ---------------------------------------------------------------
 
 ANNA = 'li:anna'
@@ -117,7 +127,9 @@ import json
 import django
 django.setup()
 from django.contrib import admin
-from social.models import Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions
+from social.models import (
+    Addons, Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions,
+)
 
 
 class _User:
@@ -171,7 +183,9 @@ def read(model):
 
 print(json.dumps({
     m.__name__: read(m)
-    for m in (People, Drafts, Interactions, Questions, Ledger, Leads, Campaigns)
+    for m in (
+        People, Drafts, Interactions, Questions, Ledger, Leads, Campaigns, Addons,
+    )
 }))
 """
 
@@ -444,7 +458,7 @@ class AdminKeyDeclarationTest(unittest.TestCase):
     def test_a_database_generated_key_is_left_alone(self):
         # The control, and the reason the guard asks whether the key reaches a
         # form rather than whether it is `editable`: `editable` is True on all
-        # seven keys, `BigAutoField` included (`AutoFieldMixin.formfield`
+        # eight keys, `BigAutoField` included (`AutoFieldMixin.formfield`
         # returns None instead), so freezing on it would put a readonly `id`
         # row on these four detail pages, which never had one.
         for model in self.admins:
@@ -455,8 +469,10 @@ class AdminKeyDeclarationTest(unittest.TestCase):
                 )
         self.assertEqual(
             sorted(m for m, d in self.admins.items() if d['pk_reaches_a_form']),
-            sorted(OPERATOR_SUPPLIED_KEY),
-            '`formfield() is None` is what splits the seven keys',
+            sorted(list(OPERATOR_SUPPLIED_KEY) + [VIEW_ONLY_TEXT_KEY]),
+            '`formfield() is None` is what splits the eight keys, four to a side: '
+            'the three writable text keys, and the view-only one that the next '
+            'example keeps unfrozen',
         )
         for model in DATABASE_GENERATED_KEY:
             with self.subTest(model=model):
@@ -468,6 +484,33 @@ class AdminKeyDeclarationTest(unittest.TestCase):
                     f'{model}: nothing to freeze — the key reaches no form',
                 )
                 self.assertNotIn(declared['pk'], declared['change_fieldset_fields'])
+
+    def test_the_view_only_text_key_is_not_frozen(self):
+        # `Addons.name` is a `text PRIMARY KEY`, so by type it is everything
+        # the guard exists for — and the guard would still be wrong to apply
+        # it, because `AddonsAdmin` is view-only: no add or change form can be
+        # reached, so there is no submitted key to keep off an instance, and a
+        # mixin that froze one would only suggest an edit path the registry
+        # does not have (its levers are `soc addon`'s). Pinned by name rather
+        # than left to the split above, which cannot see the difference.
+        #
+        # What the admin does declare readonly is its own two display fields
+        # (the registered stamp and the full last failure, which no form
+        # carries), so the claim is about the KEY and nothing else.
+        addons = self.admins[VIEW_ONLY_TEXT_KEY]
+        self.assertTrue(
+            addons['pk_reaches_a_form'],
+            'premise: a text key is the kind the guard freezes on a writable admin',
+        )
+        self.assertEqual(addons['pk_type'], 'TextField')
+        for form in ('readonly_on_add', 'readonly_on_change'):
+            with self.subTest(form=form):
+                self.assertNotIn(
+                    addons['pk'],
+                    addons[form],
+                    f'{VIEW_ONLY_TEXT_KEY}: the mixin is deliberately not inherited, '
+                    'so the key is frozen on no form',
+                )
 
 
 # --- the rendered half -----------------------------------------------------
