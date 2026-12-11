@@ -167,6 +167,43 @@ node bin/import.mjs             # load them all back, campaigns before the draft
 `data/` is git-ignored: it contains real contacts and message text, so it does not belong in
 this repository. Keep backups somewhere private.
 
+## Importing your own records
+
+`node bin/import.mjs` reads the same JSONL files for two jobs: restoring a full `soc export`
+backup, and loading records you wrote yourself. A dump carries every column; your own file may
+carry only the keys marked required below, and the rest take the stated defaults. Every file is
+optional (a missing one is reported and skipped), and the whole import is one transaction: a bad
+record rolls back everything and exits 1.
+
+| File | Required | Optional keys, and what an absent one becomes |
+|------|----------|-----------------------------------------------|
+| `people.jsonl` | `id`, `name`, `network` | `status` → `watching`; `profile`, `headline`, `followers`, `segment`, `relevance`, `first_seen` → NULL |
+| `campaigns.jsonl` | `name` | `id` — carry it only for a dump's own campaign. Without it the campaign is keyed by its name, and a re-run keeps the one already in the database. `purpose`, `daily_cap`, `min_gap_min` → NULL; `status` → `active`; `created_at` → now |
+| `drafts.jsonl` | `network`, `kind`, `body` | `id` — see below. `campaign` — the campaign **name**, resolved to `campaign_id`: the campaigns file is read first, so the name may be one you import in the same run or one already in the database. `status` → `waiting`; `created_at` → now; every other column → NULL |
+
+A draft you write yourself has no `id`: it is inserted as a new row unless a draft with the same
+`network`, `kind`, `target_person`, `body` and `campaign_id` already exists (NULL matches NULL), in
+which case it is skipped and the count is reported — re-running the same file inserts nothing. Such
+a draft may only be `draft` or `waiting`: the import is a bulk path and never creates an `approved`
+or `sent` draft, because approval is one click on one draft in the queue (`soc approved` hands out
+only what a person approved). A draft that carries an `id` is a restore and keeps its status and its
+timestamps exactly as written.
+
+An unknown `campaign` name, or a `campaign` and a `campaign_id` that disagree, rolls the whole
+import back with a message naming the line and the name — never a silently empty `campaign_id`.
+
+```jsonl
+# people.jsonl
+{"id":"ann","name":"Ann","network":"x"}
+# campaigns.jsonl
+{"name":"Alpha","purpose":"find design partners"}
+# drafts.jsonl
+{"network":"linkedin","kind":"comment","target_person":"ann","body":"Hello Ann — …","campaign":"Alpha"}
+```
+
+`node bin/import.mjs` prints `imported:` with the row counts per table, then the number of skipped
+duplicates when there was one.
+
 ## Lead funnel
 
 `people` holds contacts; `leads` holds one row per person (`leads.person` is unique) with a
