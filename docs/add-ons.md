@@ -395,7 +395,7 @@ Two values the database refuses end in exit 1: a `--network` other than `linkedi
 |------|---------|--------|--------|
 | 0 | the command ran | the result: JSON, or a plain string | empty |
 | 1 | unexpected failure — the database cannot be reached or is not migrated, or a value it refuses | empty | `error: …` |
-| 2 | usage — a missing argument, a flag without its value (`--addon` as the last token), an unknown command | empty; the unknown command also prints the help | one line |
+| 2 | usage — a missing argument, a flag without its value (`--addon` as the last token), an unknown command, or an unknown flag on a contract command: a misspelled `--addon` (`--addonn`) is refused here, on the hand-out and on the reports alike, instead of being read as no `--addon` | empty; the unknown command also prints the help | one line; an unknown flag also names the flags that command accepts |
 | 3 | state refusal — well formed, and the state says no | empty | one line |
 
 - JSON is printed with two-space indentation. A plain-string result — `no such draft`,
@@ -431,8 +431,6 @@ Two values the database refuses end in exit 1: a `--network` other than `linkedi
 - **Only `soc inbound` is retry-safe.** A retried `soc sent` or `soc failed` exits 3.
 - **An unknown id is not an error** on `soc sent` and `soc failed`: exit 0, `no such draft`.
 - **The hand-out is not a lease.** Nothing is reserved between two calls.
-- **An unknown flag is ignored, not refused.** A misspelled `--addon` (`--addonn`) is the same as no
-  `--addon`: the report is accepted and attributed to nobody.
 
 ## How this document is checked
 
