@@ -71,6 +71,14 @@ is in `MODELS` for that reason and its bulk rows each store a `url`, so
 changelist whose column set changed by replacement rather than addition is not
 the one left unguarded.
 
+The interactions changelist's add-on cell is the one column that example
+deliberately leaves unmeasured: it reads the row's own `addon_id` rather than a
+`select_related` hop, so the rows that must be measured are rows that NAME an
+add-on — the opposite of the bulk rows, which leave it null and therefore cost
+nothing to not load. `InteractionsAddonCostTest` seeds those, and
+`InteractionsAddonTest` is the content half of the same column: which add-on a
+report was filed by, in the cell and in the sidebar.
+
 The eighth, the add-on registry, is measured in `tests/test_admin_addons.py`
 instead: its rows carry no foreign key for this module's bulk insert to
 populate, and what must not grow with its page is the six figures it counts,
@@ -96,7 +104,7 @@ OPERATOR = 'admin-read-tests-operator'
 LIST_DISPLAY = {
     'Interactions': [
         'id', 'ts', 'network', 'direction', 'kind', 'person_name', 'post_url_link',
-        'draft', 'campaign_name', 'text_preview',
+        'draft', 'campaign_name', 'addon_name', 'text_preview',
     ],
     'Questions': [
         'id', 'date', 'network', 'question_preview', 'url_link', 'asker_or_role', 'to_us',
@@ -132,6 +140,9 @@ NEW_COLUMNS = {
         'post_url_link': 'post_url',
         # Two hops from the interaction: the draft's campaign, by name.
         'campaign_name': 'draft__campaign__name',
+        # The row's own add-on column: `addons.name` IS the key, so the cell
+        # sorts by the column it reads and joins nothing.
+        'addon_name': 'addon',
     },
     'Questions': {
         'question_preview': 'question',
@@ -257,6 +268,34 @@ INTERACTIONS = [
 CAMPAIGNED_OUT = {'i-camp-out'}
 # Expected message count per person: `select count(*) ... where person = id`.
 EXPECTED_COUNTS = {'li:anna': 2, 'li:boris': 1, 'x:vera': 0}
+
+# The add-on a report was filed by, for the two attribution examples: two
+# registered add-ons and three reports between them — two sends and a reply,
+# which is the shape `AddonsAdmin`'s figures count ("runner-a: 1 send,
+# 1 reply"). The fourth row names NOBODY, which is how every report written
+# before attribution existed reads.
+ADDON_A = 'runner-a'
+ADDON_B = 'runner-b'
+ADDONS = (ADDON_A, ADDON_B)
+ADDON_NOTE = 'sends approved comments'
+
+# id, direction, addon, ts. Distinct stamps on purpose: the changelist orders
+# by `-ts`, so equal ones would leave the filtered page's order to the
+# database and the examples below could not state which row comes first.
+ADDON_INTERACTIONS = [
+    ('i-addon-out-a', 'out', ADDON_A, '2026-11-22 09:00'),
+    ('i-addon-out-b', 'out', ADDON_B, '2026-11-22 10:00'),
+    ('i-addon-in-a', 'in', ADDON_A, '2026-11-22 11:00'),
+    ('i-addon-anon', 'in', None, '2026-11-22 12:00'),
+]
+# What the `runner-a` choice must return: its reply and its send, newest first.
+RUNNER_A_ROWS = ['i-addon-in-a', 'i-addon-out-a']
+
+ADDON_REPORT_TEXT = 'a report filed by an add-on'
+# The recipient the seeded reports name, in no `people` row on purpose: a
+# message count is asserted per person (`EXPECTED_COUNTS`), so a report
+# addressed to Anna would move one while the attribution examples are live.
+ADDON_RECIPIENT = 'rd:runner-target'
 
 QUESTION_TEXT = 'How do you measure the payback of agents when they write code?'
 ANSWER_TEXT = 'There is a ledger and an approval queue; we count by what was sent.'
@@ -405,6 +444,30 @@ def changelist(model, query='', client=None):
     response = client.get(changelist_url(model) + query)
     body = response.content.decode('utf-8')
     return {'status': response.status_code, 'rows': rows_of(body), 'html': body}
+
+
+SECTION = re.compile(r'<details data-filter-title="([^"]*)"[^>]*>(.*?)</details>', re.S)
+CHOICE = re.compile(r'<a[^>]*href="([^"]*)"[^>]*>(.*?)</a>', re.S)
+
+
+def sidebar_of(body):
+    # Every filter section with the choices it offers, as (href, label) pairs.
+    # An empty list when the changelist filters nothing: a claim that the
+    # sidebar offers a choice must fail there, not pass on a query string the
+    # example composed for itself.
+    if '<nav id="changelist-filter"' not in body:
+        return []
+    nav = body.split('<nav id="changelist-filter"')[1].split('</nav>')[0]
+    return [
+        {
+            'title': title,
+            'choices': [
+                (entities.unescape(href), text_of(label))
+                for href, label in CHOICE.findall(section)
+            ],
+        }
+        for title, section in SECTION.findall(nav)
+    ]
 """
 
 MIGRATE_AND_CREATE_OPERATOR = """
@@ -421,7 +484,15 @@ print('ok')
 """
 
 RENDER_CHANGELIST = HTTP_PRELUDE + """
-print(json.dumps(changelist(os.environ['PROBE_MODEL'], os.environ.get('PROBE_QUERY', ''))))
+page = changelist(os.environ['PROBE_MODEL'], os.environ.get('PROBE_QUERY', ''))
+print(json.dumps({
+    'status': page['status'],
+    'rows': rows_of(page['html']),
+    # The sidebar as rendered, section by section: a filter claim is a claim
+    # about a LINK, and the lookup name in its `href` is Django's to choose.
+    'filters': sidebar_of(page['html']),
+    'html': page['html'],
+}))
 """
 
 # A click-through claim is a claim about an `href`, and `rows_of()` strips
@@ -597,6 +668,114 @@ def _seed():
     )
 
 
+def _register_addon(name, note=None):
+    """Register an add-on, as `soc addon <name>` does; `note` is optional."""
+    database.sql('insert into addons (name, note) values (%s, %s)', (name, note))
+
+
+def _file_report(interaction_id, direction, addon, ts, text=ADDON_REPORT_TEXT):
+    """The interaction `soc sent` (out) or `soc inbound` (in) writes for `addon`.
+
+    An out row names the plain fixture draft, exactly as the fixture's own
+    campaign-less send does, and a reply names none — so both rows render the
+    way the rows beside them already do and only the add-on cell is new.
+    """
+    database.sql(
+        """insert into interactions (id, ts, network, direction, kind, person, text,
+                                      draft_id, addon)
+           values (%s, %s, 'linkedin', %s, %s, %s, %s, %s, %s)""",
+        (
+            interaction_id,
+            ts,
+            direction,
+            'comment' if direction == 'out' else 'reply',
+            ADDON_RECIPIENT,
+            text,
+            draft_id if direction == 'out' else None,
+            addon,
+        ),
+    )
+
+
+def seed_addon_reports(case):
+    """The two add-ons and the four reports the attribution examples read.
+
+    `case.addCleanup` removes them, so no other example in this module ever
+    sees a page with an add-on column filled in.
+    """
+    for name in ADDONS:
+        _register_addon(name, ADDON_NOTE)
+    for interaction_id, direction, addon, ts in ADDON_INTERACTIONS:
+        _file_report(interaction_id, direction, addon, ts)
+    case.addCleanup(_remove_addon_reports)
+
+
+def _remove_addon_reports():
+    # Referencing rows first: `interactions.addon` carries no `ON DELETE`, so
+    # the database refuses an add-on that a report still names.
+    database.sql(
+        'delete from interactions where id = any(%s)',
+        ([row[0] for row in ADDON_INTERACTIONS],),
+    )
+    database.sql('delete from addons where name = any(%s)', (list(ADDONS),))
+
+
+# The cost example's own rows, keyed by a prefix nothing else uses: an add-on
+# `cost:a:<n>` and the report `cost:r:<n>` that names it, so a range of them is
+# one statement to add, re-attribute or remove.
+COST_ADDON_PREFIX = 'cost:a:'
+COST_REPORT_PREFIX = 'cost:r:'
+
+
+def _add_cost_addons(first, last):
+    """Register add-ons `first`..`last`, one per report that will name one."""
+    database.sql(
+        """insert into addons (name)
+           select %s || g from generate_series(%s::int, %s::int) g""",
+        (COST_ADDON_PREFIX, first, last),
+    )
+
+
+def _add_cost_reports(first, last, addon):
+    """Reports `first`..`last`, every one filed by `addon`, dated onto page 1."""
+    database.sql(
+        """insert into interactions (id, ts, network, direction, kind, person, text, addon)
+           select %s || g, '2026-12-01 10:00', 'linkedin', 'out', 'comment', %s, %s, %s
+           from generate_series(%s::int, %s::int) g""",
+        (COST_REPORT_PREFIX, ADDON_RECIPIENT, ADDON_REPORT_TEXT, addon, first, last),
+    )
+
+
+def _reattribute_cost_reports(first, last):
+    """Report `n` names add-on `n`: one add-on per row, none shared."""
+    database.sql(
+        """update interactions set addon = %s || g
+           from generate_series(%s::int, %s::int) g
+           where interactions.id = %s || g""",
+        (COST_ADDON_PREFIX, first, last, COST_REPORT_PREFIX),
+    )
+
+
+def _delete_cost_rows(first, last):
+    # Referencing rows first: `interactions.addon` carries no `ON DELETE`, so
+    # the database refuses an add-on that a report still names.
+    database.sql(
+        'delete from interactions where id = any(%s)',
+        ([f'{COST_REPORT_PREFIX}{n}' for n in range(first, last + 1)],),
+    )
+    database.sql(
+        'delete from addons where name = any(%s)',
+        ([f'{COST_ADDON_PREFIX}{n}' for n in range(first, last + 1)],),
+    )
+
+
+def _remove_cost_rows():
+    # The prefix match covers every phase the example can leave behind, since
+    # it only ever adds rows and the last phase deletes a range of them.
+    database.sql('delete from interactions where id like %s', (f'{COST_REPORT_PREFIX}%',))
+    database.sql('delete from addons where name like %s', (f'{COST_ADDON_PREFIX}%',))
+
+
 def _add_bulk_rows(volume):
     """`volume` more people, each with one interaction, lead, question and
     draft, plus `volume` campaigns (one per bulk draft) and `volume` ledger
@@ -764,10 +943,12 @@ class AdminListingTest(unittest.TestCase):
 
     def test_the_direction_filter_comes_first_on_interactions(self):
         # "Replies to us" is `direction = 'in'`: one click, not a default view.
-        # The campaign sits last, where `DraftsAdmin` puts its own.
+        # The campaign sits where `DraftsAdmin` puts its own, and the add-on
+        # after it: the figures on the add-on registry count THESE rows, so
+        # "which add-on filed this report" is asked of this changelist.
         self.assertEqual(
             self.admins['Interactions']['list_filter'],
-            ['direction', 'network', 'kind', 'draft__campaign'],
+            ['direction', 'network', 'kind', 'draft__campaign', 'addon'],
         )
 
     def test_leads_load_the_person_with_the_lead(self):
@@ -780,6 +961,11 @@ class AdminListingTest(unittest.TestCase):
         # `('draft',)` alone loads the draft and leaves `obj.draft.campaign` a
         # further fetch per row — measured on this harness, a full page went
         # from 8 queries to 107 without it.
+        #
+        # `addon` is deliberately ABSENT, and pinning the list whole is what
+        # keeps it out: the add-on column reads `obj.addon_id` off the row it
+        # already has, so a `select_related` here would buy a join the page
+        # never reads (`InteractionsAddonCostTest` measures that cell instead).
         self.assertEqual(
             self.admins['Interactions']['list_select_related'],
             ['draft', 'draft__campaign'],
@@ -847,6 +1033,15 @@ class ChangelistTestCase(unittest.TestCase):
     def cell(self, model, row, column):
         """One row's value for a `list_display` column."""
         return row[LIST_DISPLAY[model].index(column) + ACTION_CHECKBOX[model]]
+
+    def filter_choices(self, page, title):
+        """One sidebar section's choices, as the `(href, label)` pairs it renders."""
+        sections = [section for section in page['filters'] if section['title'] == title]
+        self.assertEqual(
+            len(sections), 1, f'the sidebar renders no {title!r} filter: {page["filters"]!r}'
+        )
+        # JSON carries a tuple as a list; the pairs read as pairs again here.
+        return [tuple(choice) for choice in sections[0]['choices']]
 
     def row_with(self, page, model, column, value):
         matches = [r for r in page['rows'] if self.cell(model, r, column) == value]
@@ -956,6 +1151,154 @@ class InteractionsCampaignTest(ChangelistTestCase):
             {self.cell('Interactions', row, 'campaign_name') for row in filtered['rows']},
             {CAMPAIGN_NAME},
             'and the column must agree with the filter it was selected by',
+        )
+
+
+class InteractionsAddonTest(ChangelistTestCase):
+    """The add-on a report was filed by: in a cell, and in the sidebar.
+
+    `AddonsAdmin` (scout-139) answers "is runner-a sending, and when did it
+    last report", but its figures had no way back to the rows they count:
+    `interactions.addon` was stored on every attributed report and read on no
+    pane, so "runner-a: 1 send, 1 reply" ended at a number. The cell answers
+    that question one row at a time and the filter answers it for all of an
+    add-on's rows — and they must agree, because the filter selects on the
+    very column the cell renders.
+
+    ⚠️ The filter is READ off the rendered sidebar, never composed: Django
+    names the lookup after the field the filter compares against, `addons
+    .name` is that key, so the link reads `?addon__name__exact=…` and not the
+    `?addon__exact=…` the brief expected. A filter dropped from `list_filter`
+    renders no such link at all, so these examples fail on that mutant from
+    the rendered side while the metadata pin fails from the other.
+    """
+
+    def setUp(self):
+        super().setUp()
+        seed_addon_reports(self)
+        self.page = self.changelist('Interactions')
+
+    def test_the_page_names_each_add_on_against_its_own_row(self):
+        # The whole page, not one row: a column that named the same add-on on
+        # every row — or on none — must not pass by getting one cell right.
+        named = {
+            self.cell('Interactions', row, 'id'): self.cell('Interactions', row, 'addon_name')
+            for row in self.page['rows']
+        }
+        expected = {interaction_id: '-' for interaction_id, *_ in INTERACTIONS}
+        for interaction_id, _direction, addon, _ts in ADDON_INTERACTIONS:
+            expected[interaction_id] = '-' if addon is None else addon
+        self.assertEqual(
+            named, expected, 'every row must name exactly the add-on that filed it'
+        )
+
+    def test_the_add_on_filter_returns_exactly_that_add_on_s_rows(self):
+        hrefs = [href for href, _label in self.filter_choices(self.page, 'add-on')]
+        self.assertIn(
+            f'?addon__name__exact={ADDON_A}',
+            hrefs,
+            'the sidebar must offer runner-a, and name the lookup after the key it '
+            'compares against',
+        )
+        filtered = self.changelist('Interactions', f'?addon__name__exact={ADDON_A}')
+        self.assertEqual(
+            [self.cell('Interactions', row, 'id') for row in filtered['rows']],
+            RUNNER_A_ROWS,
+            'the filter must return runner-a\'s reply and its send, and no other row',
+        )
+        self.assertEqual(
+            {self.cell('Interactions', row, 'addon_name') for row in filtered['rows']},
+            {ADDON_A},
+            'and the column must agree with the filter that selected it',
+        )
+
+    def test_the_filter_offers_the_rows_that_name_no_add_on(self):
+        # A report filed with no `--addon` is real data rather than a gap, and
+        # the empty choice is how an operator reaches those rows. Django
+        # labels it with the admin's own empty marker, so the choice says the
+        # same word as the cell it finds.
+        self.assertIn(('?addon__isnull=True', '-'), self.filter_choices(self.page, 'add-on'))
+        unattributed = self.changelist('Interactions', '?addon__isnull=True')
+        self.assertEqual(
+            {self.cell('Interactions', row, 'id') for row in unattributed['rows']},
+            {interaction_id for interaction_id, *_ in INTERACTIONS} | {'i-addon-anon'},
+            'the empty choice must return every unattributed report and no attributed one',
+        )
+        row = self.row_with(unattributed, 'Interactions', 'id', 'i-addon-anon')
+        self.assertEqual(
+            self.cell('Interactions', row, 'addon_name'), '-', 'nothing stored is the marker'
+        )
+
+
+class InteractionsAddonCostTest(ChangelistTestCase):
+    """The add-on cell and its filter cost no statement per row and none per add-on.
+
+    `NoQueryPerRowTest` cannot see this cell, for the reason its own helper
+    warns about: a null foreign key costs nothing to not load, so its 120 bulk
+    interactions — every one with `addon` NULL — measure the column exactly as
+    well as no column at all. The rows measured here NAME an add-on, so
+    reading the related object (`obj.addon`, the shape every other FK column
+    here uses with `list_select_related`) would cost a fetch per row while
+    reading the raw column (`obj.addon_id`) costs none.
+
+    Three renders, one statement count:
+
+      A. one add-on, a full page of rows naming it — a hundred attributed cells;
+      B. a hundred add-ons, the same rows re-attributed one each — the same
+         cells under a sidebar offering a hundred choices;
+      C. one add-on, one attributed row — A's sidebar over a single cell.
+
+    A per-row cost splits C from A; a per-add-on cost splits B from A.
+    """
+
+    # The changelist's own page size: enough rows to fill it, so a cost per row
+    # is a hundred statements and not one.
+    COST_ROWS = 100
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(_remove_cost_rows)
+
+    def statements(self):
+        """One render of the interactions changelist: its statements and its rows."""
+        measured = self.probe(QUERY_COUNT, PROBE_MODELS=json.dumps(['interactions']))
+        page = measured['interactions']
+        self.assertEqual(page['status'], 200)
+        return page
+
+    def test_the_add_on_cell_and_its_filter_cost_no_statement_per_row_or_per_add_on(self):
+        _add_cost_addons(1, 1)
+        _add_cost_reports(1, self.COST_ROWS, addon=f'{COST_ADDON_PREFIX}1')
+        one_addon = self.statements()
+
+        _add_cost_addons(2, self.COST_ROWS)
+        _reattribute_cost_reports(2, self.COST_ROWS)
+        hundred_addons = self.statements()
+
+        _delete_cost_rows(2, self.COST_ROWS)
+        one_row = self.statements()
+
+        # Positive controls: the three renders differed exactly where a cost
+        # could hide, so an equal count is a statement about the page and not
+        # about three renders of the same thing.
+        self.assertEqual(one_addon['rows'], self.COST_ROWS, 'A must measure a full page')
+        self.assertEqual(
+            hundred_addons['rows'], self.COST_ROWS, 'B must measure that same page'
+        )
+        self.assertEqual(
+            one_row['rows'], 1 + len(INTERACTIONS), 'C must measure one attributed row'
+        )
+        self.assertEqual(
+            hundred_addons['queries'],
+            one_addon['queries'],
+            f'the sidebar reads the registry per add-on: {one_addon["queries"]} statements '
+            f'at one add-on → {hundred_addons["queries"]} at a hundred',
+        )
+        self.assertEqual(
+            one_row['queries'],
+            one_addon['queries'],
+            f'the cell costs a statement per row: {one_row["queries"]} at one attributed '
+            f'row → {one_addon["queries"]} at a full page',
         )
 
 
@@ -1305,6 +1648,12 @@ class NoQueryPerRowTest(ChangelistTestCase):
     MODELS = ['interactions', 'people', 'leads', 'questions', 'drafts', 'ledger', 'campaigns']
 
     def test_the_changelists_issue_the_same_queries_at_a_full_page_of_rows(self):
+        # The interactions figure carries ONE more statement than it did before
+        # the add-on filter arrived: `RelatedFieldListFilter` reads the registry
+        # once per render to draw its choices. Constant in the row count, so it
+        # is invisible to this comparison, and constant in the registry size
+        # too — which is `InteractionsAddonCostTest`'s claim, measured there on
+        # rows that name an add-on (these bulk rows leave it null).
         before = self.probe(QUERY_COUNT, PROBE_MODELS=json.dumps(self.MODELS))
         _add_bulk_rows(BULK_ROWS)
         try:

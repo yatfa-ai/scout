@@ -364,8 +364,9 @@ class Interactions(models.Model):
     # inbound` for an in one). A CLAIM the add-on states about itself, not an
     # authenticated identity, and NULL for every row written before
     # attribution existed or filed without the flag. `editable=False` for the
-    # reason as `Drafts.fail_addon`: a record, not a field to type, and
-    # deliberately on none of this table's panes. `PROTECT` likewise.
+    # reason as `Drafts.fail_addon`: a record, not a field to type — read on
+    # the interactions changelist (`InteractionsAdmin.addon_name` and its
+    # filter) and on none of this table's forms. `PROTECT` likewise.
     addon = models.ForeignKey(
         Addons,
         models.PROTECT,

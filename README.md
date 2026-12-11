@@ -83,14 +83,17 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   readable without opening a detail page. The interactions changelist — the record of what
   actually went out — also names the campaign each message was sent under, reached through its
   draft, and its sidebar filters by one; a reply, and anything written before campaigns
-  existed, names none and says so. `drafts` is listed there too, but view-only — the
-  queue owns its writes, and it shows which campaign each draft belongs to. `campaigns` is
-  listed there as well, reached through the tab row's *Admin* link rather than a tab of its
-  own, and it is the only surface that creates one. `addons` is listed there too, view-only as
-  well: its pause and limit levers stay with `soc addon`. It is the one surface that shows what
-  an add-on has reported back — the drafts whose last send attempt it reported as failed, with
-  the reason and the time, and the replies it filed — beside its sends in the last 24 hours and
-  its last send. The six columns `schema.sql` gives a `DEFAULT now()` — `created_at` on `people`,
+  existed, names none and says so. It names the add-on each report was filed by as well, and
+  its sidebar filters by one, so the figures the `addons` pane shows can be traced to the rows
+  behind them; a report filed with no `--addon` names none and says so. `drafts` is listed
+  there too, but view-only — the queue owns its writes, and it shows which campaign each draft
+  belongs to. `campaigns` is listed there as well, reached through the tab row's *Admin* link
+  rather than a tab of its own, and it is the only surface that creates one. `addons` is listed
+  there too, view-only as well: its pause and limit levers stay with `soc addon`. It is the one
+  surface that shows what an add-on has reported back — the drafts whose last send attempt it
+  reported as failed, with the reason and the time, and the replies it filed — beside its sends
+  in the last 24 hours and its last send. The six columns `schema.sql` gives a `DEFAULT now()` —
+  `created_at` on `people`,
   `drafts`, `campaigns`, `leads` and `addons`, plus `leads.updated_at` — are the database's to
   fill, so adding a person, a campaign or a lead needs no hand-typed timestamp, a correction
   leaves `created_at` exactly as it was, and advancing a lead bumps `updated_at` the way
