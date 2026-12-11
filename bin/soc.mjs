@@ -58,6 +58,56 @@ const limitFlag = name => {
   return Number(v);
 };
 
+// THE CONTRACT'S FLAG TABLE, checked once before a contract command runs.
+//
+// lib/cli.mjs#makeFlag is a LOOKUP (`rest.indexOf('--' + name)`) and never looks at any other
+// token, so before this check a flag NAME nobody read was the same as no flag at all: `soc approved
+// --addonn runner-a` handed out the queue at exit 0 with a PAUSED add-on, and `soc sent <id> --url …
+// --addonn runner-a` stored the send with `ledger.addon` NULL, counted against no add-on's cap. A
+// misspelled VALUE was already refused (exit 3, unregistered), so the asymmetry was the defect: the
+// name was unchecked and the value was not.
+//
+// The eight commands below are the add-on contract (docs/add-ons.md, its `contract:commands`
+// table). Each accepts exactly the flags its `soc help` line names, in that line's order, and
+// test/soc-unknown-flag.test.mjs reads BOTH and compares them, so this table cannot drift from the
+// help an add-on author reads. Everything else `soc help` lists -- filing and editing drafts,
+// campaigns, the operator's queue, question, person, export, migrate, help -- stays lenient: that
+// is the operator's console, not the contract, and out of this check's scope.
+//
+// EVERY FLAG IN THE TABLE TAKES A VALUE. There is no boolean among them (`--enabled` is spelled
+// `--enabled true|false`), and that is what makes the walk below sound: the token after an accepted
+// flag is that flag's VALUE whatever it looks like, so `--reason "--addonn"` is a reason and
+// `--text "--not-a-flag"` is a text. Any other token beginning `--` is unknown, and an unknown flag
+// is a usage refusal -- exit 2, the code every other malformed call in this file already uses: one
+// line on stderr naming the flag and the flags the command does accept, NOTHING on stdout, no
+// database access and nothing written. The check runs in the dispatch below, before the command
+// function, so it can only ever refuse.
+const CONTRACT_FLAGS = {
+  approved: ['--addon'],
+  show: [],
+  pace: ['--network', '--addon'],
+  sent: ['--url', '--outcome', '--addon'],
+  failed: ['--reason', '--addon'],
+  inbound: ['--network', '--text', '--id', '--person', '--url', '--reply-to', '--kind', '--ts', '--note', '--addon'],
+  addon: ['--name', '--note', '--enabled', '--reason', '--daily-cap', '--min-gap-min'],
+  addons: [],
+};
+
+// The one-line usage refusal for an unknown flag on a contract command, or null when the call
+// carries none. A token that follows an accepted flag is consumed as that flag's value and is never
+// inspected itself; a positional token (a draft id) is not a flag and is skipped.
+function unknownFlagMessage(name) {
+  if (!Object.hasOwn(CONTRACT_FLAGS, name)) return null;   // not a contract command: stay lenient
+  const accepted = CONTRACT_FLAGS[name];
+  for (let i = 0; i < rest.length; i++) {
+    if (accepted.includes(rest[i])) { i += 1; continue; }  // the flag, then its value
+    if (rest[i].startsWith('--')) {
+      return `unknown flag ${rest[i]} for ${name}; accepted: ${accepted.length ? accepted.join(' ') : 'none'}`;
+    }
+  }
+  return null;
+}
+
 const commands = {
   async migrate() {
     const sql = fs.readFileSync(path.join(root, 'schema.sql'), 'utf8');
@@ -118,9 +168,11 @@ const commands = {
   // The reporting half of the per-add-on limits: an add-on paces itself off this command, so
   // without `--addon` it has to pace itself off the FLEET's figure -- counting every other add-on's
   // sends against its own cap, and reading another add-on's send as its own last send. The flag was
-  // accepted and discarded before this slice (`flag('network')` was the only thing read, and
-  // lib/cli.mjs#makeFlag validates no unknown flag), so `soc pace --addon x` answered the global
-  // number at exit 0: the worst shape, a wrong answer that looks like an answer.
+  // accepted and discarded before this slice (`flag('network')` was the only thing read, and nothing
+  // looked at the other tokens on the line), so `soc pace --addon x` answered the global number at
+  // exit 0: the worst shape, a wrong answer that looks like an answer. An unknown flag is now
+  // refused before this command runs (CONTRACT_FLAGS, above the commands), so a misspelled
+  // `--addon` on `soc pace` is a usage refusal and never the fleet's number.
   //
   // The per-add-on figure is ADDON_PACE_SQL -- the same constant the gate in commands.approved
   // enforces, so what an add-on is told and what it is held to are one query.
@@ -740,7 +792,13 @@ const commands = {
 try {
   const fn = commands[cmd ?? 'help'];
   if (!fn) { console.error('unknown command: ' + cmd); await commands.help(); process.exitCode = 2; }
-  else await fn();
+  else {
+    // The contract's flag check, once, before the command: an unknown flag on one of the eight
+    // contract commands is refused here, so it can reach neither the database nor a write.
+    const refusal = unknownFlagMessage(cmd);
+    if (refusal) { console.error(refusal); process.exitCode = 2; }
+    else await fn();
+  }
 } catch (e) {
   console.error('error:', e.message);
   process.exitCode = 1;

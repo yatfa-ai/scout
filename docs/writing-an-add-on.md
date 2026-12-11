@@ -64,14 +64,17 @@ pause, the daily cap and the minimum gap are checked only when the flag is there
 `soc failed` and `soc inbound` it is what attributes the report: without it the row is stored with
 `addon` NULL, attributed to nobody, and counted against no add-on's cap.
 
-⚠️ **An unknown flag is ignored, not refused.** `lib/cli.mjs#makeFlag` reads only a flag somebody
-asks for, so a misspelled `--addon` runs as if you had named nobody — at exit 0, which is the worst
-shape, a wrong answer that looks like an answer. Measured on a scratch database: `soc approved
---addonn real-name` against a **paused** add-on printed the whole queue at exit 0, and `soc sent 1
---url … --addonn real-name` stored the send with `ledger.addon` NULL. The one case that is refused
-is a flag given without its value (`--addon` as the last token): that is a usage refusal, exit 2,
-nothing written. So check the spelling twice, and the first time you run anything, read your own rows
-back (`select addon, count(*) from ledger group by addon`) rather than trusting the exit code.
+⚠️ **An unknown flag is refused, not ignored.** Each of the eight contract commands accepts exactly
+the flags its `soc help` line names, and any other `--flag` is a usage refusal: exit 2, one line on
+stderr naming the unknown flag and the flags that command accepts, nothing on stdout and nothing
+written — the check runs before the command, so it can neither hand work out nor store a report. A
+misspelled `--addon` therefore no longer runs as if you had named nobody: `soc approved --addonn
+real-name` exits 2 with nothing handed out, and `soc sent 1 --url … --addonn real-name` exits 2 with
+no send-log row. A flag given without its value (`--addon` as the last token) is the same exit 2.
+Only the token after a flag that takes a value is read as that value whatever it looks like, so a
+reason that begins with `--` is still a reason. Read exit 2 as a malformed call: fix the spelling and
+do not retry it in a loop — and the first time you run anything, read your own rows back
+(`select addon, count(*) from ledger group by addon`) to confirm the attribution landed.
 
 ## The loop
 
