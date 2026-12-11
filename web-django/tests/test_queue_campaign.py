@@ -459,9 +459,12 @@ class QueueQueryCountTest(QueueCampaignTestCase):
         # The cost claim above measures the count; this names the mechanism, so
         # a future page that happened to cost the same by caching could not be
         # mistaken for this one. The queue's own query is the only one that
-        # touches `drafts`.
+        # READS open drafts — selected on its own `FROM`, because since slice
+        # 11 a second statement on this page JOINS `drafts` (the card's history
+        # statement, finding each message's campaign) and a test for "mentions
+        # drafts" would count that join as a second read.
         measured = self.probe(QUERY_COUNT)
-        drafts_queries = [sql for sql in measured['sql'] if '"drafts"' in sql]
+        drafts_queries = [sql for sql in measured['sql'] if 'FROM "drafts"' in sql]
         self.assertEqual(
             len(drafts_queries), 1, f'the page must read drafts once: {drafts_queries}'
         )
@@ -473,7 +476,9 @@ class QueueQueryCountTest(QueueCampaignTestCase):
 
 
 class ViewLoadsTheCampaignTest(unittest.TestCase):
-    """`queue_page` asks for the campaign with the drafts. No database.
+    """`queue_page` asks for the campaign — and the person — with the drafts.
+
+    No database.
 
     The measured example above is the one with teeth, but it skips without a
     local Postgres, and the line it defends is one word long. Pinned at the
@@ -482,7 +487,7 @@ class ViewLoadsTheCampaignTest(unittest.TestCase):
     cannot open a database.
     """
 
-    def test_the_queue_view_selects_the_related_campaign(self):
+    def test_the_queue_view_selects_the_related_campaign_and_person(self):
         # Matched on the CALL rather than on the phrase: the line it defends
         # carries a comment that names `select_related('campaign')` and the
         # admin's `list_select_related`, so a bare substring search passes
@@ -490,8 +495,10 @@ class ViewLoadsTheCampaignTest(unittest.TestCase):
         # measured, while reverting the call to check this example's teeth.
         self.assertRegex(
             VIEWS_PY.read_text(encoding='utf-8'),
-            r"Drafts\.objects\s*\.?\s*select_related\(\s*'campaign'\s*\)",
-            'queue_page must load the campaign with the drafts it reads',
+            # The campaign, and — since slice 11, for the card's recipient —
+            # the person: both are related rows the card renders.
+            r"Drafts\.objects\s*\.?\s*select_related\(\s*'campaign'\s*,\s*'target_person'\s*\)",
+            'queue_page must load the campaign and the person with the drafts it reads',
         )
 
 

@@ -336,9 +336,12 @@ class QueueCardLinkTest(QueueCardLinkTestCase):
 
     def test_no_href_on_the_page_carries_a_scheme_the_rule_refuses(self):
         # The page's own links are the nav's `{% url %}` paths plus the cards'
-        # «target»: a relative path or one of the two accepted schemes, and
-        # nothing else. `javascript:` is named explicitly because it is the
-        # one shape that is live rather than merely wrong.
+        # «target» — and, on a card that names a person, that person's admin
+        # change page (`tests/test_queue_prior_contact.py` names its shape;
+        # this fixture's drafts name nobody): a relative path or one of the
+        # two accepted schemes, and nothing else. `javascript:` is named
+        # explicitly because it is the one shape that is live rather than
+        # merely wrong.
         for href in self.hrefs_in(self.page()):
             with self.subTest(href=href):
                 lowered = href.lower()
