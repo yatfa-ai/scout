@@ -1,4 +1,5 @@
-// Restore from JSONL backups (addons, people, campaigns, drafts, interactions, questions, ledger, leads) written by `soc export`.
+// Restore from JSONL backups (addons, people, campaigns, drafts, interactions, questions, ledger, leads) written by `soc export`,
+// or load records an operator wrote themselves in the same shape (README: "Importing your own records").
 // Reads SCOUT_DATA_DIR (default ./data) or --dir <path>. Safe to re-run: existing rows are kept.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,12 +8,19 @@ import { pool, q, close, dataDir } from '../lib/db.mjs';
 const i = process.argv.indexOf('--dir');
 const dir = i >= 0 ? process.argv[i + 1] : dataDir;
 
-const read = f => {
+// Line numbers are the file's own (1-based), so a refusal can name the line a bad record sits on even
+// when the file opens with a blank one: trim() eats that blank, so the first record's line is counted
+// from the newlines trimStart() removed.
+const readLines = f => {
   const file = path.join(dir, f + '.jsonl');
   if (!fs.existsSync(file)) { console.error(`no file ${file}, skipping`); return []; }
-  const text = fs.readFileSync(file, 'utf8').trim();
-  return text ? text.split('\n').map(l => JSON.parse(l)) : [];
+  const raw = fs.readFileSync(file, 'utf8');
+  const text = raw.trim();
+  if (!text) return [];
+  const firstLine = (raw.slice(0, raw.length - raw.trimStart().length).match(/\n/g) ?? []).length + 1;
+  return text.split('\n').map((l, n) => ({ line: firstLine + n, row: JSON.parse(l) }));
 };
+const read = f => readLines(f).map(x => x.row);
 
 const cli = await pool.connect();
 try {
@@ -39,11 +47,16 @@ try {
        r.daily_cap ?? null, r.min_gap_min ?? null]);
   }
 
+  // `status` is the one column the minimal operator record leaves out (README: "Importing your own
+  // records"), and it is NOT NULL: an absent key arrives as an explicit NULL, which overrides the
+  // column default and rolls the whole import back. So the default is written here, where the record
+  // can actually take it; a record that carries a status is inserted exactly as before.
   for (const p of read('people')) {
     await cli.query(
       `insert into people (id,name,network,profile,headline,followers,segment,relevance,first_seen,status)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict (id) do nothing`,
-      [p.id, p.name, p.network, p.profile, p.headline, p.followers, p.segment, p.relevance, p.first_seen, p.status]);
+      [p.id, p.name, p.network, p.profile, p.headline, p.followers, p.segment, p.relevance, p.first_seen,
+       p.status ?? 'watching']);
   }
 
   // campaigns before drafts: drafts.campaign_id points at them. Ids are kept (so each draft's
@@ -56,10 +69,26 @@ try {
   // dump, and a restore that left them out answered exit 0 with every campaign back to UNLIMITED
   // -- the direction that loses the operator's own ceiling. A dump written before the columns
   // existed restores them as NULL, the honest reading of a limit nobody set.
+  // An operator's own campaign may arrive WITHOUT an id (README: "Importing your own records"): the
+  // name is the key (campaigns_name_uniq), so the row is inserted by name and a re-run keeps the
+  // campaign already in this database exactly as the operator has it -- the same `do nothing` the
+  // addons leg above uses, and the reason a name-keyed insert cannot carry `on conflict (id)` as well.
+  // A record WITH an id takes the restore path: ids are kept so each draft's campaign_id still names
+  // the same campaign. `status` and `created_at` default to active / now in both shapes, which a full
+  // dump never notices because it always carries both.
   for (const r of read('campaigns')) {
-    await cli.query(
-      `insert into campaigns (id,name,purpose,status,created_at,daily_cap,min_gap_min) values ($1,$2,$3,$4,$5,$6,$7) on conflict (id) do nothing`,
-      [r.id, r.name, r.purpose ?? null, r.status, r.created_at, r.daily_cap ?? null, r.min_gap_min ?? null]);
+    if (r.id == null) {
+      await cli.query(
+        `insert into campaigns (name,purpose,status,created_at,daily_cap,min_gap_min)
+         values ($1,$2,coalesce($3::text,'active'),coalesce($4::timestamptz,now()),$5,$6)
+         on conflict (name) do nothing`,
+        [r.name, r.purpose ?? null, r.status ?? null, r.created_at ?? null, r.daily_cap ?? null, r.min_gap_min ?? null]);
+    } else {
+      await cli.query(
+        `insert into campaigns (id,name,purpose,status,created_at,daily_cap,min_gap_min)
+         values ($1,$2,$3,coalesce($4::text,'active'),coalesce($5::timestamptz,now()),$6,$7) on conflict (id) do nothing`,
+        [r.id, r.name, r.purpose ?? null, r.status ?? null, r.created_at ?? null, r.daily_cap ?? null, r.min_gap_min ?? null]);
+    }
   }
   await cli.query(`select setval(pg_get_serial_sequence('campaigns','id'), max(id)) from campaigns having max(id) is not null`);
 
@@ -72,13 +101,65 @@ try {
   // addons.jsonl whose drafts name add-ons used to pass this leg and roll back on
   // interactions_addon_fkey at the interactions leg; it now rolls back here on
   // drafts_fail_addon_fkey -- the whole restore still rolls back with exit 1 either way.
+  //
+  // The operator's own draft (README: "Importing your own records") may arrive WITHOUT an id and may
+  // name its campaign by NAME (`campaign`), the way a person says it. The campaigns leg has already
+  // run, so the name resolves here against that file's own rows and against what was already in this
+  // database; an unknown name, or a `campaign` and a `campaign_id` that disagree, rolls the whole
+  // import back with the line and the name in the message -- never the silent NULL this leg used to
+  // write for a name it did not resolve (exit 0, campaign_id gone).
+  //
+  // A draft WITHOUT an id is a new row, not a restore: it is inserted when no draft with the same
+  // (network, kind, target_person, body, campaign_id) exists -- null-safe, so a NULL campaign or
+  // target matches a NULL -- and skipped when one does, which is what makes a re-run insert 0. Such
+  // a draft may only be `draft` or `waiting`: the import is a bulk path and must not manufacture an
+  // approval, so it can never arrive as approved or sent. A draft WITH an id keeps the restore path
+  // byte for byte: its status and its timestamps are its own, whatever they are.
   const draftCols = ['id', 'network', 'kind', 'status', 'target_person', 'target_url', 'target_note', 'body', 'facts',
     'question', 'created_at', 'approved_at', 'sent_at', 'sent_url', 'skip_reason', 'campaign_id',
     'fail_reason', 'failed_at', 'fail_addon'];
-  for (const r of read('drafts')) {
-    await cli.query(
-      `insert into drafts (${draftCols}) values (${draftCols.map((_, n) => '$' + (n + 1))}) on conflict (id) do nothing`,
-      draftCols.map(c => r[c] ?? null));
+  const newDraftCols = draftCols.filter(c => c !== 'id');
+  const draftTypes = {
+    network: 'text', kind: 'text', status: 'text', target_person: 'text', target_url: 'text', target_note: 'text',
+    body: 'text', facts: 'text', question: 'text', created_at: 'timestamptz', approved_at: 'timestamptz',
+    sent_at: 'timestamptz', sent_url: 'text', skip_reason: 'text', campaign_id: 'bigint',
+    fail_reason: 'text', failed_at: 'timestamptz', fail_addon: 'text',
+  };
+  const dupCols = ['network', 'kind', 'target_person', 'body', 'campaign_id'];
+  let skippedDuplicates = 0;
+  for (const { line, row: r } of readLines('drafts')) {
+    let campaignId = r.campaign_id ?? null;
+    if (r.campaign != null) {
+      const found = (await cli.query(`select id from campaigns where name = $1`, [r.campaign])).rows[0];
+      if (!found) {
+        throw new Error(`drafts.jsonl line ${line}: campaign "${r.campaign}" is not in campaigns.jsonl and not in this database`);
+      }
+      if (campaignId != null && String(campaignId) !== String(found.id)) {
+        throw new Error(`drafts.jsonl line ${line}: campaign "${r.campaign}" is campaign ${found.id}, but campaign_id ${campaignId} names another`);
+      }
+      campaignId = found.id;
+    }
+    if (r.id == null) {
+      const status = r.status ?? 'waiting';
+      if (!['draft', 'waiting'].includes(status)) {
+        throw new Error(`drafts.jsonl line ${line}: a draft without an id may only be "draft" or "waiting", not "${status}" -- approval happens one draft at a time in the queue`);
+      }
+      const inserted = await cli.query(
+        `with incoming (${newDraftCols}) as (values (${newDraftCols.map((c, n) => '$' + (n + 1) + '::' + draftTypes[c]).join(',')}))
+         insert into drafts (${newDraftCols})
+         select ${newDraftCols} from incoming
+         where not exists (select 1 from drafts d where ${dupCols.map(c => `d.${c} is not distinct from incoming.${c}`).join(' and ')})
+         returning id`,
+        newDraftCols.map(c => c === 'status' ? status
+          : c === 'campaign_id' ? campaignId
+          : c === 'created_at' ? (r.created_at ?? new Date().toISOString())
+          : (r[c] ?? null)));
+      if (!inserted.rows.length) skippedDuplicates++;
+    } else {
+      await cli.query(
+        `insert into drafts (${draftCols}) values (${draftCols.map((_, n) => '$' + (n + 1))}) on conflict (id) do nothing`,
+        draftCols.map(c => c === 'campaign_id' ? campaignId : (r[c] ?? null)));
+    }
   }
   await cli.query(`select setval(pg_get_serial_sequence('drafts','id'), max(id)) from drafts having max(id) is not null`);
 
@@ -130,6 +211,10 @@ try {
                             (select count(*) from drafts) d, (select count(*) from leads) ld,
                             (select count(*) from campaigns) c, (select count(*) from addons) a`);
   console.log('imported:', JSON.stringify(c[0]));
+  if (skippedDuplicates > 0) {
+    console.log(`skipped ${skippedDuplicates} duplicate draft${skippedDuplicates === 1 ? '' : 's'} without an id `
+      + `(same network, kind, target_person, body and campaign as a draft already in the database)`);
+  }
 } catch (e) {
   await cli.query('rollback');
   console.error('rolled back:', e.message);
