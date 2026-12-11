@@ -82,8 +82,9 @@ print(json.dumps({
 DRAFTS_LISTING = {
     'list_display': [
         'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at', 'sent_at',
+        'last_failure',
     ],
-    'list_filter': ['status', 'network', 'kind', 'campaign'],
+    'list_filter': ['status', 'network', 'kind', 'campaign', 'fail_addon', 'FailureOnRecordFilter'],
     'search_fields': ['body', 'target_note', 'target_url'],
     'ordering': ['-created_at'],
 }
