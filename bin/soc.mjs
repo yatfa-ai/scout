@@ -66,13 +66,14 @@ const limitFlag = name => {
   return Number(v);
 };
 
+// The add-on contract's version, the integer in the title of docs/add-ons.md ("version 1").
+const CONTRACT_VERSION = 1;
+
 // THE KEYS OF A `soc approved` ROW, in order. ONE constant, read by the SELECT in commands.approved
 // (both its inner and outer select lists), by `soc help`'s approved line and by `soc contract`, so
 // the list an add-on is told about cannot disagree with the rows it receives. Adding a key means
 // appending it here at the END (docs/add-ons.md, "What the version number is"); every key must be a
 // column of `drafts`.
-// The add-on contract's version, the integer in the title of docs/add-ons.md ("version 1").
-const CONTRACT_VERSION = 1;
 const HANDOUT_KEYS = ['id', 'network', 'kind', 'target_person', 'target_url', 'target_note', 'body', 'campaign_id'];
 
 // THE CONTRACT'S FLAG TABLE, checked once before a contract command runs.
