@@ -1,7 +1,8 @@
 """Build an RFC 5322 message from a plain spec.
 
 `build_message(spec)` returns an `email.message.EmailMessage` on the SMTP policy
-(CRLF line endings), so `message.as_bytes()` is exactly what goes on the wire.
+(CRLF line endings), so `message.as_bytes()` is exactly what goes on the wire. The policy is 7-bit, so a non-ASCII
+body is transfer-encoded and every octet is below 128.
 
 Spec keys (a dict, normally loaded from JSON):
 
@@ -38,6 +39,11 @@ SPEC_KEYS = frozenset(
         'references',
     }
 )
+
+# SMTP policy (CRLF line endings) restricted to 7-bit output: a non-ASCII body is encoded
+# (base64 or quoted-printable) instead of going out as raw 8-bit octets, so the bytes are valid
+# on a server that does not advertise 8BITMIME. smtplib does not negotiate BODY=8BITMIME itself.
+WIRE_POLICY = policy.SMTP.clone(cte_type='7bit')
 
 # The conventional signature delimiter: dash, dash, space, newline.
 SIGNATURE_SEPARATOR = '-- \n'
@@ -186,7 +192,7 @@ def build_message(spec):
     elif not text.endswith('\n'):
         text += '\n'
 
-    message = EmailMessage(policy=policy.SMTP)
+    message = EmailMessage(policy=WIRE_POLICY)
     message['From'] = utils.formataddr((from_name, from_addr))
     message['To'] = ', '.join(utils.formataddr(pair) for pair in recipients)
     if reply_to:

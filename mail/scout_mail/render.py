@@ -7,7 +7,7 @@ and prints it with every attachment body replaced by `[N bytes, type]`.
 import copy
 from email import policy
 
-_DRY_POLICY = policy.SMTP.clone(linesep='\n')
+_DRY_POLICY = policy.SMTP.clone(linesep='\n', cte_type='7bit')
 
 
 def render(message):

@@ -7,13 +7,12 @@ imports it, and nothing here touches the database.
 ## Dry run (never sends)
 
 ```sh
-cd mail && python3 -m scout_mail render examples/sample.json     # or "-" for stdin
+PYTHONPATH=mail python3 -m scout_mail render mail/examples/sample.json     # or "-" for stdin
 ```
 
-or from the repository root, with `PYTHONPATH=mail python3 -m scout_mail render <spec.json|->`.
-Attachment paths in a spec are relative to the current directory (the sample spec's are written
-for the repository root). The dry run prints the RFC 5322 text with each attachment body elided
-to `[N bytes, type]` and opens no socket.
+Run it from the repository root: attachment paths in a spec are relative to the current
+directory, and the sample spec's are written for the repository root. The dry run prints the RFC
+5322 text with each attachment body elided to `[N bytes, type]` and opens no socket.
 
 ## Spec
 
@@ -33,7 +32,9 @@ address itself, an empty recipient list and a missing attachment are refused.
 loopback. `scout_mail.deliver(message, config)` sends `message.as_bytes()` and returns the
 mapping of refused recipients. It is a library function only: there is deliberately no command
 that sends, because sending must go through approved text and policy checks that do not exist yet.
-The password never appears in an exception message.
+The password never appears in an exception message. Messages are built on a 7-bit policy, so a
+non-ASCII body is transfer-encoded and goes out valid on a server that does not advertise
+`8BITMIME`.
 
 ## Tests
 

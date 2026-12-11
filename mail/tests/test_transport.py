@@ -203,10 +203,22 @@ class FakeServerDeliveryTest(unittest.TestCase):
         self.assertEqual(server.sessions[0]['messages'], [])
 
     def test_a_connection_failure_raises_delivery_error(self):
-        with FakeSmtpServer() as server:
-            port = server.port
-        with self.assertRaises(DeliveryError):
-            deliver(make_message(), SmtpConfig('127.0.0.1', port, 'none'), timeout=2)
+        with mock.patch('smtplib.SMTP', side_effect=ConnectionRefusedError(111, 'refused')):
+            with self.assertRaises(DeliveryError):
+                deliver(make_message(), SmtpConfig('127.0.0.1', 25, 'none'), timeout=2)
+
+    def test_a_non_ascii_body_reaches_a_server_without_8bitmime_as_7_bit_octets(self):
+        message = make_message(subject='caf\u00e9', body_text='Bonjour Ren\u00e9 \u2014 caf\u00e9.\n')
+        for eightbitmime in (False, True):
+            with self.subTest(eightbitmime=eightbitmime):
+                with FakeSmtpServer(eightbitmime=eightbitmime) as server:
+                    deliver(message, self.config(server), timeout=5)
+                (session,) = server.sessions
+                (received,) = session['messages']
+                self.assertEqual(received, message.as_bytes())
+                self.assertTrue(all(octet < 128 for octet in received))
+                self.assertNotIn('BODY=8BITMIME', session['mail_lines'][0].upper())
+                self.assertNotIn(b'8bit', received.lower())
 
     def test_a_message_with_no_recipient_is_refused_before_connecting(self):
         message = make_message()

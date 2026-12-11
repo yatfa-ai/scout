@@ -12,7 +12,7 @@ class _Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         server = self.server
-        session = {'commands': [], 'messages': [], 'rcpt': [], 'refused': [], 'sender': None}
+        session = {'commands': [], 'messages': [], 'rcpt': [], 'refused': [], 'sender': None, 'mail_lines': []}
         server.sessions.append(session)
         authed = not server.credentials
         self.reply('220 fake.local ESMTP')
@@ -27,7 +27,9 @@ class _Handler(socketserver.StreamRequestHandler):
                 self.wfile.write(b'250-fake.local\r\n')
                 if server.credentials:
                     self.wfile.write(b'250-AUTH PLAIN\r\n')
-                self.reply('250 8BITMIME')
+                if server.eightbitmime:
+                    self.wfile.write(b'250-8BITMIME\r\n')
+                self.reply('250 SIZE 10485760')
             elif verb == 'AUTH':
                 _, mechanism, blob = line.split(' ', 2)
                 parts = base64.b64decode(blob).split(b'\0')
@@ -41,7 +43,8 @@ class _Handler(socketserver.StreamRequestHandler):
                 if not authed:
                     self.reply('530 5.7.0 authentication required')
                     continue
-                session['sender'] = line.split(':', 1)[1].strip().strip('<>')
+                session['mail_lines'].append(line)
+                session['sender'] = line.split(':', 1)[1].strip().split('>')[0].strip('<')
                 self.reply('250 ok')
             elif verb == 'RCPT':
                 recipient = line.split(':', 1)[1].strip().strip('<>')
@@ -72,9 +75,10 @@ class FakeSmtpServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, credentials=None, reject=()):
+    def __init__(self, credentials=None, reject=(), eightbitmime=True):
         super().__init__(('127.0.0.1', 0), _Handler)
         self.credentials = credentials
+        self.eightbitmime = eightbitmime
         self.reject = set(reject)
         self.sessions = []
         self._thread = threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)

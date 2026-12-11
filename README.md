@@ -55,7 +55,8 @@ node bin/soc.mjs templates      # the stored message templates (`soc template â€
 | `SCOUT_DATA_DIR` | `./data`           | Where `soc export` writes and `import` reads JSONL   |
 | `SECRET_KEY`     | read from `.env`   | Django secret key (`web-django/` only), never committed |
 | `DEBUG`          | off                | Django debug mode (`web-django/` only)               |
-| `SCOUT_ENV_FILE` | `./.env`           | Which dotenv file `web-django/` reads                |
+| `SCOUT_ENV_FILE` | `./.env`           | Which dotenv file `web-django/` and `mail/` read     |
+| `SCOUT_SMTP_HOST`, `SCOUT_SMTP_PORT`, `SCOUT_SMTP_SECURITY`, `SCOUT_SMTP_USER`, `SCOUT_SMTP_PASSWORD` | empty | SMTP settings (`mail/` only, see `mail/README.md`); the password is a secret |
 
 ## Tests
 

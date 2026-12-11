@@ -95,6 +95,13 @@ class RenderTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ''))
         self.assertIn('[37 bytes, text/plain]', out)
 
+    def test_the_command_the_readme_shows_runs_as_written(self):
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'README.md')
+        with open(path, encoding='utf-8') as handle:
+            readme = handle.read()
+        self.assertIn('PYTHONPATH=mail python3 -m scout_mail render mail/examples/sample.json', readme)
+        self.assertNotIn('cd mail &&', readme)
+
 
 if __name__ == '__main__':
     unittest.main()

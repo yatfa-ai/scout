@@ -82,6 +82,11 @@ class StructureTest(unittest.TestCase):
         self.assertEqual(body(message), 'caf\u00e9\n')
         self.assertEqual(message['Subject'], 'caf\u00e9')
 
+    def test_a_non_ascii_message_is_7_bit_on_the_wire(self):
+        raw = build_message(spec(body_text='Ren\u00e9 \u2014 caf\u00e9', body_html='<p>caf\u00e9</p>')).as_bytes()
+        self.assertTrue(all(octet < 128 for octet in raw))
+        self.assertNotIn(b'8bit', raw.lower())
+
 
 class AttachmentTest(unittest.TestCase):
     def setUp(self):
