@@ -19,9 +19,9 @@ refuse *before* touching the database and name the protecting rows.
 
 Two halves, the convention of the sibling modules:
 
-  1. metadata, no database — a census of every foreign key on the seven models,
+  1. metadata, no database — a census of every foreign key on the eight models,
      with the set pinned *whole*: a future `inspectdb` re-run that re-introduces
-     a `DO_NOTHING` key, or drops one of these seven, fails here. ⚠️
+     a `DO_NOTHING` key, or drops one of these nine, fails here. ⚠️
      `Leads.person` is a `OneToOneField`, so a census filtering with
      `type(field) is models.ForeignKey` would silently miss it — and it is the
      one key whose column is `NOT NULL` (`person text NOT NULL REFERENCES
@@ -74,23 +74,32 @@ OPERATOR = 'delete-tests-operator'
 # Every foreign key in `social/models.py`, with the target it points at and the
 # declared field class. Pinned as a whole mapping rather than by membership:
 # an added key must be considered here, and a dropped one is a regression too.
-# This is the models' set, not `schema.sql`'s: the schema carries further
-# `REFERENCES` clauses -- `interactions.addon`, `ledger.addon` and
-# `drafts.fail_addon` -- that no model declares, because each names `addons`,
-# the one table of eight with no Django model. A future `inspectdb` re-run would
-# generate all three (and an `Addons` model), and they belong in this census only
-# once they are modelled.
+# This is the models' set, not `schema.sql`'s. Of the three `REFERENCES addons
+# (name)` clauses the schema added with the registry, two are modelled: the
+# attribution columns `Interactions.addon` and `Drafts.fail_addon`, nullable
+# and `PROTECT`ed like the rest, so an add-on a report or a failed attempt
+# still names cannot be deleted through a model either. The third,
+# `ledger.addon`, stays unmodelled by the decision of the slice that added the
+# model, and belongs in this census only once it is modelled. (The rendered
+# half below exercises the two new keys through this census alone: the only
+# row they protect is an add-on, and `AddonsAdmin` is view-only, so its delete
+# is refused before `PROTECT` is ever consulted.)
 # `Leads.person` is the `OneToOneField` (schema.sql carries the unique index
 # `leads_person_uniq` over `leads(person)`), and the only `NOT NULL` column of
-# the seven.
+# the nine.
 FOREIGN_KEYS = {
     'Drafts.target_person': {'target': 'People', 'class': 'ForeignKey', 'null': True},
     # `drafts.campaign_id bigint REFERENCES campaigns(id)`, nullable and with
     # no `ON DELETE` like the rest: deleting a campaign a draft names must be
     # refused with the drafts listed, not answered with a 500.
     'Drafts.campaign': {'target': 'Campaigns', 'class': 'ForeignKey', 'null': True},
+    # `drafts.fail_addon text REFERENCES addons(name)`: who reported the
+    # draft's last failed attempt.
+    'Drafts.fail_addon': {'target': 'Addons', 'class': 'ForeignKey', 'null': True},
     'Interactions.in_reply_to': {'target': 'Interactions', 'class': 'ForeignKey', 'null': True},
     'Interactions.draft': {'target': 'Drafts', 'class': 'ForeignKey', 'null': True},
+    # `interactions.addon text REFERENCES addons(name)`: who filed the report.
+    'Interactions.addon': {'target': 'Addons', 'class': 'ForeignKey', 'null': True},
     'Questions.asker': {'target': 'People', 'class': 'ForeignKey', 'null': True},
     'Questions.source': {'target': 'Interactions', 'class': 'ForeignKey', 'null': True},
     'Leads.person': {'target': 'People', 'class': 'OneToOneField', 'null': False},
@@ -119,10 +128,12 @@ import json
 import django
 django.setup()
 from django.db import models
-from social.models import Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions
+from social.models import (
+    Addons, Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions,
+)
 
 # Every model of the app, so a new foreign key anywhere shows up in the census.
-MODELS = (People, Campaigns, Drafts, Interactions, Questions, Ledger, Leads)
+MODELS = (People, Campaigns, Addons, Drafts, Interactions, Questions, Ledger, Leads)
 
 keys = {}
 for model in MODELS:
@@ -324,8 +335,8 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
         # Whole-set, not membership: a re-run of `inspectdb` that adds a key
         # (with `DO_NOTHING` again) or a hand edit that drops one both fail here
         # instead of leaving the new state unexamined. The set pinned is the
-        # *models*' keys, which is no longer schema.sql's whole foreign-key set:
-        # see `FOREIGN_KEYS`' comment for the clauses no model declares.
+        # *models*' keys, which is one short of schema.sql's whole foreign-key
+        # set: see `FOREIGN_KEYS`' comment for the clause no model declares.
         self.assertEqual(
             {name: {k: v for k, v in key.items() if k in ('target', 'class', 'null')}
              for name, key in self.keys.items()},
@@ -366,8 +377,10 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
             {
                 'Drafts.target_person': 'target_person',
                 'Drafts.campaign': 'campaign_id',
+                'Drafts.fail_addon': 'fail_addon',
                 'Interactions.in_reply_to': 'in_reply_to',
                 'Interactions.draft': 'draft_id',
+                'Interactions.addon': 'addon',
                 'Questions.asker': 'asker',
                 'Questions.source': 'source',
                 'Leads.person': 'person',

@@ -30,6 +30,11 @@ EXPECTED_TABLES = {
     'Questions': 'questions',
     'Ledger': 'ledger',
     'Leads': 'leads',
+    # The registry of add-ons, which `AddonsAdmin` reads. Of the three columns
+    # that reference it, the two attribution columns on `interactions` and
+    # `drafts` are modelled; `ledger.addon` stays unmodelled, by the decision
+    # that added the model.
+    'Addons': 'addons',
 }
 
 
@@ -45,7 +50,7 @@ class ModelsAreUnmanagedTest(unittest.TestCase):
         managed = [name for name, meta in self.models.items() if meta['managed']]
         self.assertEqual(managed, [], f'managed models would let migrate alter social: {managed}')
 
-    def test_the_seven_existing_tables_are_mapped(self):
+    def test_the_eight_existing_tables_are_mapped(self):
         self.assertEqual(
             {name: meta['table'] for name, meta in self.models.items()},
             EXPECTED_TABLES,

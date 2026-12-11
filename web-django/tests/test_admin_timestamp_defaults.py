@@ -1,10 +1,11 @@
 """The `DEFAULT now()` columns of `schema.sql`, mirrored in the models.
 
-`schema.sql` gives five columns a database-side default — `people.created_at`,
-`drafts.created_at`, `campaigns.created_at`, `leads.created_at` and `leads
-.updated_at`, each `timestamptz NOT NULL DEFAULT now()`. `inspectdb` cannot
-see a DB-side default, so the four adopted models declared theirs as a bare
-`DateTimeField()`, and a `NOT NULL` field with no default is a *required*
+`schema.sql` gives six columns a database-side default — `people.created_at`,
+`drafts.created_at`, `campaigns.created_at`, `leads.created_at`, `leads
+.updated_at` and `addons.created_at`, each `timestamptz NOT NULL DEFAULT
+now()`. `inspectdb` cannot see a DB-side default, so the four adopted models
+declared theirs as a bare `DateTimeField()`, and a `NOT NULL` field with no
+default is a *required*
 admin form field whose value Django always sends. Two consequences, both of
 them product defects on the surface knowledge scout-3 decision 3 calls the ops
 surface:
@@ -17,7 +18,7 @@ surface:
      ('-updated_at',)` while `bin/lead.mjs` maintains that column on both of
      its write paths.
 
-`models.py` now carries `db_default=Now()` + `editable=False` on the four
+`models.py` now carries `db_default=Now()` + `editable=False` on the five
 `created_at` columns and `auto_now=True` on `leads.updated_at`. These examples
 pin the three behaviours a future `inspectdb` re-run — or a field edit that
 drops one of those arguments — would silently undo. Nothing here is a claim
@@ -27,7 +28,7 @@ page.
 
 Two halves, the convention of the sibling modules:
 
-  1. metadata, no database — the add forms' own field census and the four
+  1. metadata, no database — the add forms' own field census and the DB-defaulted
      fields' declarations, read out of `admin.site._registry` in a probe
      subprocess (`django.setup()` needs no Postgres). The three `NOT NULL`
      time columns with *no* database default (`interactions.ts`,
@@ -69,6 +70,11 @@ DB_DEFAULTED = {
     # followed deliberately rather than only repaired where it broke.
     'Campaigns': {'created_at': 'db_default'},
     'Leads': {'created_at': 'db_default', 'updated_at': 'auto_now'},
+    # Written by hand like `campaigns.created_at`, and on a VIEW-ONLY admin:
+    # no form of `AddonsAdmin`'s can ever carry the stamp, so what this pins
+    # is the declaration alone — that the mirror of `DEFAULT now()` is there
+    # before any later write surface arrives.
+    'Addons': {'created_at': 'db_default'},
 }
 
 # The `NOT NULL` time columns `schema.sql` gives no default: operator-supplied by
@@ -112,6 +118,14 @@ CHANGELIST_TIMESTAMPS = {
     'Leads': ['created_at', 'updated_at'],
 }
 
+# The one stamp that is scanned on a DETAIL page instead. `AddonsAdmin` gives
+# its changelist to the registry's figures rather than to the stamp, so
+# `addons.created_at` is read on the change page — which `editable=False`
+# empties by default, hence the explicit `readonly_fields`. Pinned here for
+# the same reason as the changelist stamps above: nothing else would notice the
+# column becoming invisible from the whole admin.
+DETAIL_PAGE_TIMESTAMPS = {'Addons': ['created_at']}
+
 # --- fixture ---------------------------------------------------------------
 
 ANNA = 'li:anna'
@@ -143,7 +157,9 @@ django.setup()
 from django.contrib import admin
 from django.db.models import NOT_PROVIDED
 from django.db.models.functions import Now
-from social.models import Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions
+from social.models import (
+    Addons, Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions,
+)
 
 
 class _User:
@@ -182,6 +198,7 @@ def read(model):
         'add_form_fields': list(form.fields),
         'add_form_required': [name for name, f in form.fields.items() if f.required],
         'list_display': list(model_admin.list_display),
+        'readonly_fields': list(model_admin.readonly_fields),
         'ordering': list(model_admin.ordering or []),
         'fields': {
             declared.name: field(model, declared.name)
@@ -192,7 +209,9 @@ def read(model):
 
 print(json.dumps({
     m.__name__: read(m)
-    for m in (People, Drafts, Campaigns, Leads, Interactions, Questions, Ledger)
+    for m in (
+        People, Drafts, Campaigns, Leads, Interactions, Questions, Ledger, Addons,
+    )
 }))
 """
 
@@ -455,6 +474,21 @@ class ModelDeclarationTest(unittest.TestCase):
             for column in columns:
                 with self.subTest(model=model, column=column):
                     self.assertIn(column, self.admins[model]['list_display'])
+
+    def test_the_addons_stamp_is_read_on_its_detail_page_instead(self):
+        # The exception the constant names: `addons.created_at` is in no
+        # changelist, so without `readonly_fields` it would be visible nowhere
+        # in the admin — a column the model declares and no surface reads.
+        for model, columns in DETAIL_PAGE_TIMESTAMPS.items():
+            for column in columns:
+                with self.subTest(model=model, column=column):
+                    self.assertNotIn(column, self.admins[model]['list_display'])
+                    self.assertIn(
+                        column,
+                        self.admins[model]['readonly_fields'],
+                        f'{model}.{column} is scanned on the detail page, so it must '
+                        'be named there explicitly',
+                    )
 
     def test_leads_still_order_by_the_column_this_change_maintains(self):
         # The ordering is what makes a frozen `updated_at` visible: pinned here

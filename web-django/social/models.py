@@ -7,8 +7,8 @@ constraints and DEFAULTs in `schema.sql`, `on_delete` mirroring the foreign
 keys' delete behaviour there, English verbose names for the admin, and
 `__str__` for readable rows.
 
-`Campaigns` postdates that adoption and was written by hand to the same
-conventions; everything below applies to it too.
+`Campaigns` and `Addons` postdate that adoption and were written by hand to
+the same conventions; everything below applies to them too.
 
 Every model is `managed = False`. Django owns no DDL here: `schema.sql` plus
 `soc migrate` remain the only way the schema changes, so `manage.py migrate`
@@ -65,12 +65,12 @@ LEAD_STAGE_CHOICES = [
     ('dead', 'did not work out'),
 ]
 
-# Mirrors of the five `DEFAULT now()` columns in schema.sql: `people
+# Mirrors of the six `DEFAULT now()` columns in schema.sql: `people
 # .created_at`, `drafts.created_at`, `campaigns.created_at`, `leads
-# .created_at` and `leads.updated_at`, each `timestamptz NOT NULL DEFAULT
-# now()`. Four of them came through `inspectdb`, which cannot see a
-# database-side default, so it emitted a bare `DateTimeField()` for each of
-# them — and a `NOT NULL` field with no default is a *required* admin form
+# .created_at`, `leads.updated_at` and `addons.created_at`, each `timestamptz
+# NOT NULL DEFAULT now()`. Four of them came through `inspectdb`, which cannot
+# see a database-side default, so it emitted a bare `DateTimeField()` for each
+# of them — and a `NOT NULL` field with no default is a *required* admin form
 # field whose value Django always sends, so the database default could never
 # fire. That made the ops surface (knowledge scout-3 decision 3) unusable: an
 # operator could not add a person without hand-typing a machine timestamp, and
@@ -92,7 +92,11 @@ LEAD_STAGE_CHOICES = [
 # ⚠️ `editable=False` also removes a column from the default *detail*-page
 # fieldsets, and `readonly_fields` alone does not bring it back (a readonly
 # field renders only when `fields`/`fieldsets` also names it). All five values
-# stay in their changelists, which is where the operator scans them.
+# stay in their changelists, which is where the operator scans them. The sixth
+# is the one exception, stated rather than inherited: `AddonsAdmin` is
+# view-only, so there is no form for the column to leave, its changelist gives
+# the row to figures instead of to the stamp, and `AddonsAdmin.readonly_fields`
+# puts it on the detail page.
 
 
 class People(models.Model):
@@ -167,6 +171,70 @@ class Campaigns(models.Model):
         return f'{self.name} [{self.status}]'
 
 
+class Addons(models.Model):
+    """An add-on: a program that sends approved work and reports back.
+
+    Written by hand to the same conventions as `Campaigns`, and declared
+    here rather than where `schema.sql` declares the table (after `leads`)
+    because two models below name this class: `Drafts.fail_addon` and
+    `Interactions.addon`.
+
+    The key is the name the add-on passes as `soc approved --addon <name>`,
+    exactly as in `schema.sql`: an add-on identifies itself by it, so the
+    table carries no surrogate id to look up first. `enabled` is the
+    operator's central stop for a misbehaving add-on and `daily_cap` /
+    `min_gap_min` are the dial between that stop and all the work; all three
+    are read at the one place work leaves Scout
+    (`bin/soc.mjs#commands.approved`) and written by the one command that
+    owns the registry (`soc addon`) — never by this app, whose `AddonsAdmin`
+    is view-only. `note` is one line about what the add-on does, and
+    `disabled_reason` / `disabled_at` say why it is paused and since when:
+    written when `enabled` goes false, cleared when it goes true again, so an
+    active row carries neither.
+
+    The two limits carry the same three states as a campaign's — NULL is "no
+    limit of this kind", `0` a measured zero, `n` the ceiling — and
+    `MinValueValidator(0)` is the model's half of the column's CHECK. No form
+    here runs it today (the admin is view-only); it stays because it states
+    the constraint the database enforces, as it does on `Campaigns`, so a
+    `full_clean` refuses what the database would.
+
+    No credential column, by decision (`schema.sql`): an add-on's keys live
+    with the add-on, never in this database. This model is where a later
+    column would land, which is why the decision is repeated here.
+    """
+
+    name = models.TextField(primary_key=True)
+    enabled = models.BooleanField(default=True, verbose_name='enabled')
+    note = models.TextField(blank=True, null=True, verbose_name='note')
+    disabled_reason = models.TextField(
+        blank=True, null=True, verbose_name='why it is paused'
+    )
+    disabled_at = models.DateTimeField(blank=True, null=True, verbose_name='paused')
+    daily_cap = models.IntegerField(
+        null=True, blank=True, validators=[MinValueValidator(0)], verbose_name='daily cap'
+    )
+    min_gap_min = models.IntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(0)],
+        verbose_name='minimum gap (minutes)',
+    )
+    created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
+
+    class Meta:
+        managed = False
+        db_table = 'addons'
+        verbose_name = 'add-on'
+        verbose_name_plural = 'add-ons'
+
+    def __str__(self):
+        # The state rides the label the way a campaign's does: `__str__` is
+        # what the detail page's title and breadcrumb say, and a paused add-on
+        # is the row an operator is usually looking for.
+        return f'{self.name} [{"active" if self.enabled else "paused"}]'
+
+
 class Drafts(models.Model):
     id = models.BigAutoField(primary_key=True)
     network = models.TextField(choices=NETWORK_CHOICES, verbose_name='network')
@@ -230,6 +298,23 @@ class Drafts(models.Model):
     # failure report on a draft that went back to `waiting`.
     fail_reason = models.TextField(blank=True, null=True, verbose_name='last failure reason')
     failed_at = models.DateTimeField(blank=True, null=True, verbose_name='failed')
+    # The author of that record, the third column `soc failed` writes: WHO
+    # reported the last attempt, on the same last-attempt terms as the two
+    # above — overwritten by the next report, an unattributed report after an
+    # attributed one sets it back to NULL, and nothing clears it on
+    # re-approval. `editable=False` because attribution is a record and not a
+    # field for an operator to type: `soc failed` is its only writer, and this
+    # table's admin is view-only anyway. `PROTECT` for the reason as
+    # `campaign` above — `fail_addon` carries no `ON DELETE`.
+    fail_addon = models.ForeignKey(
+        Addons,
+        models.PROTECT,
+        db_column='fail_addon',
+        blank=True,
+        null=True,
+        editable=False,
+        verbose_name='who reported the last failure',
+    )
 
     class Meta:
         managed = False
@@ -275,6 +360,21 @@ class Interactions(models.Model):
     draft_ref = models.TextField(blank=True, null=True, verbose_name='old draft link')
     stats = models.JSONField(blank=True, null=True, verbose_name='stats')
     note = models.TextField(blank=True, null=True, verbose_name='note')
+    # Who filed the report (`--addon` on `soc sent` for an out row, on `soc
+    # inbound` for an in one). A CLAIM the add-on states about itself, not an
+    # authenticated identity, and NULL for every row written before
+    # attribution existed or filed without the flag. `editable=False` for the
+    # reason as `Drafts.fail_addon`: a record, not a field to type, and
+    # deliberately on none of this table's panes. `PROTECT` likewise.
+    addon = models.ForeignKey(
+        Addons,
+        models.PROTECT,
+        db_column='addon',
+        blank=True,
+        null=True,
+        editable=False,
+        verbose_name='add-on',
+    )
 
     class Meta:
         managed = False

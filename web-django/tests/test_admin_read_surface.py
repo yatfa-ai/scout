@@ -53,23 +53,28 @@ first as its own positive control.
 
 `NoQueryPerRowTest` sits in that second half, but its claim is about COST
 rather than content: a changelist must not grow a query with its page. It
-covers all seven changelists this admin owns — the five that resolve something
-per row, through the two annotated values (the interaction's resolved person
-name, the person's message count) and the six `list_select_related`
-foreign-key hops (`interactions.draft` and the campaign one hop past it,
-`interactions.draft__campaign`, then `leads.person`, `questions.asker`,
-`drafts.target_person` and `drafts.campaign`), plus `ledger`, whose only
-changed column is the replacement anchor, and `campaigns`, whose own columns
-are its row's — and `_add_bulk_rows` populates each of those foreign keys, at
-every depth a changelist resolves, because a page of rows with a null one
-measures nothing (see the warning on that helper). All five link columns are
-measured: four read their own row's column and the fifth
-(`leads.person_profile_link`) reads the `people` row
+covers seven of the eight changelists this admin owns — the five that resolve
+something per row, through the two annotated values (the interaction's
+resolved person name, the person's message count) and the six
+`list_select_related` foreign-key hops (`interactions.draft` and the campaign
+one hop past it, `interactions.draft__campaign`, then `leads.person`,
+`questions.asker`, `drafts.target_person` and `drafts.campaign`), plus
+`ledger`, whose only changed column is the replacement anchor, and
+`campaigns`, whose own columns are its row's — and `_add_bulk_rows` populates
+each of those foreign keys, at every depth a changelist resolves, because a
+page of rows with a null one measures nothing (see the warning on that
+helper). All five link columns are measured: four read their own row's column
+and the fifth (`leads.person_profile_link`) reads the `people` row
 `list_select_related` already loads, so no anchor may add a fetch. The ledger
 is in `MODELS` for that reason and its bulk rows each store a `url`, so
 `url_link` is measured at volume on a page of rendered anchors — the one
 changelist whose column set changed by replacement rather than addition is not
 the one left unguarded.
+
+The eighth, the add-on registry, is measured in `tests/test_admin_addons.py`
+instead: its rows carry no foreign key for this module's bulk insert to
+populate, and what must not grow with its page is the six figures it counts,
+so that module's own cost guard seeds the reports those figures read.
 """
 
 import json
@@ -1386,9 +1391,9 @@ class DraftsStayViewOnlyTest(ChangelistTestCase):
 class ScratchSchemaTest(ChangelistTestCase):
     """Positive control: the harness really did build and seed the schema."""
 
-    def test_schema_sql_loaded_all_seven_tables(self):
+    def test_schema_sql_loaded_all_eight_tables(self):
         for table in ('people', 'campaigns', 'drafts', 'interactions', 'questions', 'ledger',
-                      'leads'):
+                      'leads', 'addons'):
             with self.subTest(table=table):
                 self.assertIn(table, database.tables())
 

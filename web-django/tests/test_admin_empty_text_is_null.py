@@ -64,8 +64,9 @@ here, and `auth.User` below):
     and must still;
   * stays-required — `People.name`, `People.network`, `People.status`,
     `Interactions.network`, `Questions.question` and `Ledger.topic`;
-  * out of scope — `DraftsAdmin` is view-only and must not inherit the mixin,
-    and `auth.User`'s `email`/`first_name`/`last_name` still clean to `''`:
+  * out of scope — the two view-only admins, `DraftsAdmin` and `AddonsAdmin`,
+    build no form and must not inherit the mixin, and `auth.User`'s
+    `email`/`first_name`/`last_name` still clean to `''`:
     they are `null=False`, so `''` is the only legitimate "no value" state
     there and writing NULL would *be* the defect. Asked across every writable
     admin's change form, "which field cleans an empty submission to `''`?"
@@ -134,6 +135,16 @@ STAYS_REQUIRED = {
 # unreachable from the admin. The approval queue owns every write to `drafts`.
 # (`fail_reason`, written by `soc failed`, is the seventh.)
 VIEW_ONLY = 'Drafts'
+
+# The second view-only admin, and why it is a control of this census rather
+# than a member: `AddonsAdmin` builds no form, so `note` and `disabled_reason`
+# — the registry's two nullable text columns — are unreachable from the admin
+# and deliberately not in `NULLABLE_TEXT_COLUMNS`. Pinned so that a later
+# slice making the registry editable from the admin fails HERE first, with the
+# instruction to inherit the mixin and add the two columns to the census,
+# instead of storing `''` into them unnoticed.
+ADDONS_VIEW_ONLY = 'Addons'
+ADDONS_NULLABLE_TEXT = ('disabled_reason', 'note')
 
 # Control: the registry-wide over-match. `CharField`/`EmailField` and
 # `null=False`, so `''` is correct there.
@@ -691,6 +702,30 @@ class EmptySubmissionCensusTest(unittest.TestCase):
                     drafts['change'][column],
                     'empty-string',
                     f'drafts.{column}: unchanged, because nothing here submits a form',
+                )
+
+    def test_the_view_only_addons_admin_is_left_out_too(self):
+        addons = self.admins[ADDONS_VIEW_ONLY]
+        self.assertTrue(
+            addons['view_only'],
+            'premise: AddonsAdmin is view-only: its levers belong to `soc addon`',
+        )
+        self.assertFalse(
+            addons['mixin_applied'],
+            'AddonsAdmin must not inherit the mixin: it is not a write surface',
+        )
+        self.assertEqual(
+            addons['nullable_text_columns'],
+            sorted(ADDONS_NULLABLE_TEXT),
+            'premise: the two columns this census leaves out because no form '
+            'reaches them',
+        )
+        for column in ADDONS_NULLABLE_TEXT:
+            with self.subTest(column=column):
+                self.assertEqual(
+                    addons['change'][column],
+                    'empty-string',
+                    f'addons.{column}: unchanged, because nothing here submits a form',
                 )
 
     def test_the_auth_user_admin_keeps_its_empty_strings(self):
