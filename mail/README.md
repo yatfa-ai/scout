@@ -1,6 +1,6 @@
 # scout_mail
 
-Slice 1 of the email channel. Python standard library only (smtplib, email, mimetypes,
+Slices 1 and 2 of the email channel. Python standard library only (smtplib, email, mimetypes,
 socketserver for the tests); needs Python 3.10 or newer. The Django app in `web-django/` never
 imports it, and nothing here touches the database.
 
@@ -35,6 +35,33 @@ that sends, because sending must go through approved text and policy checks that
 The password never appears in an exception message. Messages are built on a 7-bit policy, so a
 non-ASCII body is transfer-encoded and goes out valid on a server that does not advertise
 `8BITMIME`.
+
+## Inbound classification
+
+`scout_mail.classify(raw)` takes the raw RFC 5322 bytes of one message and returns a frozen
+`Inbound`: `kind` (`reply`, `auto_reply`, `bounce` or `unrelated`), `reason` (the rule that
+fired), `message_id`, `in_reply_to`, `references` (header order, angle brackets kept as written so
+they compare equal to the Message-ID `build_message` emits), `from_addr` (bare, lowercase),
+`subject` and, for a bounce, `bounced` (lowercased addresses), `permanent` and
+`original_message_id`. It is pure: no network, no file, no database, and it never raises (empty,
+header-less or garbage input is `unrelated`). Rules, first match wins:
+
+1. `bounce`: a top-level `multipart/report` with `report-type=delivery-status`, or any
+   `message/delivery-status` part. A DSN carries `Auto-Submitted: auto-replied`, which is why this
+   rule runs first. `permanent` is true only when every recipient block says `Action: failed` with
+   a `5.x.x` status; a delayed or mixed notice is not. A MAILER-DAEMON or postmaster sender
+   without a delivery-status part is not guessed into a bounce.
+2. `auto_reply`: `Auto-Submitted` present and not `no`; `Precedence` of `bulk`, `junk` or
+   `auto_reply`; `X-Autoreply` or `X-Autorespond` present. `X-Auto-Response-Suppress` is not a
+   signal.
+3. `reply`: has `In-Reply-To` or `References`.
+4. `unrelated`: everything else.
+
+Classification is header-only. Whether a `reply` belongs to one of our threads is decided later
+against ledger Message-IDs and addresses (a later slice, which needs the email vocabulary from
+roadmap scout-95). A reply without threading headers lands as `unrelated`, so `unrelated` means
+"no signal in this message's headers", not "proven not ours". There is no IMAP, thread matching,
+suppression list or CLI here.
 
 ## Tests
 
