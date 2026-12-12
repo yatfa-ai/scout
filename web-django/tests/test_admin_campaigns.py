@@ -10,7 +10,7 @@ whole of the campaign ops surface (knowledge scout-3 decision 3), and the
 question the spine exists to answer — "which campaign is this draft part of?" —
 is answered on the drafts changelist.
 
-Eight claims, each the behaviour rather than a configuration tuple:
+Ten claims, each the behaviour rather than a configuration tuple:
 
   1. the campaigns changelist renders a campaign's own columns, and its
      `status` filter narrows to one lifecycle state — the operator's way to
@@ -49,7 +49,14 @@ Eight claims, each the behaviour rather than a configuration tuple:
      many of them have an inbound interaction — attributed by person, because
      an inbound row names no draft — counted once per person however many
      drafts and replies there are, never for a draft that has not gone out,
-     and at a cost that does not grow with the page.
+     and at a cost that does not grow with the page;
+  9. a `needs a reply` column states, per campaign, how many of those people are
+     waiting on us (their message is the latest and no open draft of ours is
+     addressed to them), and a positive figure links to the People changelist at
+     `?campaign=<id>&turn=me`, whose row count equals it; `people contacted`
+     links to `?campaign=<id>` the same way and `people replied` stays plain;
+ 10. the People changelist's `campaign` filter keeps exactly the people addressed
+     by a SENT draft of that campaign, and an unknown value narrows nothing.
 
 Claim 4 is asserted here on the rendered form, and `campaigns.purpose` is also
 in the whole-set census of `tests/test_admin_empty_text_is_null.py`, which is
@@ -107,6 +114,7 @@ CAMPAIGNS_LISTING = {
         'sent_count',
         'people_contacted',
         'people_replied',
+        'people_needing_reply',
         'daily_cap',
         'min_gap_min',
         'sent_24h',
@@ -178,6 +186,14 @@ PROGRESS_SENT = PROGRESS_DRAFT_STATUSES.count('sent')  # 3
 # The three figures, in the order `list_display` renders them.
 PROGRESS_COLUMNS = ('draft_count', 'awaiting_decision_count', 'sent_count')
 
+# The People changelist's columns, for reading its rows by cell. The metadata of
+# that changelist is pinned in `tests/test_admin_whose_turn.py`; this module only
+# follows the links the campaigns pane draws into it.
+PEOPLE_COLUMNS = [
+    'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status', 'turn',
+    'interaction_count', 'first_seen', 'created_at',
+]
+
 # --- probes ----------------------------------------------------------------
 
 READ_ADMIN = """
@@ -214,6 +230,10 @@ print(json.dumps({
     'people_replied': {
         'description': getattr(model_admin.people_replied, 'short_description', None),
         'ordering': getattr(model_admin.people_replied, 'admin_order_field', None),
+    },
+    'people_needing_reply': {
+        'description': getattr(model_admin.people_needing_reply, 'short_description', None),
+        'ordering': getattr(model_admin.people_needing_reply, 'admin_order_field', None),
     },
 }))
 """
@@ -330,6 +350,46 @@ print(json.dumps({
     'queries': len(captured.captured_queries),
     'rows': len(rows_of(response.content.decode('utf-8'))),
 }, ensure_ascii=False))
+"""
+
+# The anchors one campaigns row carries in its three people cells, as the
+# operator clicks them: the cell text alone cannot say where a figure leads.
+FIGURE_LINKS = HTTP_PRELUDE + """
+response = operator_client().get(reverse('admin:social_campaigns_changelist'))
+body = response.content.decode('utf-8')
+table = body.split('<tbody>')[1].split('</tbody>')[0]
+out = {}
+for row in ROW.findall(table):
+    name = re.search(r'<td class="field-name">(.*?)</td>', row, re.S)
+    links = {}
+    for column in ('people_contacted', 'people_replied', 'people_needing_reply'):
+        cell = re.search(r'<td class="field-%s">(.*?)</td>' % column, row, re.S)
+        links[column] = [entities.unescape(h) for h in re.findall(r'href="([^"]*)"', cell.group(1))]
+    out[text_of(name.group(1))] = links
+print(json.dumps(out, ensure_ascii=False))
+"""
+
+# The People sidebar's `campaign` section, read off the rendered page: each
+# choice's label, link and whether the sidebar marks it as the active one.
+FILTER_SIDEBAR = HTTP_PRELUDE + """
+response = operator_client().get(
+    reverse('admin:social_people_changelist') + os.environ['PROBE_QUERY']
+)
+body = response.content.decode('utf-8')
+choices = []
+for title, section in re.findall(
+    r'<details data-filter-title="([^"]*)"[^>]*>(.*?)</details>', body, re.S
+):
+    if title != 'campaign':
+        continue
+    for attrs, item in re.findall(r'<li([^>]*)>(.*?)</li>', section, re.S):
+        link = re.search(r'<a[^>]*href="([^"]*)"[^>]*>(.*?)</a>', item, re.S)
+        choices.append({
+            'label': text_of(link.group(2)),
+            'href': entities.unescape(link.group(1)),
+            'selected': 'selected' in attrs,
+        })
+print(json.dumps({'status': response.status_code, 'choices': choices}, ensure_ascii=False))
 """
 
 # The text the 'last sent' cell must read for one campaign: the newest
@@ -593,6 +653,7 @@ class CampaignsAdminIsRegisteredTest(unittest.TestCase):
         for column, label, ordering in (
             ('people_contacted', 'people contacted', 'contacted_total'),
             ('people_replied', 'people replied', 'replied_total'),
+            ('people_needing_reply', 'needs a reply', 'awaiting_reply_total'),
         ):
             with self.subTest(column=column):
                 self.assertEqual(self.admin[column]['description'], label)
@@ -1091,20 +1152,13 @@ class CampaignSendingColumnsTest(CampaignChangelistTestCase):
         database.sql('delete from campaigns where id = any(%s)', (campaign_ids,))
 
 
-class CampaignReplyFiguresTest(CampaignChangelistTestCase):
-    """Claim 8: how many PEOPLE a campaign reached, and how many of them answered.
+class ReplySeedingTestCase(CampaignChangelistTestCase):
+    """People, campaigns, sent drafts and messages seeded per example and removed after.
 
-    A reply cannot be tied to a campaign through `interactions.draft_id` or
-    `in_reply_to` (`soc inbound` writes `direction='in'` rows without either),
-    so both figures go by person: `drafts.target_person` of a SENT draft of
-    the campaign, and `interactions.person` of an inbound row. The cost guard
-    cannot see which people a figure counts, so these examples seed the
-    shapes that separate the right rule from its near neighbours: several
-    sent drafts to one person, a draft that has not gone out, an inbound row
-    with no person, and one person in two campaigns.
-
-    Seeded per example, like the progress figures, so the pane examples above
-    keep reading the two-campaign fixture they assert on whole.
+    The shared fixture of the two reply classes below: `CampaignReplyFiguresTest`
+    (who a campaign reached and who answered) and `CampaignReplyWorklistTest`
+    (who in a campaign is waiting on us). Seeded per example, so the pane
+    examples above keep reading the two-campaign fixture they assert on whole.
     """
 
     def setUp(self):
@@ -1148,14 +1202,37 @@ class CampaignReplyFiguresTest(CampaignChangelistTestCase):
             (status, campaign_id, person_id, f'a {status} dm'),
         )
 
-    def inbound(self, person_id):
-        interaction_id = f'reply-test-in-{len(self.interaction_ids)}-{os.getpid()}'
+    def message(self, person_id, direction, ts='2026-01-01 00:00'):
+        interaction_id = f'reply-test-{direction}-{len(self.interaction_ids)}-{os.getpid()}'
         database.sql(
             """insert into interactions (id, ts, network, direction, kind, person)
-               values (%s, '2026-01-01 00:00', 'linkedin', 'in', 'dm', %s)""",
-            (interaction_id, person_id),
+               values (%s, %s, 'linkedin', %s, 'dm', %s)""",
+            (interaction_id, ts, direction, person_id),
         )
         self.interaction_ids.append(interaction_id)
+
+    def inbound(self, person_id, ts='2026-01-01 00:00'):
+        self.message(person_id, 'in', ts)
+
+    def outbound(self, person_id, ts='2026-01-01 00:00'):
+        self.message(person_id, 'out', ts)
+
+
+class CampaignReplyFiguresTest(ReplySeedingTestCase):
+    """Claim 8: how many PEOPLE a campaign reached, and how many of them answered.
+
+    A reply cannot be tied to a campaign through `interactions.draft_id` or
+    `in_reply_to` (`soc inbound` writes `direction='in'` rows without either),
+    so both figures go by person: `drafts.target_person` of a SENT draft of
+    the campaign, and `interactions.person` of an inbound row. The cost guard
+    cannot see which people a figure counts, so these examples seed the
+    shapes that separate the right rule from its near neighbours: several
+    sent drafts to one person, a draft that has not gone out, an inbound row
+    with no person, and one person in two campaigns.
+
+    Seeded per example, like the progress figures, so the pane examples above
+    keep reading the two-campaign fixture they assert on whole.
+    """
 
     def figures(self, name):
         """(people contacted, people replied) cells of the campaign called `name`."""
@@ -1301,6 +1378,168 @@ class CampaignReplyFiguresTest(CampaignChangelistTestCase):
             f'{three["queries"]} → {thirty["queries"]} statements',
         )
         self.assertEqual(three['queries'], 5)
+
+
+class CampaignReplyWorklistTest(ReplySeedingTestCase):
+    """Claims 9 and 10: who in a campaign is waiting on us, one click away.
+
+    The fixture is the four people the ticket names, all sent a draft by
+    campaign A: Ann replied and was never answered, Bob replied and we answered,
+    Cy replied and a reply to her is waiting in the queue, Dee never replied.
+    Only Ann needs a reply, so the figure is 1 and the linked list is exactly
+    Ann; each of the other three is a near miss that a wrong definition of
+    "needs a reply" would count.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.campaign('Worklist A')
+        self.ann, self.bob, self.cy, self.dee = (
+            self.person(name) for name in ('ann', 'bob', 'cy', 'dee')
+        )
+        for person_id in (self.ann, self.bob, self.cy, self.dee):
+            self.draft(self.a, person_id)
+        self.inbound(self.ann, '2026-01-02 09:00')
+        self.inbound(self.bob, '2026-01-02 09:00')
+        self.outbound(self.bob, '2026-01-03 09:00')
+        self.inbound(self.cy, '2026-01-02 09:00')
+        self.draft(self.a, self.cy, status='waiting')
+
+    def people(self, query=''):
+        """The People changelist at `query`: its ids, which is what a click opens."""
+        rows = self.changelist('people', query, width=len(PEOPLE_COLUMNS) + ACTION_CHECKBOX)
+        return sorted(row[PEOPLE_COLUMNS.index('id') + ACTION_CHECKBOX] for row in rows)
+
+    def links(self, name):
+        return self.probe(FIGURE_LINKS)[name]
+
+    def test_the_column_counts_the_contacted_people_who_are_waiting_on_us(self):
+        row = next(r for r in self.campaign_rows() if self.campaign_cell(r, 'name') == 'Worklist A')
+        self.assertEqual(self.campaign_cell(row, 'people_contacted'), '4')
+        self.assertEqual(self.campaign_cell(row, 'people_replied'), '3')
+        self.assertEqual(
+            self.campaign_cell(row, 'people_needing_reply'),
+            '1',
+            'Ann only: Bob was answered, Cy has a reply in the queue, Dee never wrote',
+        )
+
+    def test_the_figure_links_to_the_people_list_whose_rows_it_counts(self):
+        href = self.links('Worklist A')['people_needing_reply']
+        self.assertEqual(href, [f'/admin/social/people/?campaign={self.a}&turn=me'])
+        found = self.people(href[0].split('/people/', 1)[1])
+        self.assertEqual(found, [self.ann])
+        row = next(r for r in self.campaign_rows() if self.campaign_cell(r, 'name') == 'Worklist A')
+        self.assertEqual(int(self.campaign_cell(row, 'people_needing_reply')), len(found))
+
+    def test_people_contacted_links_to_the_campaigns_people_and_people_replied_stays_plain(self):
+        links = self.links('Worklist A')
+        self.assertEqual(links['people_contacted'], [f'/admin/social/people/?campaign={self.a}'])
+        self.assertEqual(links['people_replied'], [], 'no People filter selects "has replied"')
+        self.assertEqual(
+            self.people(f'?campaign={self.a}'),
+            sorted([self.ann, self.bob, self.cy, self.dee]),
+            'the contacted link opens exactly the four people the figure counts',
+        )
+
+    def test_a_zero_figure_stays_plain_text_rather_than_a_link_to_an_empty_list(self):
+        quiet = self.campaign('Worklist Quiet')
+        eve = self.person('eve')
+        self.draft(quiet, eve)
+        self.inbound(eve)
+        self.outbound(eve, '2030-01-01 00:00')
+        row = next(r for r in self.campaign_rows() if self.campaign_cell(r, 'name') == 'Worklist Quiet')
+        self.assertEqual(self.campaign_cell(row, 'people_needing_reply'), '0')
+        self.assertEqual(self.links('Worklist Quiet')['people_needing_reply'], [])
+
+    def test_a_person_contacted_in_two_campaigns_who_wrote_once_needs_a_reply_in_both(self):
+        b = self.campaign('Worklist B')
+        self.draft(b, self.ann)
+        for name in ('Worklist A', 'Worklist B'):
+            row = next(r for r in self.campaign_rows() if self.campaign_cell(r, 'name') == name)
+            self.assertEqual(self.campaign_cell(row, 'people_needing_reply'), '1', name)
+        self.assertEqual(self.people(f'?campaign={b}&turn=me'), [self.ann])
+
+    def test_an_open_draft_in_another_campaign_still_means_the_reply_is_being_written(self):
+        # "Needs a reply" is one definition across the app: an open draft to the
+        # person from ANY campaign is the reply in progress.
+        b = self.campaign('Worklist B')
+        self.draft(b, self.ann, status='approved')
+        row = next(r for r in self.campaign_rows() if self.campaign_cell(r, 'name') == 'Worklist A')
+        self.assertEqual(self.campaign_cell(row, 'people_needing_reply'), '0')
+        self.assertEqual(self.people(f'?campaign={self.a}&turn=me'), [])
+
+    def test_the_campaign_filter_returns_only_that_campaigns_sent_targets(self):
+        eve, fay = self.person('eve'), self.person('fay')
+        self.draft(self.a, eve, status='waiting')  # a plan, not contact
+        other = self.campaign('Worklist Other')
+        self.draft(other, fay)
+        self.assertEqual(
+            self.people(f'?campaign={self.a}'),
+            sorted([self.ann, self.bob, self.cy, self.dee]),
+            'Eve has only a waiting draft here and Fay is another campaign\'s target',
+        )
+        self.assertEqual(self.people(f'?campaign={other}'), [fay])
+
+    def test_the_campaign_filter_offers_each_campaign_by_name_and_marks_the_active_one(self):
+        page = self.probe(FILTER_SIDEBAR, PROBE_QUERY=f'?campaign={self.a}')
+        self.assertEqual(page['status'], 200)
+        choices = {c['label']: c for c in page['choices']}
+        self.assertIn('Worklist A', choices)
+        self.assertEqual(choices['Worklist A']['href'], f'?campaign={self.a}')
+        self.assertEqual([c['label'] for c in page['choices'] if c['selected']], ['Worklist A'])
+
+    def test_an_unknown_campaign_value_narrows_nothing_and_still_renders(self):
+        everyone = [
+            row['id'] for row in database.sql('select id from people order by id')
+        ]
+        for query in (
+            '?campaign=notanumber',
+            '?campaign=',
+            '?campaign=-1',
+            '?campaign=1.5',
+            '?campaign=99999999999999999999',  # past a bigint: must not reach Postgres
+            '?campaign=%C2%B2',  # a superscript two: `isdigit()` is true, `int()` fails
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(self.people(query), sorted(everyone))
+
+    def test_a_campaign_id_that_names_no_campaign_selects_nobody(self):
+        self.assertEqual(self.people('?campaign=999999999'), [])
+
+    def test_the_campaign_and_turn_filters_compose(self):
+        self.assertEqual(self.people(f'?campaign={self.a}&turn=them'), [self.bob])
+        self.assertEqual(self.people(f'?campaign={self.a}&turn=none'), [self.dee])
+
+    def test_the_new_column_sorts_by_its_figure_and_costs_no_query_per_row(self):
+        page = self.probe(SORT_EVERY_COLUMN)
+        header = page['headers']['people_needing_reply']
+        self.assertEqual(header['label'].lower(), 'needs a reply')
+        self.assertTrue(header['sortable'])
+        self.assertEqual(header['status'], 200)
+
+        quiet = self.campaign('Worklist Quiet')
+        index = (
+            CAMPAIGNS_LISTING['list_display'].index('people_needing_reply') + ACTION_CHECKBOX
+        )
+        names = ('Worklist A', 'Worklist Quiet')
+
+        def order_by(sign):
+            rows = self.campaign_rows(f'?o={sign}{index}&q=Worklist+')
+            return [self.campaign_cell(r, 'name') for r in rows if self.campaign_cell(r, 'name') in names]
+
+        self.assertEqual(order_by('-'), ['Worklist A', 'Worklist Quiet'])
+        self.assertEqual(order_by(''), ['Worklist Quiet', 'Worklist A'])
+
+        three = self.probe(QUERY_COUNT)
+        for count in range(27):
+            campaign_id = self.campaign(f'Worklist Volume {count}')
+            person_id = self.person(f'vol{count}')
+            self.draft(campaign_id, person_id)
+            self.inbound(person_id)
+        thirty = self.probe(QUERY_COUNT)
+        self.assertGreater(thirty['rows'], three['rows'])
+        self.assertEqual(thirty['queries'], three['queries'])
+        self.assertEqual(thirty['queries'], 5)
 
 
 class DraftsNameTheirCampaignTest(CampaignChangelistTestCase):
