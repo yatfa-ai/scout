@@ -284,6 +284,7 @@ append failed, the message *was* sent: do not send it again, retry or report the
 ## Sync pass
 
 ```sh
+PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json --cursor-file cursor.json   # unattended: cursor kept in cursor.json
 PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json                     # first pass, from UID 0
 PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json --after-uid 41 --uidvalidity 7 \
     --limit 50 --suppress-file suppressed.txt --suppress-out suppressed.txt
@@ -319,15 +320,29 @@ each message, and returns a plain report dict:
 
 The pass is read-only like `fetch_new` (`EXAMINE`, `BODY.PEEK[]`, no `STORE`, `EXPUNGE` or `APPEND`),
 never calls `append_sent` (only `send --append-sent` does), and needs no SMTP settings. The `--sent` file is the one `send --sent-out`
-writes (see "Send pass"); its `thread` key is the caller's (the item's `thread`, default its `id`). The CLI writes no cursor file (the caller owns the
-UID cursor) and writes the suppress file only when `--suppress-out` is given. Exit 0 ok, 1 `FetchError`
+writes (see "Send pass"); its `thread` key is the caller's (the item's `thread`, default its `id`). The CLI writes the suppress file only when `--suppress-out` is given and the UID cursor file
+only when `--cursor-file` is given (below). Exit 0 ok, 1 `FetchError`
 (password scrubbed; nothing is written), 2 usage, 3 refused (unreadable or badly shaped `--sent` or
-suppress file, UIDVALIDITY changed, missing `SCOUT_IMAP_*` settings, or a `--suppress-out` PATH that is
-not a UTF-8 file or whose directory is missing or not writable; all before any connection), 4 the
-report was printed but `--suppress-out` could not be written (stderr names the addresses not
-recorded; add them to the file yourself). One writer per file, as for `--sent-out`.
+suppress file, UIDVALIDITY changed, missing `SCOUT_IMAP_*` settings, or a `--suppress-out` or
+`--cursor-file` PATH that is not a valid UTF-8 file or whose directory is missing or not writable; all
+before any connection), 4 the report was printed but `--suppress-out` could not be written (stderr
+names the addresses not recorded; add them to the file yourself; the cursor is not advanced) or
+`--cursor-file` could not be written (stderr names the pair to store yourself). One writer per file, as
+for `--sent-out`.
 
-Not here: persisting the UID cursor, persisting messages, threads or suppressions in the ledger,
+`--cursor-file PATH` keeps the UID cursor between unattended runs. The file is one JSON object,
+`{"uidvalidity": 7, "after_uid": 44}`: non-negative integers, no booleans, exactly those two keys. A
+missing file is a first pass (from UID 0, no UIDVALIDITY check). An existing file must parse and match
+that shape, and its directory must exist and be writable, else exit 3 before any connection; a bad file
+is refused, never treated as "start over". After a successful pass, and after `--suppress-out` has been
+recorded, the report's pair is written atomically (temp file, `fsync`, `os.replace`) when the file is
+missing or the pair changed, so a first pass over an empty mailbox still pins UIDVALIDITY. A
+`--suppress-out` failure (exit 4) and a `FetchError` (exit 1) leave the cursor as it was. If the server
+reports another UIDVALIDITY the pass exits 3 with the file untouched and nothing fetched; stderr names the
+file, and deleting it restarts from UID 0 (there is no automatic reset). `--cursor-file` cannot be
+combined with `--after-uid` or `--uidvalidity` (exit 2). One mailbox per file, one writer at a time (no locking).
+
+Not here: persisting messages, threads or suppressions in the ledger,
 un-suppressing an address, appending a Sent copy, ramp and working-hours rules, and any admin action.
 
 ## Tests

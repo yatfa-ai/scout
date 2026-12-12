@@ -21,8 +21,9 @@ between sends and a per-item report; its `on_sent` callback (CLI: `send --sent-o
 the caller one `{thread, message_id, to}` record per real send, the list `sync --sent` reads.
 `syncpass.run_sync_pass` (`python3 -m scout_mail sync`) composes `fetch_new`, `classify`,
 `match_thread` and `suppressed_from` into one read-only pass and returns a report dict (messages with
-their thread, the new UID cursor, newly suppressed addresses); the caller keeps the sent list and the
-cursor, and `sync --suppress-out PATH` appends the newly suppressed addresses to the suppress file.
+their thread, the new UID cursor, newly suppressed addresses); the caller keeps the sent list, `sync --cursor-file PATH` keeps the
+UID cursor in a JSON file between runs, and `sync --suppress-out PATH` appends the newly suppressed
+addresses to the suppress file.
 `template.fill_spec` (pure) fills `{{field}}` placeholders in a spec from one target's fields; a send
 item may carry `template` + `fields` instead of a ready `spec`.
 

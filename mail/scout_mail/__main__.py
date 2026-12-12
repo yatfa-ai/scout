@@ -4,7 +4,8 @@
 is a dry run too unless `--send` is given (slices 1 to 7); `--append-sent` files a Sent copy of each
 real send by IMAP APPEND (slice 11). `sync` reads the mailbox read-only and prints a report (slice 8);
 `sync --suppress-out PATH` appends the newly bounced addresses to the file `send --suppress-file` reads
-(slice 12). That is the only file `sync` writes: the UID cursor stays with the caller.
+(slice 12). `sync --cursor-file PATH` keeps the UID cursor (uidvalidity and after_uid) in a small JSON
+file between unattended runs (slice 13). Those are the only files `sync` writes.
 """
 
 import json
@@ -42,18 +43,27 @@ USAGE = (
     '  Exit: 0 no item failed, 1 an item failed, 2 usage, 3 refused batch, config or --sent-out file,\n'
     '  4 no item failed but a Sent copy failed (the message WAS sent; 1 wins when both happen).\n'
     '       python3 -m scout_mail sync --sent FILE|- [--after-uid N] [--uidvalidity V] [--limit N]\n'
-    '                  [--suppress-file PATH] [--suppress-out PATH]\n'
+    '                  [--suppress-file PATH] [--suppress-out PATH] [--cursor-file PATH]\n'
     '  Reads the mailbox read-only (SCOUT_IMAP_* settings; no SMTP settings) and prints a JSON report:\n'
     '  each new message classified and matched to a thread of --sent (a JSON list of\n'
     '  {"thread", "message_id", "to": [...]}), the new cursor (after_uid) and the newly suppressed\n'
-    '  addresses. It writes no cursor file: the caller keeps the cursor. --suppress-out PATH appends the\n'
+    '  addresses. --suppress-out PATH appends the\n'
     '  newly suppressed addresses to PATH (one lowercase address per line, sorted, none already there in\n'
     '  any case; existing lines kept as they are; created if missing, and only when there is something to\n'
     '  add). PATH may be the --suppress-file; it must be a UTF-8 file in a writable directory, else exit 3\n'
     '  before any connection. One writer at a time.\n'
-    '  Exit: 0 ok, 1 fetch failed, 2 usage, 3 refused (bad --sent, suppress file or --suppress-out file,\n'
-    '  UIDVALIDITY changed, missing IMAP settings), 4 the report was printed but --suppress-out could not\n'
-    '  be written (stderr names the addresses not recorded; add them to the file yourself).\n'
+    '  --cursor-file PATH keeps the UID cursor between runs: one JSON object {"uidvalidity": N,\n'
+    '  "after_uid": N} (non-negative integers). A missing file is a first pass (from UID 0, no UIDVALIDITY\n'
+    '  check). After a successful pass, and after --suppress-out has been recorded, the new pair is written\n'
+    '  atomically (only when it is new or changed). It cannot be combined with --after-uid or --uidvalidity\n'
+    '  (exit 2). An existing file that is not exactly that object, or a directory that is missing or not\n'
+    '  writable, exits 3 before any connection. If the server reports another UIDVALIDITY the pass exits 3,\n'
+    '  the file is untouched, and deleting it restarts from UID 0 (never automatic). One writer at a time.\n'
+    '  Exit: 0 ok, 1 fetch failed, 2 usage, 3 refused (bad --sent, suppress file, --suppress-out or\n'
+    '  --cursor-file file, UIDVALIDITY changed, missing IMAP settings), 4 the report was printed but\n'
+    '  --suppress-out could not be written (stderr names the addresses not recorded; add them to the file\n'
+    '  yourself; the cursor is NOT advanced) or --cursor-file could not be written (stderr names the pair\n'
+    '  to store yourself).\n'
 )
 
 
@@ -104,7 +114,9 @@ def _read_address_file(path):
 
 def _parse_sync_args(args):
     """Return (options, None) or (None, error text)."""
-    options = {'sent': None, 'after_uid': 0, 'uidvalidity': None, 'limit': 100, 'suppress_file': None, 'suppress_out': None}
+    options = {'sent': None, 'after_uid': 0, 'uidvalidity': None, 'limit': 100, 'suppress_file': None, 'suppress_out': None,
+               'cursor_file': None}
+    given = set()
     names = {
         '--sent': 'sent',
         '--after-uid': 'after_uid',
@@ -112,6 +124,7 @@ def _parse_sync_args(args):
         '--limit': 'limit',
         '--suppress-file': 'suppress_file',
         '--suppress-out': 'suppress_out',
+        '--cursor-file': 'cursor_file',
     }
     position = 0
     while position < len(args):
@@ -125,7 +138,10 @@ def _parse_sync_args(args):
             return None, '%s needs a value' % arg
         value = args[position]
         key = names[arg]
-        if key in ('sent', 'suppress_file', 'suppress_out'):
+        given.add(key)
+        if key == 'cursor_file' and not value:
+            return None, '--cursor-file needs a path'
+        if key in ('sent', 'suppress_file', 'suppress_out', 'cursor_file'):
             options[key] = value
         else:
             try:
@@ -138,6 +154,8 @@ def _parse_sync_args(args):
         position += 1
     if options['sent'] is None:
         return None, '--sent is required'
+    if options['cursor_file'] is not None and given & {'after_uid', 'uidvalidity'}:
+        return None, '--cursor-file cannot be combined with --after-uid or --uidvalidity'
     return options, None
 
 
@@ -157,22 +175,32 @@ def _sync(args, stdin, stdout, stderr):
         suppressed = _read_address_file(options['suppress_file']) if options['suppress_file'] else ()
         if options['suppress_out']:
             _check_suppress_out(options['suppress_out'])
+        cursor = None
+        if options['cursor_file']:
+            cursor = _check_cursor_file(options['cursor_file'])
         config = load_imap_config()
     except (OSError, ValueError) as error:
         # json.JSONDecodeError and ConfigError are ValueErrors too.
         stderr.write('scout_mail sync refused: %s\n' % error)
         return 3
+    after_uid, uidvalidity = options['after_uid'], options['uidvalidity']
+    if cursor is not None:
+        uidvalidity, after_uid = cursor['uidvalidity'], cursor['after_uid']
     try:
         report = run_sync_pass(
             config,
             sent,
-            after_uid=options['after_uid'],
-            uidvalidity=options['uidvalidity'],
+            after_uid=after_uid,
+            uidvalidity=uidvalidity,
             limit=options['limit'],
             already_suppressed=suppressed,
         )
     except UidValidityMismatch as error:
         stderr.write('scout_mail sync refused: %s\n' % error)
+        if cursor is not None:
+            stderr.write(
+                'scout_mail sync: %s is left as it is; delete it to restart from UID 0\n' % options['cursor_file']
+            )
         return 3
     except FetchError as error:
         stderr.write('scout_mail sync failed: %s\n' % error)
@@ -186,8 +214,44 @@ def _sync(args, stdin, stdout, stderr):
                 'scout_mail sync: the report above was produced but %s was NOT updated (%s); '
                 'not recorded: %s\n' % (options['suppress_out'], error, ', '.join(report['suppress']))
             )
+            if options['cursor_file']:
+                stderr.write('scout_mail sync: the cursor in %s was NOT advanced\n' % options['cursor_file'])
             return 4
+    if options['cursor_file']:
+        pair = {'uidvalidity': report['uidvalidity'], 'after_uid': report['after_uid']}
+        if cursor != pair:
+            try:
+                _write_text_atomically(options['cursor_file'], json.dumps(pair, indent=2) + '\n', prefix='.cursor-')
+            except (OSError, ValueError) as error:
+                stderr.write(
+                    'scout_mail sync: the report above was produced but %s was NOT updated (%s); '
+                    'store this cursor yourself: %s\n' % (options['cursor_file'], error, json.dumps(pair))
+                )
+                return 4
     return 0
+
+
+def _check_cursor_file(path):
+    """Return the stored cursor of `path` as a dict, or None when the file does not exist yet.
+
+    Raises OSError or ValueError for a file that is not exactly {"uidvalidity": N, "after_uid": N}
+    (non-negative integers, no bool) and for a directory that is missing or not writable. Nothing is created.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(directory):
+        raise ValueError('--cursor-file directory %s does not exist' % directory)
+    if not os.access(directory, os.W_OK | os.X_OK):
+        raise ValueError('--cursor-file directory %s is not writable' % directory)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding='utf-8') as handle:
+        data = json.loads(handle.read())
+    if not isinstance(data, dict) or set(data) != {'uidvalidity', 'after_uid'}:
+        raise ValueError('--cursor-file %s must hold one JSON object with exactly "uidvalidity" and "after_uid"' % path)
+    for key, value in data.items():
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError('--cursor-file %s: "%s" must be a non-negative integer' % (path, key))
+    return data
 
 
 def _check_suppress_out(path):
