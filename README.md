@@ -82,7 +82,7 @@ python3 -m unittest discover -s mail/tests -t mail
 `mail/` holds `scout_mail`, the first slice of the email channel: a Python-stdlib-only package that
 builds an RFC 5322 message, renders it in a dry run that never opens a socket, and holds an SMTP
 transport, and `python3 -m scout_mail send` runs a send pass over a batch of approved items (a dry run
-unless `--send`; tested against a fake server). It sits
+unless `--send`; tested against a fake server; the opt-in `--append-sent` files a Sent copy by IMAP). It sits
 outside `web-django/` on purpose and the Django app never imports it; see `mail/README.md`.
 
 ## web-django

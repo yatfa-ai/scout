@@ -1,6 +1,6 @@
 """scout_mail: build, dry-run render, deliver and send-pass email for Scout (stdlib only).
 
-Slices 1 to 10 of the email channel. This package builds an RFC 5322 message from a
+Slices 1 to 11 of the email channel. This package builds an RFC 5322 message from a
 plain spec (`message.build_message`), renders it without touching the network
 (`render.render`, `python3 -m scout_mail render`) and holds an SMTP transport
 (`transport.load_config`, `transport.deliver`). `inbound.classify` reads raw message bytes and says
@@ -8,7 +8,8 @@ whether they are a reply, an automatic reply, a delivery failure or unrelated (n
 database). `imap.fetch_new` is a read-only IMAP fetch (`imap.load_imap_config`, a UID
 cursor held by the caller, EXAMINE and BODY.PEEK only) that returns the raw bytes `classify` reads.
 `sent.append_sent` files a copy of a sent message in the operator's Sent folder (IMAP APPEND, kept
-out of `imap` so the fetch stays read-only; whether to call it is the caller's choice).
+out of `imap` so the fetch stays read-only; nothing calls it unless asked: `send --append-sent`
+does, after each real send, and a failed copy never un-sends).
 `threads.match_thread` says which of the caller's sent threads an `Inbound` belongs to (pure: the
 caller supplies `SentRecord`s; Message-ID headers first, then an unambiguous address).
 `suppress.suppressed_from` folds permanent bounces into a set of addresses and

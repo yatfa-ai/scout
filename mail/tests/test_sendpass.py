@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scout_mail import build_message, ConfigError, DeliveryError, SmtpConfig, SuppressedRecipient, parse_sent, run_send_pass
+from scout_mail import append_sent, build_message, ConfigError, DeliveryError, SmtpConfig, SuppressedRecipient, parse_sent, run_send_pass
 from scout_mail.__main__ import main
 
 from .fake_imap import FakeImapServer
@@ -833,3 +833,230 @@ class TemplateCliTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class OnDeliveredTest(unittest.TestCase):
+    def test_on_delivered_runs_after_on_sent_before_the_gap_sleep_with_the_delivered_message(self):
+        events, seen = [], []
+
+        def deliver_fn(message, cfg, suppressed=()):
+            events.append('deliver')
+            return {}
+
+        results = run_send_pass(
+            [item(1), item(2)],
+            object(),
+            send=True,
+            min_gap_seconds=5,
+            deliver_fn=deliver_fn,
+            sleep=lambda seconds: events.append('sleep'),
+            on_sent=lambda record: events.append('sent-record'),
+            on_delivered=lambda message: (events.append('copy'), seen.append(message['Message-ID'])),
+        )
+        self.assertEqual(events, ['deliver', 'sent-record', 'copy', 'sleep', 'deliver', 'sent-record', 'copy'])
+        self.assertEqual(seen, [r['message_id'] for r in results])
+        self.assertEqual([r['sent_copy'] for r in results], ['filed', 'filed'])
+
+    def test_a_raising_on_delivered_keeps_the_item_sent_and_the_pass_going(self):
+        def boom(message):
+            raise OSError('no such folder')
+
+        results = run_send_pass(
+            [item(1), item(2)], object(), send=True, deliver_fn=lambda *a, **k: {}, on_delivered=boom
+        )
+        self.assertEqual(statuses(results), ['sent', 'sent'])
+        self.assertEqual([r['sent_copy'] for r in results], ['failed: no such folder'] * 2)
+
+    def test_on_delivered_is_not_called_for_dry_run_refused_failed_or_deferred_items(self):
+        calls = []
+        run_send_pass([item(1)], on_delivered=calls.append)
+        with FakeSmtpServer(credentials=('scout', 'right')) as server:
+            cfg = config(server, user='scout', password=PASSWORD)
+            results = run_send_pass(
+                [item(1, approved='true'), item(2), item(3)], cfg, send=True, on_delivered=calls.append
+            )
+        self.assertEqual(statuses(results), ['refused', 'failed', 'deferred'])
+        self.assertEqual(calls, [])
+        self.assertTrue(all('sent_copy' not in r for r in results))
+
+    def test_without_on_delivered_the_result_shape_is_exactly_the_old_one(self):
+        results = run_send_pass([item(1)], object(), send=True, deliver_fn=lambda *a, **k: {})
+        self.assertEqual(sorted(results[0]), ['detail', 'id', 'message_id', 'status'])
+
+
+class AppendSentCliTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.env_file = os.path.join(self.dir.name, 'empty.env')
+        open(self.env_file, 'w').close()
+
+    def run_cli(self, argv, stdin, environ):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, environ, clear=True):
+            code = main(argv, stdin=io.StringIO(stdin), stdout=out, stderr=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def env(self, smtp, imap=None, **extra):
+        env = {
+            'SCOUT_ENV_FILE': self.env_file,
+            'SCOUT_SMTP_HOST': '127.0.0.1',
+            'SCOUT_SMTP_PORT': str(smtp.port),
+            'SCOUT_SMTP_SECURITY': 'none',
+        }
+        if imap is not None:
+            env.update(
+                SCOUT_IMAP_HOST='127.0.0.1',
+                SCOUT_IMAP_PORT=str(imap.port),
+                SCOUT_IMAP_SECURITY='none',
+                SCOUT_IMAP_USER='scout',
+                SCOUT_IMAP_PASSWORD='secret',
+            )
+        env.update(extra)
+        return env
+
+    def smtp_bodies(self, server):
+        return [raw for session in server.sessions for raw in session['messages']]
+
+    def test_a_real_send_files_one_seen_copy_per_message_in_order_identical_to_the_smtp_bytes(self):
+        with FakeSmtpServer() as smtp, FakeImapServer() as imap:
+            code, out, err = self.run_cli(
+                ['send', '-', '--send', '--append-sent'], json.dumps([item(1), item(2)]), self.env(smtp, imap)
+            )
+            sent_bytes = self.smtp_bodies(smtp)
+            appended = imap.appended
+        self.assertEqual((code, err), (0, ''))
+        results = json.loads(out)
+        self.assertEqual(statuses(results), ['sent', 'sent'])
+        self.assertEqual([r['sent_copy'] for r in results], ['filed', 'filed'])
+        self.assertEqual(list(appended), ['Sent'])
+        self.assertEqual([flags for flags, _ in appended['Sent']], [['\\Seen'], ['\\Seen']])
+        self.assertEqual([raw for _, raw in appended['Sent']], sent_bytes)
+        self.assertEqual(len(sent_bytes), 2)
+
+    def test_a_dry_run_with_the_flag_opens_no_session_reads_no_imap_settings_and_appends_nothing(self):
+        with FakeSmtpServer() as smtp, FakeImapServer() as imap:
+            code, out, err = self.run_cli(
+                ['send', '-', '--append-sent'],
+                json.dumps([item(1)]),
+                {'SCOUT_ENV_FILE': self.env_file},
+            )
+            sessions = (smtp.sessions, imap.sessions, imap.appended)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(statuses(json.loads(out)), ['dry_run'])
+        self.assertNotIn('sent_copy', json.loads(out)[0])
+        self.assertEqual(sessions, ([], [], {}))
+
+    def test_a_missing_sent_folder_leaves_the_item_sent_goes_on_and_exits_four(self):
+        with FakeSmtpServer() as smtp, FakeImapServer(folders=()) as imap:
+            code, out, err = self.run_cli(
+                ['send', '-', '--send', '--append-sent'], json.dumps([item(1), item(2)]), self.env(smtp, imap)
+            )
+            count = received(smtp)
+        self.assertEqual(code, 4)
+        results = json.loads(out)
+        self.assertEqual(statuses(results), ['sent', 'sent'])
+        self.assertTrue(all(r['sent_copy'].startswith('failed') for r in results))
+        self.assertEqual(count, 2)
+        self.assertEqual(err.count('WAS sent'), 2)
+        self.assertIn('do not send it again', err)
+
+    def test_a_failed_smtp_item_exits_one_and_its_copy_is_not_attempted(self):
+        with FakeSmtpServer(credentials=('scout', 'right')) as smtp, FakeImapServer() as imap:
+            env = self.env(smtp, imap, SCOUT_SMTP_USER='scout', SCOUT_SMTP_PASSWORD='wrong-smtp-pw')
+            code, out, err = self.run_cli(['send', '-', '--send', '--append-sent'], json.dumps([item(1)]), env)
+            sessions, appended = imap.sessions, imap.appended
+        self.assertEqual(code, 1)
+        self.assertEqual(statuses(json.loads(out)), ['failed'])
+        self.assertNotIn('sent_copy', json.loads(out)[0])
+        self.assertEqual((sessions, appended), ([], {}))
+
+    def test_a_failed_item_and_a_failed_copy_together_exit_one(self):
+        # the first item is delivered (its copy fails: no Sent folder), the second item then fails
+        with mock.patch('scout_mail.__main__.run_send_pass') as run:
+            run.return_value = [
+                {'id': 1, 'status': 'sent', 'message_id': '<a@x>', 'detail': '', 'sent_copy': 'failed: no folder'},
+                {'id': 2, 'status': 'failed', 'message_id': '<b@x>', 'detail': 'boom'},
+            ]
+            with FakeSmtpServer() as smtp, FakeImapServer() as imap:
+                code, _, err = self.run_cli(
+                    ['send', '-', '--send', '--append-sent'], json.dumps([item(1)]), self.env(smtp, imap)
+                )
+        self.assertEqual(code, 1)
+        self.assertIn('WAS sent', err)
+
+    def test_the_same_sent_and_inbound_mailbox_exits_three_before_anything_is_sent(self):
+        for sent_mailbox in ('INBOX', 'inbox'):
+            with self.subTest(sent_mailbox=sent_mailbox), FakeSmtpServer() as smtp, FakeImapServer() as imap:
+                env = self.env(smtp, imap, SCOUT_IMAP_SENT_MAILBOX=sent_mailbox, SCOUT_IMAP_MAILBOX='INBOX')
+                code, out, err = self.run_cli(['send', '-', '--send', '--append-sent'], json.dumps([item(1)]), env)
+                seen = (smtp.sessions, imap.sessions)
+            self.assertEqual((code, out, seen), (3, '', ([], [])))
+            self.assertIn('refused', err)
+
+    def test_missing_imap_settings_exit_three_before_anything_is_sent(self):
+        with FakeSmtpServer() as smtp:
+            code, out, err = self.run_cli(
+                ['send', '-', '--send', '--append-sent'], json.dumps([item(1)]), self.env(smtp)
+            )
+            sessions = smtp.sessions
+        self.assertEqual((code, out, sessions), (3, '', []))
+        self.assertIn('SCOUT_IMAP_HOST', err)
+
+    def test_without_the_flag_there_is_no_sent_copy_key_and_no_imap_session(self):
+        with FakeSmtpServer() as smtp, FakeImapServer() as imap:
+            code, out, err = self.run_cli(['send', '-', '--send'], json.dumps([item(1)]), self.env(smtp, imap))
+            sessions, appended = imap.sessions, imap.appended
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(sorted(json.loads(out)[0]), ['detail', 'id', 'message_id', 'status'])
+        self.assertEqual((sessions, appended), ([], {}))
+
+    def test_the_imap_password_never_appears_in_stdout_or_stderr_on_a_failed_login(self):
+        wrong = 'wrong-imap-pw-Zq7!"\\'
+        with FakeSmtpServer() as smtp, FakeImapServer(echo_password='line') as imap:
+            env = self.env(smtp, imap, SCOUT_IMAP_PASSWORD=wrong)
+            code, out, err = self.run_cli(['send', '-', '--send', '--append-sent'], json.dumps([item(1)]), env)
+            count = received(smtp)
+        self.assertEqual((code, count), (4, 1))
+        self.assertIn('failed', json.loads(out)[0]['sent_copy'])
+        self.assertNotIn('wrong-imap-pw-Zq7', out + err)
+        self.assertNotIn(wrong, out + err)
+
+    def test_sent_out_and_append_sent_together_write_both_and_the_record_exists_before_the_copy(self):
+        sent_out = os.path.join(self.dir.name, 'sent.json')
+        snapshots = []
+        real_append = append_sent
+
+        def watching_append(imap_config, raw, *args, **kwargs):
+            with open(sent_out, encoding='utf-8') as handle:
+                snapshots.append(json.load(handle))
+            return real_append(imap_config, raw, *args, **kwargs)
+
+        with FakeSmtpServer() as smtp, FakeImapServer() as imap, mock.patch(
+            'scout_mail.__main__.append_sent', watching_append
+        ):
+            code, out, _ = self.run_cli(
+                ['send', '-', '--send', '--append-sent', '--sent-out', sent_out],
+                json.dumps([item(1)]),
+                self.env(smtp, imap),
+            )
+            appended = imap.appended
+        self.assertEqual(code, 0)
+        self.assertEqual(len(appended['Sent']), 1)
+        with open(sent_out, encoding='utf-8') as handle:
+            record = json.load(handle)
+        self.assertEqual([r['message_id'] for r in record], [json.loads(out)[0]['message_id']])
+        # the record was already on disk when the append started
+        self.assertEqual(snapshots, [record])
+
+    def test_the_sent_out_record_is_present_even_when_the_copy_fails(self):
+        sent_out = os.path.join(self.dir.name, 'sent.json')
+        with FakeSmtpServer() as smtp, FakeImapServer(folders=()) as imap:
+            code, out, _ = self.run_cli(
+                ['send', '-', '--send', '--append-sent', '--sent-out', sent_out],
+                json.dumps([item(1)]),
+                self.env(smtp, imap),
+            )
+        self.assertEqual(code, 4)
+        with open(sent_out, encoding='utf-8') as handle:
+            self.assertEqual([r['message_id'] for r in json.load(handle)], [json.loads(out)[0]['message_id']])

@@ -1,6 +1,6 @@
 # scout_mail
 
-Slices 1 to 10 of the email channel. Python standard library only (smtplib, imaplib, email,
+Slices 1 to 11 of the email channel. Python standard library only (smtplib, imaplib, email,
 mimetypes, socketserver for the tests); needs Python 3.10 or newer. The Django app in `web-django/` never
 imports it, and nothing here touches the database.
 
@@ -117,7 +117,7 @@ PYTHONPATH=mail python3 -m scout_mail send batch.json --send --limit 3 --min-gap
 ```
 
 `scout_mail.run_send_pass(items, config=None, *, send=False, suppressed=(), limit=None,
-min_gap_seconds=0, deliver_fn=deliver, sleep=time.sleep)` composes `build_message`, the suppression
+min_gap_seconds=0, deliver_fn=deliver, sleep=time.sleep, on_sent=None, on_delivered=None)` composes `build_message`, the suppression
 check and `deliver` over a batch and returns a list of results, one per item in order. An item is
 `{"id": str|int, "approved": true, "spec": <build_message spec>}` (or a `template` item, see
 [Templates](#templates)): `id` is required and unique in the batch, and `approved` must be the
@@ -146,7 +146,8 @@ in `soc approved` (`bin/soc.mjs`), so pass the balance it reports as `--limit`.
 
 The CLI prints the result list as JSON on stdout. Exit 0 when no item failed (refused and deferred
 items do not count), 1 when any item failed, 2 for a usage error, 3 for a refused batch (unreadable
-file, not a JSON list, bad suppress file) or missing SMTP settings.
+file, not a JSON list, bad suppress file) or missing SMTP settings, 4 when no item failed but a
+`--append-sent` Sent copy did (see "Sent copy").
 
 **Recording sends for `sync`.** An item may carry `"thread"` (a non-empty string or an integer, not a
 boolean; default: the item's `id`), the caller's thread key; a bad one refuses the item. `run_send_pass(...,
@@ -170,9 +171,11 @@ history you feed to `sync --sent`; two passes into one file accumulate. In a dry
 accepted and nothing is written. Use one writer per file: concurrent send passes are last-write-wins.
 The package stores nothing else.
 
+**Filing the Sent copy.** `send ... --send --append-sent` calls `append_sent` for each real send, and
+`run_send_pass(..., on_delivered=callback)` is the hook under it; see "Sent copy".
+
 Not here: reading addresses from the ledger, recording replies or a ledger copy of sends in a database
-(a later slice), calling `append_sent` for you, writing the suppress file, and ramp and working-hours
-rules.
+(a later slice), writing the suppress file, and ramp and working-hours rules.
 
 ## Templates
 
@@ -246,8 +249,30 @@ read, flagged or deleted. `fetch_new` is untouched and stays read-only; the two 
 modules on purpose.
 
 **When to call it is the caller's choice.** Some providers file SMTP-sent mail in
-Sent themselves, and an `APPEND` there would create a duplicate; others do not. Nothing in this package
-calls `append_sent` for you, and there is no command that appends.
+Sent themselves, and an `APPEND` there would create a duplicate; others do not. Nothing appends
+unless you ask: the library never calls `append_sent` by itself, and the one command that does is
+`send --append-sent`, which is opt-in for exactly this reason. Check how your provider behaves
+before turning it on.
+
+**`send --append-sent`.** In a real send (`--send`) each message accepted by SMTP is then filed with
+`append_sent(imap_config, message.as_bytes())`, the same bytes SMTP carried:
+
+```sh
+PYTHONPATH=mail python3 -m scout_mail send batch.json --send --append-sent --sent-out sent.json
+```
+
+- Before anything is sent the `SCOUT_IMAP_*` settings are read; missing settings, or a
+  `SCOUT_IMAP_SENT_MAILBOX` that is the same mailbox as `SCOUT_IMAP_MAILBOX`, exit 3 with nothing
+  sent. A folder that does not exist is only found at the first append (it is not created).
+- The `--sent-out` record is written first, then the copy. A failed copy never un-sends and never
+  stops the pass: the item stays `sent`, its result gains `"sent_copy": "failed: <text>"` (the text
+  is password-scrubbed; message content is never logged), a stderr line says the message WAS sent
+  and must not be sent again, and the exit code is 4 when no item failed (1 wins when one did).
+  A filed copy reads `"sent_copy": "filed"`. Without the flag the key is absent.
+- In a dry run the flag is accepted: no IMAP settings are read, no connection is made, nothing is
+  appended.
+
+There is no retry of a failed copy and no command that re-appends from a `--sent-out` file.
 
 Failures raise `FetchError` with the password (and its quoted and base64 forms) scrubbed, among them a
 refused login and a folder that does not exist (the server's text is in the message; the folder is
@@ -286,12 +311,12 @@ each message, and returns a plain report dict:
   FETCH`) and `UidValidityMismatch` is raised with the new value in `.uidvalidity`.
 
 The pass is read-only like `fetch_new` (`EXAMINE`, `BODY.PEEK[]`, no `STORE`, `EXPUNGE` or `APPEND`),
-never calls `append_sent`, and needs no SMTP settings. The `--sent` file is the one `send --sent-out`
+never calls `append_sent` (only `send --append-sent` does), and needs no SMTP settings. The `--sent` file is the one `send --sent-out`
 writes (see "Send pass"); its `thread` key is the caller's (the item's `thread`, default its `id`). The CLI writes no cursor or suppress file: the
 caller owns both. Exit 0 ok, 1 `FetchError` (password scrubbed), 2 usage, 3 refused (unreadable or
 badly shaped `--sent` or suppress file, UIDVALIDITY changed, missing `SCOUT_IMAP_*` settings).
 
-Not here: persisting messages, threads or suppressions in the ledger, calling `append_sent`, ramp and
+Not here: persisting messages, threads or suppressions in the ledger, appending a Sent copy, ramp and
 working-hours rules, and any admin action.
 
 ## Tests
