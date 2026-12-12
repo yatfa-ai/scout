@@ -6,7 +6,7 @@ gets a custom UI, and it has one: `/queue/`. All nine tables are registered
 here: `drafts` view-only because that queue owns its writes (see
 `DraftsAdmin`), `templates` view-only because their text is written by `soc template` and
 approved on `/queue/templates/` (see `TemplatesAdmin`), and `addons` view-only because its
-limit levers belong to `soc addon` and its pause/resume lever to `/queue/addons/` —
+registrations belong to `soc addon` and its pause/resume lever and limits form to `/queue/addons/` —
 though its health and last report, which no CLI command shows, are read here (see
 `AddonsAdmin`).
 
@@ -1126,12 +1126,13 @@ class TemplatesAdmin(admin.ModelAdmin):
 class AddonsAdmin(admin.ModelAdmin):
     """View-only: the registry's health and last report, read; its levers written elsewhere.
 
-    An add-on registers itself, pauses and resumes, and takes its limits
-    through `soc addon` (`bin/soc.mjs#commands.addon`), the one writer of this
-    table's limits and registrations. The web's one lever on the registry
-    is NOT here but on `/queue/addons/` (`social.queue.pause_addon` /
-    `resume_addon`): Pause with a reason and Resume, the same row result as
-    `soc addon --enabled false --reason` / `--enabled true`. Before the
+    An add-on registers itself through `soc addon`
+    (`bin/soc.mjs#commands.addon`), the one writer of this table's
+    registrations and notes. The web's levers on the registry are NOT here but
+    on `/queue/addons/` (`social.queue.pause_addon` / `resume_addon` /
+    `set_addon_limits`): Pause with a reason and Resume, the same row result
+    as `soc addon --enabled false --reason` / `--enabled true`, and a
+    Set limits form writing both limits like `--daily-cap` / `--min-gap-min`. Before the
     figures pane that CLI and `soc addons` were also the only way
     to READ it — and `soc addons` prints the eight registry columns with no
     figure, so "is it sending, when did it last report, has it been failing"

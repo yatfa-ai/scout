@@ -3,7 +3,7 @@
 Two surfaces: the Django admin (the ops surface for people, leads, questions
 and the ledger) and the approval queue at `/queue/`, which owns every write to
 `drafts`, with `/queue/templates/` beside it for approving a template's text and
-`/queue/addons/` (the add-on pause lever, which owns the web's writes to the add-on
+`/queue/addons/` (the add-on pause lever and limits form, which own the web's writes to the add-on
 registry). The remaining `/api/state` panes of `web/index.html` (sent, ledger,
 questions, people, leads, inbound) are covered by the admin's changelists; the
 Node app (`npm run web`, port 4177) stays Roman's UI until the
@@ -61,6 +61,7 @@ urlpatterns = [
     path('queue/addons/', views.addons_page, name='queue_addons'),
     path('queue/addons/pause/', views.pause_addon, name='queue_addons_pause'),
     path('queue/addons/resume/', views.resume_addon, name='queue_addons_resume'),
+    path('queue/addons/limits/', views.set_addon_limits, name='queue_addons_limits'),
     re_path(
         r'^%s(?P<path>.*)$' % re.escape(settings.STATIC_URL.lstrip('/')),
         serve_static,
