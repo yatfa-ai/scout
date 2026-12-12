@@ -50,6 +50,15 @@ Suppression is `check_recipients` (the dry-run and pre-send check) and `deliver(
 `python3 -m scout_mail sync --sent` reads. It is never called for a dry run, a refused, failed or
 deferred item. The result list is unchanged. If `on_sent` raises, the exception propagates and the
 pass stops: the message already left, so the caller must treat that as "sent, not recorded".
+
+`on_delivered(message)` is an optional second callback (CLI: `send --append-sent`, which files the
+Sent copy). It is called for each real send AFTER `on_sent` (the sent record is saved first) and
+BEFORE the min-gap sleep, with the exact `EmailMessage` that was delivered, and never for a dry
+run, a refused, failed or deferred item. A failure of `on_delivered` never un-sends and never stops
+the pass: the pass catches it, the item stays `sent`, and the result gains `sent_copy`, `"filed"`
+or `"failed: <text>"`. The `sent_copy` key exists ONLY when `on_delivered` was supplied, so a pass
+without it returns exactly `{id, status, message_id, detail}`. The callback must not put message
+content in its exception text.
 """
 
 import time
@@ -142,6 +151,7 @@ def run_send_pass(
     deliver_fn=deliver,
     sleep=time.sleep,
     on_sent=None,
+    on_delivered=None,
 ):
     """Run one pass over `items` and return a list of result dicts, one per item, in order.
 
@@ -199,7 +209,15 @@ def run_send_pass(
             stopped = True
             results.append(_result(item_id, 'failed', message_id, str(error)))
         else:
-            results.append(_result(item_id, 'sent', message_id, _refused_detail(refused)))
+            result = _result(item_id, 'sent', message_id, _refused_detail(refused))
+            results.append(result)
             if on_sent is not None:
                 on_sent({'thread': thread, 'message_id': message_id, 'to': recipient_addresses(message)})
+            if on_delivered is not None:
+                try:
+                    on_delivered(message)
+                except Exception as error:
+                    result['sent_copy'] = 'failed: %s' % ' '.join(str(error).split())
+                else:
+                    result['sent_copy'] = 'filed'
     return results

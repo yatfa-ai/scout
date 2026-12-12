@@ -1,8 +1,8 @@
 """`python3 -m scout_mail render <spec.json|->`, `... send <batch.json|-> [--send] ...` and `... sync`.
 
 `render` is the dry run of one message. `send` runs a send pass over a batch of approved items and
-is a dry run too unless `--send` is given (slices 1 to 7). `sync` reads the mailbox read-only and
-prints a report (slice 8).
+is a dry run too unless `--send` is given (slices 1 to 7); `--append-sent` files a Sent copy of each
+real send by IMAP APPEND (slice 11). `sync` reads the mailbox read-only and prints a report (slice 8).
 """
 
 import json
@@ -14,6 +14,7 @@ from .imap import FetchError, load_imap_config
 from .message import MessageError, build_message
 from .render import render
 from .sendpass import run_send_pass
+from .sent import _same_mailbox, append_sent
 from .syncpass import UidValidityMismatch, parse_sent, run_sync_pass
 from .transport import ConfigError, load_config
 
@@ -22,14 +23,21 @@ USAGE = (
     '  Builds the message from the JSON spec ("-" reads stdin) and prints it with\n'
     '  attachment bodies elided. It opens no network connection and sends nothing.\n'
     '       python3 -m scout_mail send <batch.json|-> [--send] [--limit N]\n'
-    '                  [--min-gap-seconds S] [--suppress-file PATH] [--sent-out PATH]\n'
+    '                  [--min-gap-seconds S] [--suppress-file PATH] [--sent-out PATH] [--append-sent]\n'
     '  Runs a send pass over a JSON list of {"id", "approved": true, "spec"} items and prints the\n'
     '  per-item results as JSON. Without --send it is a dry run: no connection, no SMTP settings.\n'
     '  An item may carry "thread" (default: its id). --sent-out PATH records each real send as a\n'
     '  {"thread", "message_id", "to"} entry in the JSON list at PATH (created if missing, an existing\n'
     '  file must be such a list, else exit 3 and nothing is sent), rewritten after each send; feed it\n'
     '  to sync --sent. In a dry run it is accepted and nothing is written. One writer at a time.\n'
-    '  Exit: 0 no item failed, 1 an item failed, 2 usage, 3 refused batch, config or --sent-out file.\n'
+    '  --append-sent files a copy of each really sent message in the Sent folder (IMAP APPEND, the\n'
+    '  SCOUT_IMAP_* settings; many providers file SMTP mail in Sent themselves, so it is opt-in). The\n'
+    '  IMAP settings are read, and SCOUT_IMAP_SENT_MAILBOX must differ from SCOUT_IMAP_MAILBOX, before\n'
+    '  anything is sent (else exit 3). A failed copy never un-sends and never stops the pass: the item\n'
+    '  stays "sent" with "sent_copy": "failed: ..." and the message must NOT be sent again. In a dry\n'
+    '  run it is accepted and nothing is read or appended. The --sent-out record is written first.\n'
+    '  Exit: 0 no item failed, 1 an item failed, 2 usage, 3 refused batch, config or --sent-out file,\n'
+    '  4 no item failed but a Sent copy failed (the message WAS sent; 1 wins when both happen).\n'
     '       python3 -m scout_mail sync --sent FILE|- [--after-uid N] [--uidvalidity V] [--limit N]\n'
     '                  [--suppress-file PATH]\n'
     '  Reads the mailbox read-only (SCOUT_IMAP_* settings; no SMTP settings) and prints a JSON report:\n'
@@ -43,12 +51,15 @@ USAGE = (
 
 def _parse_send_args(args):
     """Return (options, None) or (None, error text). Values must be non-negative numbers."""
-    options = {'source': None, 'send': False, 'limit': None, 'min_gap_seconds': 0, 'suppress_file': None, 'sent_out': None}
+    options = {'source': None, 'send': False, 'limit': None, 'min_gap_seconds': 0, 'suppress_file': None, 'sent_out': None,
+               'append_sent': False}
     position = 0
     while position < len(args):
         arg = args[position]
         if arg == '--send':
             options['send'] = True
+        elif arg == '--append-sent':
+            options['append_sent'] = True
         elif arg in ('--limit', '--min-gap-seconds', '--suppress-file', '--sent-out'):
             position += 1
             if position >= len(args):
@@ -237,6 +248,16 @@ def _send(args, stdin, stdout, stderr):
         on_sent = None
         if options['sent_out'] and options['send']:
             on_sent = _sent_recorder(options['sent_out'], _open_sent_out(options['sent_out']), stderr)
+        on_delivered = None
+        if options['append_sent'] and options['send']:
+            # Found before the first message leaves: a Sent copy that can only fail is a misconfiguration.
+            imap_config = load_imap_config()
+            if _same_mailbox(imap_config.sent_mailbox, imap_config.mailbox):
+                raise ValueError(
+                    'SCOUT_IMAP_SENT_MAILBOX %r is the mailbox that is read for inbound mail'
+                    % imap_config.sent_mailbox
+                )
+            on_delivered = lambda message: append_sent(imap_config, message.as_bytes())
         results = run_send_pass(
             items,
             config,
@@ -245,13 +266,22 @@ def _send(args, stdin, stdout, stderr):
             limit=options['limit'],
             min_gap_seconds=options['min_gap_seconds'],
             on_sent=on_sent,
+            on_delivered=on_delivered,
         )
     except (OSError, ValueError, ConfigError) as error:
         # json.JSONDecodeError is a ValueError; ConfigError is a ValueError too.
         stderr.write('scout_mail send refused: %s\n' % error)
         return 3
     stdout.write(json.dumps(results, indent=2) + '\n')
-    return 1 if any(r['status'] == 'failed' for r in results) else 0
+    copy_failures = [r for r in results if str(r.get('sent_copy', '')).startswith('failed')]
+    for result in copy_failures:
+        stderr.write(
+            'scout_mail send: item %s WAS sent (%s) but its Sent copy was not filed (%s); do not send it again\n'
+            % (result['id'], result['message_id'], result['sent_copy'])
+        )
+    if any(r['status'] == 'failed' for r in results):
+        return 1
+    return 4 if copy_failures else 0
 
 
 def main(argv=None, stdin=None, stdout=None, stderr=None):
