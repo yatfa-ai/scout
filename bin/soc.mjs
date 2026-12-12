@@ -107,7 +107,7 @@ const CONTRACT_FLAGS = {
   pace: ['--network', '--addon'],
   sent: ['--url', '--outcome', '--addon'],
   failed: ['--reason', '--addon'],
-  inbound: ['--network', '--text', '--id', '--person', '--url', '--reply-to', '--kind', '--ts', '--note', '--file', '--addon'],
+  inbound: ['--network', '--text', '--id', '--person', '--url', '--reply-to', '--draft', '--kind', '--ts', '--note', '--file', '--addon'],
   addon: ['--name', '--note', '--enabled', '--reason', '--daily-cap', '--min-gap-min'],
   addons: [],
 };
@@ -132,7 +132,7 @@ function unknownFlagMessage(name) {
 //
 // ONE derivation of a reply's default id, used by both doors, so the same report filed by flags and
 // by file lands on the SAME id and the second is a no-op. A short sha256 digest over the report's
-// own content (network, ts, kind, person, url, reply-to, text), NUL-joined so two fields cannot run
+// own content (network, ts, kind, person, url, reply-to -- a --draft counts as the interaction it resolves to -- text), NUL-joined so two fields cannot run
 // together; an absent field digests as the empty string. The id is `<net2>-in-<ts digits>-<digest>`.
 // `addon` is deliberately NOT in it: who reported a reply does not make it a different reply.
 function inboundId({ network, ts, kind, person, url, replyTo, text }) {
@@ -151,7 +151,35 @@ const INBOUND_INSERT = `insert into interactions (id, ts, network, direction, ki
 
 // A line of an inbound --file uses the per-report flag names without dashes, `reply-to` spelled
 // `reply_to`. `addon` is not one of them: one call, one reporter, and that is the --addon flag.
-const INBOUND_LINE_KEYS = ['network', 'text', 'id', 'person', 'url', 'reply_to', 'kind', 'ts', 'note'];
+const INBOUND_LINE_KEYS = ['network', 'text', 'id', 'person', 'url', 'reply_to', 'draft', 'kind', 'ts', 'note'];
+
+// `--draft <id>` / a line's `draft`: "this reply answers draft <id>". It is only a way to NAME the
+// out-interaction `--reply-to` takes: the draft id is resolved to that interaction's id, and the
+// resolved id is used exactly where --reply-to is used (the row's in_reply_to, and the inboundId
+// derivation input), so `--draft 7` and `--reply-to <that id>` are ONE row and a retry stays a no-op.
+// The inbound row's own draft_id stays NULL: ADDON_PACE_SQL and the admin read draft_id with
+// `direction = 'out'` filters, and an in-interaction carrying one would be a second claim on the draft.
+// A draft id is a bigserial: digits only, at most 18 of them, so it always fits a bigint.
+const DRAFT_ID_SHAPE = /^[0-9]{1,18}$/;
+const normalizeDraftId = v => String(BigInt(v));
+
+// Resolves a set of draft ids to the out-interaction id each one names, with ONE select on `client`
+// (the pool, or the transaction's connection). commands.sent mints one out-interaction per draft; if
+// there were ever more, the earliest (ts, id) is taken. Returns { missing: [ids with no draft],
+// unsent: [ids with a draft and no out-interaction], map: Map(id -> interaction id) }.
+async function resolveDraftReplies(client, ids) {
+  const found = (await client.query(
+    `select d.id::text as draft_id,
+            (select i.id from interactions i where i.draft_id = d.id and i.direction = 'out'
+              order by i.ts, i.id limit 1) as out_id
+       from drafts d where d.id = any($1::bigint[])`, [ids])).rows;
+  const byId = new Map(found.map(r => [r.draft_id, r.out_id]));
+  return {
+    missing: ids.filter(id => !byId.has(id)),
+    unsent: ids.filter(id => byId.has(id) && byId.get(id) === null),
+    map: byId,
+  };
+}
 const INBOUND_PER_REPORT_FLAGS = CONTRACT_FLAGS.inbound.filter(f => f !== '--file' && f !== '--addon');
 
 // The whole file, parsed and checked, BEFORE the first statement: every non-blank line is a JSON
@@ -174,6 +202,11 @@ function parseInboundFile(raw) {
     }
     for (const k of ['network', 'text', 'id']) {
       if (Object.hasOwn(obj, k) && obj[k] === '') refuse(n, `"${k}" must not be empty`);
+    }
+    if (Object.hasOwn(obj, 'draft')) {
+      if (Object.hasOwn(obj, 'reply_to')) refuse(n, '"draft" and "reply_to" both name what the reply answers: give one');
+      if (!DRAFT_ID_SHAPE.test(obj.draft)) refuse(n, `"draft" must be a draft id (digits), got ${JSON.stringify(obj.draft)}`);
+      obj.draft = normalizeDraftId(obj.draft);
     }
     for (const k of ['network', 'text']) {
       if (!Object.hasOwn(obj, k)) refuse(n, `"${k}" is required`);
@@ -208,6 +241,22 @@ async function inboundBatch() {
   }
   if (!reports.length) return out({ count: 0, inserted: 0, results: [] });
 
+  // Every distinct draft id the file names, resolved with ONE select before `begin`, so a draft that
+  // does not exist or was never sent is exit 3 with nothing written and the file stays all-or-nothing.
+  const draftIds = [...new Set(reports.filter(r => r.draft !== undefined).map(r => r.draft))];
+  let draftReplies = new Map();
+  if (draftIds.length) {
+    const res = await resolveDraftReplies(db.pool, draftIds);
+    const bad = reports.find(r => r.draft !== undefined && (res.missing.includes(r.draft) || res.unsent.includes(r.draft)));
+    if (bad) {
+      console.error(res.missing.includes(bad.draft)
+        ? `--file line ${bad.line}: no such draft ${bad.draft} (nothing was written)`
+        : `--file line ${bad.line}: draft ${bad.draft} has no out-interaction: it was never reported sent (nothing was written)`);
+      process.exit(3);
+    }
+    draftReplies = res.map;
+  }
+
   const defaultTs = currentMinute();               // once per run: every line without a ts shares it
   const results = [];
   const cli = await db.pool.connect();
@@ -220,7 +269,7 @@ async function inboundBatch() {
       const kind = r.kind ?? 'reply';
       const person = r.person ?? null;
       const url = r.url ?? null;
-      const replyTo = r.reply_to ?? null;
+      const replyTo = r.draft !== undefined ? draftReplies.get(r.draft) : (r.reply_to ?? null);
       const id = r.id ?? inboundId({ network: r.network, ts, kind, person, url, replyTo, text: r.text });
       const res = await cli.query(`${INBOUND_INSERT} returning id`,
         [id, ts, r.network, kind, person, url, replyTo, r.text, r.note ?? null, addon]);
@@ -1010,7 +1059,7 @@ const commands = {
     }
   },
 
-  // soc inbound --network linkedin --person id --text "..." --url ... [--id key] [--reply-to interaction_id] [--kind ...] [--ts ...] [--note ...] [--addon <name>]
+  // soc inbound --network linkedin --person id --text "..." --url ... [--id key] [--reply-to interaction_id | --draft draft_id] [--kind ...] [--ts ...] [--note ...] [--addon <name>]
   // soc inbound --file <path|-> [--addon <name>]     a JSONL batch of the same reports, one transaction (see inboundBatch)
   //
   // The reply-received report, and the one report of the three an add-on genuinely retries: a network
@@ -1050,13 +1099,32 @@ const commands = {
     const kind = flag('kind', 'reply');
     const person = flag('person');
     const url = flag('url');
-    const replyTo = flag('reply-to');
+    let replyTo = flag('reply-to');
     const text = need(flag('text'), '--text');
     const note = flag('note');
     const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
+    // Usage refusals (exit 2) before anything is read; the registry and draft refusals (exit 3) after.
+    const draft = rest.includes('--draft') ? need(flag('draft'), '--draft <id>') : null;
+    if (draft !== null) {
+      if (rest.includes('--reply-to')) {
+        console.error('--draft and --reply-to both name what the reply answers: give one');
+        process.exit(2);
+      }
+      if (!DRAFT_ID_SHAPE.test(draft)) {
+        console.error(`--draft must be a draft id (digits), got ${JSON.stringify(draft)}`);
+        process.exit(2);
+      }
+    }
     if (addon !== null && !await one(`select name from addons where name = $1`, [addon])) {
       console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
       process.exit(3);
+    }
+    if (draft !== null) {
+      const did = normalizeDraftId(draft);
+      const res = await resolveDraftReplies(db.pool, [did]);
+      if (res.missing.length) { console.error(`no such draft ${did}`); process.exit(3); }
+      if (res.unsent.length) { console.error(`draft ${did} has no out-interaction: it was never reported sent`); process.exit(3); }
+      replyTo = res.map.get(did);
     }
     const id = flag('id', inboundId({ network, ts, kind, person, url, replyTo, text }));
     const rows = await q(`${INBOUND_INSERT} returning id`,
@@ -1156,7 +1224,7 @@ const commands = {
   pace [--network <network>] [--addon <name>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)
-  inbound --network --text [--id --person --url --reply-to --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
+  inbound --network --text [--id --person --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes are given, which leave the status alone. Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);

@@ -114,6 +114,10 @@ status is the truth — read it with `soc show <id>`, and report again only if i
 `soc inbound` is retry-safe: the same report twice stores one row and answers `"inserted": false`.
 Its default id carries the minute, so that holds for a retry inside the same minute; pass your own
 `--id` to make it safe for good.
+A reply to something your add-on sent should carry `--draft <the id it was handed>` (the `draft` key in
+a `--file` line): Scout resolves it to the out-interaction `soc sent` minted and threads the reply to
+it, so you need not keep the send receipt. The same reply by `--draft` or by `--reply-to <that
+interaction id>` is one row, so a retry stays safe either way.
 Several replies at once go in one call, `soc inbound --file <path|->`: one JSON object per line, one
 transaction for the whole file, and the same retry-safety line by line (`"inserted": 0` when the whole
 file is sent again). Give every line an `id` of your own, as the example does, and a retry is safe for
