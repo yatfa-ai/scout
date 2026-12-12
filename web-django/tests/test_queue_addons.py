@@ -972,3 +972,152 @@ class FigureParityTest(FigureTestCase):
             'positive control: the 25-hour-old send is outside the window and no other report entered it',
         )
         self.assertTrue(self.tags(cards['beta'])[2].startswith('sent in last 24h: 1 of 9'))
+
+
+class HandoutNowLineTest(FigureTestCase):
+    """The "hand-out now" line: `commands.approved`'s refusals, in its order, over the card's figures."""
+
+    def limits_of(self, name, daily_cap, min_gap_min):
+        database.sql(
+            'update addons set daily_cap = %s, min_gap_min = %s where name = %s',
+            (daily_cap, min_gap_min, name),
+        )
+
+    def line(self, name):
+        """(state key, sentence) of the add-on's hand-out line."""
+        card = self.cards(self.render()['html'])[name]
+        found = re.search(r'<div class="handout" data-handout="([^"]*)">(.*?)</div>', card, re.S)
+        self.assertTrue(found, f'{name}: the card must carry a hand-out line')
+        return found.group(1), html_lib.unescape(found.group(2)).strip()
+
+    def test_a_paused_add_on_says_paused_with_the_stored_reason(self):
+        key, text = self.line('gamma')
+        self.assertEqual(key, 'paused')
+        self.assertIn('paused earlier by the operator', text)
+
+    def test_a_paused_add_on_without_a_reason_says_no_reason_recorded(self):
+        database.sql("update addons set disabled_reason = null where name = 'gamma'")
+        key, text = self.line('gamma')
+        self.assertEqual(key, 'paused')
+        self.assertIn('no reason recorded', text)
+
+    def test_the_pause_outranks_a_cap_and_a_gap_that_are_also_hit(self):
+        # gamma: paused, cap 3, gap 60. Hit both limits too; the gate refuses on the pause first.
+        for ago in ('5 minutes', '6 minutes', '7 minutes'):
+            self.send('gamma', ago)
+        self.assertEqual(self.line('gamma')[0], 'paused')
+
+    def test_a_cap_reached_says_at_its_cap_with_the_count_and_the_cap(self):
+        self.limits_of('alpha', 2, None)
+        self.send('alpha', '2 hours')
+        self.send('alpha', '3 hours')
+        key, text = self.line('alpha')
+        self.assertEqual(key, 'at_cap')
+        self.assertIn('2 sent in 24h, cap 2', text)
+
+    def test_a_cap_of_zero_refuses_before_any_send(self):
+        self.limits_of('alpha', 0, None)
+        key, text = self.line('alpha')
+        self.assertEqual(key, 'at_cap')
+        self.assertIn('0 sent in 24h, cap 0', text)
+
+    def test_a_cap_not_reached_does_not_refuse(self):
+        self.limits_of('alpha', 5, None)
+        self.send('alpha', '2 hours')
+        self.assertEqual(self.line('alpha')[0], 'open')
+
+    def test_a_send_older_than_24_hours_does_not_count_toward_the_cap(self):
+        self.limits_of('alpha', 1, None)
+        self.send('alpha', '25 hours')
+        self.assertEqual(self.line('alpha')[0], 'open')
+
+    def test_inside_the_gap_says_minutes_ago_and_about_how_many_more(self):
+        self.limits_of('delta', None, 60)
+        self.send('delta', '10 minutes')
+        key, text = self.line('delta')
+        self.assertEqual(key, 'in_gap')
+        self.assertIn('sent 10 min ago', text)
+        self.assertIn('gap 60 min', text)
+        self.assertIn('about 50 more', text)
+
+    def test_the_gap_passed_does_not_refuse(self):
+        self.limits_of('delta', None, 60)
+        self.send('delta', '90 minutes')
+        self.assertEqual(self.line('delta')[0], 'open')
+
+    def test_a_gap_exactly_elapsed_does_not_refuse(self):
+        # `mins_since_last < min_gap_min` is strict: 60 minutes since, gap 60, hands out.
+        self.limits_of('delta', None, 60)
+        self.send('delta', '60 minutes 10 seconds')
+        self.assertEqual(self.line('delta')[0], 'open')
+
+    def test_a_gap_with_no_send_ever_does_not_refuse(self):
+        self.limits_of('delta', None, 60)
+        self.assertEqual(self.line('delta')[0], 'open')
+
+    def test_a_gap_of_zero_never_waits(self):
+        self.limits_of('delta', None, 0)
+        self.send('delta', '1 minute')
+        self.assertEqual(self.line('delta')[0], 'open')
+
+    def test_no_limits_at_all_does_not_refuse(self):
+        self.send('delta', '1 minute')
+        key, text = self.line('delta')
+        self.assertEqual(key, 'open')
+        self.assertIn('would not refuse', text)
+
+    def test_the_cap_line_wins_when_both_limits_are_hit(self):
+        self.limits_of('alpha', 1, 30)
+        self.send('alpha', '5 minutes')
+        key, text = self.line('alpha')
+        self.assertEqual(key, 'at_cap')
+        self.assertNotIn('gap', text)
+
+    def test_open_says_the_gate_would_not_refuse_not_that_rows_will_come(self):
+        card = self.cards(self.render()['html'])['delta']
+        self.assertIn('would not refuse a call', card)
+        self.assertIn('empty queue', card)
+        self.assertIn("campaign's own pause, cap or gap", card)
+
+    def test_other_states_do_not_carry_the_open_caveat(self):
+        card = self.cards(self.render()['html'])['gamma']
+        self.assertNotIn('empty queue', card)
+
+    def test_the_line_is_plain_text_with_no_health_colour(self):
+        card = self.cards(self.render()['html'])['gamma']
+        found = re.search(r'<div class="handout"[^>]*>', card)
+        self.assertTrue(found)
+        self.assertNotIn('style=', found.group(0))
+        self.assertNotRegex(found.group(0), r'class="handout [^"]+"')
+
+    def test_the_statement_count_is_constant_for_one_and_many_add_ons_with_sends(self):
+        self.send('alpha', '10 minutes')
+        few = self.render()['statements']
+        for index in range(30):
+            database.sql(
+                "insert into addons (name, daily_cap, min_gap_min) values (%s, %s, 60)",
+                (f'bulk-{index:02d}', index),
+            )
+            self.send(f'bulk-{index:02d}', f'{index + 1} minutes')
+        many = self.render()
+        self.assertEqual(len(self.cards(many['html'])), 34)
+        self.assertEqual(many['statements'], few)
+
+
+class HandoutNowParityTest(FigureTestCase):
+    def test_the_card_minutes_equal_ADDON_PACE_SQL_mins_since_last(self):
+        source = SOC_MJS.read_text(encoding='utf-8')
+        found = re.search(r'const ADDON_PACE_SQL = `(.*?)`;', source, re.S)
+        self.assertTrue(found, 'bin/soc.mjs must still declare ADDON_PACE_SQL')
+        database.sql("update addons set daily_cap = null, min_gap_min = 600 where name = 'alpha'")
+        # 59.5 minutes: a rounding implementation would read 60, the gate floors to 59.
+        self.send('alpha', '59 minutes 30 seconds')
+        self.send('alpha', '3 hours')
+
+        pace = database.sql(found.group(1).replace('$1', '%s'), ('alpha',))[0]
+        card = self.cards(self.render()['html'])['alpha']
+        shown = int(re.search(r'sent (\d+) min ago', card).group(1))
+
+        self.assertEqual(pace['mins_since_last'], 59)
+        self.assertEqual(shown, pace['mins_since_last'])
+        self.assertIn(f"about {600 - pace['mins_since_last']} more", card)

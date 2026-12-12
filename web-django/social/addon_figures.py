@@ -6,15 +6,20 @@ surfaces now call `annotate_figures`, so the number beside a limit on the card i
 the number on the admin changelist and the number `soc pace --addon` and the
 daily-cap gate compute.
 
-The annotations are `sent_24h_total`, `last_sent_at`, `failed_total`,
-`last_failed_at`, `last_fail_reason`, `replies_total` and `last_reply_ts`.
+The annotations are `sent_24h_total`, `last_sent_at`, `mins_since_last`,
+`failed_total`, `last_failed_at`, `last_fail_reason`, `replies_total` and
+`last_reply_ts`. `handout_now` reads them (and the registry row) and says what
+`soc approved --addon` would answer for the add-on right now.
 """
 
+from collections import namedtuple
 from datetime import timedelta
 
 from django.db.models import (
     Count,
     DateTimeField,
+    DurationField,
+    ExpressionWrapper,
     F,
     IntegerField,
     Max,
@@ -22,13 +27,19 @@ from django.db.models import (
     Subquery,
     TextField,
 )
-from django.db.models.functions import Coalesce, Now
+from django.db.models.functions import Cast, Coalesce, Extract, Floor, Now
 
 from .models import Drafts, Interactions
 
 
 def annotate_figures(addons):
-    """Annotate an `Addons` queryset with the seven figures, in one query.
+    """Annotate an `Addons` queryset with the eight figures, in one query.
+
+    `mins_since_last` is the eighth: whole minutes, floored, between the
+    database's clock and `last_sent_at` (NULL for an add-on that never sent),
+    the very expression `ADDON_PACE_SQL` computes for the gap check. It is
+    cut on the DATABASE clock, never Python's, so the card, the gate and
+    `soc pace --addon` cannot disagree over a skewed host clock.
 
     Six of the admin pane's eleven columns stand on a registry row and none
     of them is the row's own: two on what the add-on SENT, two on the attempts it
@@ -166,4 +177,64 @@ def annotate_figures(addons):
                 output_field=TextField(),
             ),
         )
+        .annotate(
+            mins_since_last=Cast(
+                Floor(
+                    Extract(
+                        ExpressionWrapper(
+                            Now() - F('last_sent_at'), output_field=DurationField()
+                        ),
+                        'epoch',
+                    )
+                    / 60
+                ),
+                IntegerField(),
+            ),
+        )
     )
+
+
+Handout = namedtuple('Handout', 'key sentence')
+
+
+def handout_now(addon):
+    """What `soc approved --addon <name>` would answer for `addon` right now.
+
+    Pure: reads the registry row and the figures `annotate_figures` put on it.
+    The checks are `commands.approved`'s, in its order, and the first that
+    refuses wins:
+
+      1. paused (`enabled` false) -> `paused`, with the stored reason or
+         "no reason recorded";
+      2. `daily_cap` not NULL and `sent_24h_total >= daily_cap` -> `at_cap`
+         (so a cap of 0 refuses before any send);
+      3. `min_gap_min` not NULL, `mins_since_last` not NULL and
+         `mins_since_last < min_gap_min` -> `in_gap`, with about
+         `min_gap_min - mins_since_last` minutes to go (a gap is never
+         applied to an add-on that has not sent);
+      4. otherwise `open`.
+
+    ⚠️ `open` says the GATE would not refuse the call. It says nothing about
+    rows coming: an empty queue and each campaign's own paused / cap / gap
+    rules still decide what an unrefused call returns.
+    """
+    if not addon.enabled:
+        reason = addon.disabled_reason or 'no reason recorded'
+        return Handout('paused', f'Paused ({reason}): the gate refuses every call.')
+    if addon.daily_cap is not None and addon.sent_24h_total >= addon.daily_cap:
+        return Handout(
+            'at_cap',
+            f'At its daily cap: {addon.sent_24h_total} sent in 24h, cap {addon.daily_cap}.',
+        )
+    if (
+        addon.min_gap_min is not None
+        and addon.mins_since_last is not None
+        and addon.mins_since_last < addon.min_gap_min
+    ):
+        left = addon.min_gap_min - addon.mins_since_last
+        return Handout(
+            'in_gap',
+            f'Inside its gap: sent {addon.mins_since_last} min ago, '
+            f'gap {addon.min_gap_min} min: about {left} more.',
+        )
+    return Handout('open', 'The gate would not refuse a call.')

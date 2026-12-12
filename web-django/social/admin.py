@@ -1236,7 +1236,7 @@ class AddonsAdmin(admin.ModelAdmin):
     def get_queryset(self, request):
         """Annotate every figure on the pane, in one query.
 
-        The seven annotations are `social.addon_figures.annotate_figures`'s,
+        The eight annotations are `social.addon_figures.annotate_figures`'s,
         shared with `/queue/addons/` so the page where an operator edits an
         add-on's limits and this pane read one definition of each figure; its
         docstring carries the reasoning.

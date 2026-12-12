@@ -60,7 +60,7 @@ from django.urls import reverse
 from django.views.decorators.http import require_POST
 
 from . import queue
-from .addon_figures import annotate_figures
+from .addon_figures import annotate_figures, handout_now
 from .links import web_href
 from .models import Addons, Drafts, Interactions, Templates
 
@@ -581,16 +581,15 @@ def addons_page(request):
     """`GET /queue/addons/`: one card per registry row, ordered by name.
 
     One statement however many add-ons there are: the registry's own columns
-    and the seven figures of `social.addon_figures.annotate_figures` (sent in
-    the last 24h, last sent, failed drafts with the newest reason, replies) ride
+    and the eight figures of `social.addon_figures.annotate_figures` (sent in
+    the last 24h, last sent, minutes since, failed drafts with the newest reason, replies) ride
     the same query as correlated subqueries, the very annotation the admin
-    changelist uses. The card states them and computes no verdict from them.
+    changelist uses. The card states them, plus one `handout_now` line: what the gate would answer.
     """
-    return render(
-        request,
-        'social/addons.html',
-        {'addons': annotate_figures(Addons.objects.all()).order_by('name')},
-    )
+    addons = list(annotate_figures(Addons.objects.all()).order_by('name'))
+    for addon in addons:
+        addon.handout = handout_now(addon)
+    return render(request, 'social/addons.html', {'addons': addons})
 
 
 def _addon_name(request):
