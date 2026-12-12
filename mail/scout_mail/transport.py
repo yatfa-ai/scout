@@ -14,8 +14,9 @@ An empty value counts as unset, so the placeholders in `.env.example` are inert.
 The password never appears in an exception message: errors name variables, not
 values, and everything raised from `deliver` is scrubbed.
 
-`deliver` is a library function. There is no command that calls it: sending
-without approved-text and policy checks would break "never anything unapproved".
+`deliver` is a library function. The only command that reaches it is `python3 -m scout_mail send
+--send` (`sendpass.run_send_pass`), which refuses every item that is not approved with the literal
+`true`; the default of that command is a dry run.
 """
 
 import base64

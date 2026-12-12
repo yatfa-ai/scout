@@ -78,8 +78,8 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(self.run_cli(['render', '-'], stdin='{nope')[0], 1)
         self.assertEqual(self.run_cli(['render', os.path.join(self.dir.name, 'absent.json')])[0], 1)
 
-    def test_cli_usage_error_exits_two_and_offers_no_send_command(self):
-        for argv in ([], ['render'], ['send', 'spec.json'], ['render', 'a', 'b']):
+    def test_cli_usage_error_exits_two(self):
+        for argv in ([], ['render'], ['send'], ['render', 'a', 'b'], ['deliver', 'spec.json']):
             with self.subTest(argv=argv):
                 code, out, err = self.run_cli(argv)
                 self.assertEqual((code, out), (2, ''))
