@@ -46,6 +46,21 @@ class FetchError(Exception):
     """Fetching failed. The message has the password scrubbed out of it."""
 
 
+class UidValidityChanged(FetchError):
+    """The server's UIDVALIDITY is not the one the caller expected.
+
+    Raised by `fetch_new(expect_uidvalidity=...)` after the mailbox is opened and before any UID
+    SEARCH or UID FETCH, so nothing is read. `uidvalidity` is the value the server reported.
+    """
+
+    def __init__(self, uidvalidity, expected):
+        self.uidvalidity = uidvalidity
+        self.expected = expected
+        super().__init__(
+            'UIDVALIDITY changed: the server reports %d, expected %d' % (uidvalidity, expected)
+        )
+
+
 @dataclasses.dataclass(frozen=True)
 class ImapConfig:
     host: str
@@ -169,12 +184,15 @@ def _expect_ok(result, what):
     return data
 
 
-def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT):
+def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT, expect_uidvalidity=None):
     """Return messages in `config.mailbox` with a UID above `after_uid`, oldest first.
 
     At most `limit` messages come back, so a caller catching up on a large mailbox advances its
     cursor to the highest UID returned and calls again. Never changes anything on the server (see
     the module docstring). Raises `FetchError` with the password scrubbed on any failure.
+
+    When `expect_uidvalidity` is given and the server reports another value, raises
+    `UidValidityChanged` (a `FetchError`) before searching or fetching anything.
     """
     if not isinstance(after_uid, int) or isinstance(after_uid, bool) or after_uid < 0:
         raise ValueError('after_uid must be a non-negative integer')
@@ -187,6 +205,8 @@ def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT)
         _expect_ok(connection.login(config.user, config.password), 'login')
         _expect_ok(connection.select(_quote(config.mailbox), readonly=True), 'selecting the mailbox')
         uidvalidity = _uidvalidity(connection)
+        if expect_uidvalidity is not None and uidvalidity != expect_uidvalidity:
+            raise UidValidityChanged(uidvalidity, expect_uidvalidity)
         data = _expect_ok(connection.uid('SEARCH', None, 'UID %d:*' % (after_uid + 1)), 'search')
         # A server answers `n:*` with the last message when nothing is above n, so filter.
         found = sorted({int(token) for chunk in data if chunk for token in chunk.split()})
@@ -198,6 +218,8 @@ def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT)
             if body is not None:  # absent when the message was expunged since the search
                 messages.append((uid, bytes(body)))
         return FetchResult(uidvalidity=uidvalidity, messages=messages)
+    except UidValidityChanged:
+        raise
     except FetchError as error:
         raise FetchError(scrub(str(error))) from None
     except (imaplib.IMAP4.error, OSError, ValueError) as error:

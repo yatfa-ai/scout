@@ -1,6 +1,6 @@
 """scout_mail: build, dry-run render, deliver and send-pass email for Scout (stdlib only).
 
-Slices 1 to 7 of the email channel. This package builds an RFC 5322 message from a
+Slices 1 to 8 of the email channel. This package builds an RFC 5322 message from a
 plain spec (`message.build_message`), renders it without touching the network
 (`render.render`, `python3 -m scout_mail render`) and holds an SMTP transport
 (`transport.load_config`, `transport.deliver`). `inbound.classify` reads raw message bytes and says
@@ -17,17 +17,22 @@ caller supplies `SentRecord`s; Message-ID headers first, then an unambiguous add
 `sendpass.run_send_pass` (`python3 -m scout_mail send`) composes build, suppression and `deliver`
 over a batch of approved items: a dry run unless `send=True` / `--send`, with a per-pass limit, a gap
 between sends and a per-item report.
+`syncpass.run_sync_pass` (`python3 -m scout_mail sync`) composes `fetch_new`, `classify`,
+`match_thread` and `suppressed_from` into one read-only pass and returns a report dict (messages with
+their thread, the new UID cursor, newly suppressed addresses); the caller keeps the sent list, the
+cursor and the suppress set.
 
 The Django app in `web-django/` never imports this package.
 """
 
-from .imap import FetchError, FetchResult, ImapConfig, fetch_new, load_imap_config
+from .imap import FetchError, FetchResult, ImapConfig, UidValidityChanged, fetch_new, load_imap_config
 from .inbound import Inbound, classify
 from .message import MessageError, build_message
 from .render import render
 from .sendpass import run_send_pass
 from .sent import append_sent
 from .suppress import SuppressedRecipient, check_recipients, suppressed_from
+from .syncpass import UidValidityMismatch, parse_sent, run_sync_pass
 from .threads import SentRecord, ThreadMatch, match_thread
 from .transport import ConfigError, DeliveryError, SmtpConfig, deliver, load_config
 
@@ -43,6 +48,8 @@ __all__ = [
     'SmtpConfig',
     'SuppressedRecipient',
     'ThreadMatch',
+    'UidValidityChanged',
+    'UidValidityMismatch',
     'append_sent',
     'build_message',
     'check_recipients',
@@ -52,7 +59,9 @@ __all__ = [
     'load_config',
     'load_imap_config',
     'match_thread',
+    'parse_sent',
     'render',
     'run_send_pass',
+    'run_sync_pass',
     'suppressed_from',
 ]
