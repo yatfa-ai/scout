@@ -10,7 +10,7 @@
 // against a scratch database, through the whole cycle it teaches, and every assertion is on rows,
 // files and exit codes rather than on its prose.
 //
-// Nine properties are pinned:
+// Eleven properties are pinned:
 //
 //   * the cycle. Approved drafts are taken from the hand-out with `--addon`, written one file each
 //     into OUTBOX_DIR, and reported `sent` — which puts the add-on's name on the ledger row AND on
@@ -26,6 +26,11 @@
 //     byte-order mark — what a spreadsheet saves — is stored exactly: no `\r` in the text, no BOM in
 //     the network, and the same reply saved again with LF endings is still one reply, because the
 //     key is hashed from the line after both are dropped.
+//   * the threaded reply. The CSV's `draft` column names a draft the example itself reported sent in the
+//     same run; the stored reply's in_reply_to is the out-interaction `soc sent` minted, and a second
+//     run stores nothing more. An empty column leaves the reply unthreaded.
+//   * the refused batch. A `draft` that does not exist makes `soc inbound` exit 3 with nothing written;
+//     the example exits non-zero, names the refusal on stderr, and no reply from the file is stored.
 //   * the pause. A paused add-on is handed nothing, so the example writes nothing — no file, no
 //     ledger row, no interaction of either direction — and still exits 0. Exit 3 on the hand-out is
 //     "not now", not an error, and this is the reading the guide teaches.
@@ -44,7 +49,7 @@
 //
 // Runner — built-in node:test, no extra dependency (the convention of
 // test/soc-report-attribution.test.mjs, whose scratch-database harness this file copies). A real
-// Postgres is needed for the first seven: the example talks to Scout through `soc` and every claim
+// Postgres is needed for the DB-gated ones: the example talks to Scout through `soc` and every claim
 // is about rows. This suite creates its own scratch database from schema.sql and drops it again.
 // DSN search order: TEST_DATABASE_URL, then the usual local ones; with no live Postgres those tests
 // are skipped honestly, and the two that read files still run.
@@ -171,7 +176,7 @@ const counts = async () => (await sql(
           (select count(*)::int from interactions where direction = 'out') o,
           (select count(*)::int from interactions where direction = 'in') i`))[0];
 
-function writeCsv(csv, rows = [[ 'linkedin', PERSON, POST, TS, TEXT ]]) {
+function writeCsv(csv, rows = [[ 'linkedin', PERSON, POST, TS, '', TEXT ]]) {
   fs.writeFileSync(csv, rows.map(row => row.join(',')).join('\n') + '\n');
   return csv;
 }
@@ -320,9 +325,9 @@ test('a CSV of several replies is brought back in one batch: every row stored on
     await socOk(['addon', '--name', NAME, '--note', 'the teaching example']);
     const outbox = path.join(workDir, 'outbox-batch');
     const csv = writeCsv(path.join(workDir, 'replies-batch.csv'), [
-      ['linkedin', PERSON, POST, TS, TEXT],
-      ['x', PERSON, POST, TS, 'and a second, longer reply, with commas'],
-      ['reddit', PERSON, POST, '2026-05-06 11:23', 'a third'],
+      ['linkedin', PERSON, POST, TS, '', TEXT],
+      ['x', PERSON, POST, TS, '', 'and a second, longer reply, with commas'],
+      ['reddit', PERSON, POST, '2026-05-06 11:23', '', 'a third'],
     ]);
 
     const first = await example(outbox, csv);
@@ -353,7 +358,7 @@ test('a reply file with CRLF line endings and a byte-order mark is stored exactl
     await approvedDraft('a draft whose reply comes from a spreadsheet');
     const outbox = path.join(workDir, 'outbox-crlf');
     const crlf = path.join(workDir, 'replies-crlf.csv');
-    fs.writeFileSync(crlf, `\uFEFF${['linkedin', PERSON, POST, TS, TEXT].join(',')}\r\n`);
+    fs.writeFileSync(crlf, `\uFEFF${['linkedin', PERSON, POST, TS, '', TEXT].join(',')}\r\n`);
 
     const r = await example(outbox, crlf);
     assert.equal(r.code, 0, `the example must exit 0, got ${r.code}:\n${r.output}`);
@@ -541,3 +546,51 @@ test('the guide names the example, and that file exists', () => {
     'docs/writing-an-add-on.md should name the example it walks through');
   assert.ok(fs.existsSync(examplePath), 'examples/outbox-addon.mjs should exist: the guide walks through it');
 });
+
+test('a reply row naming a sent draft is threaded to the out-interaction the example minted, and a second run stores nothing more',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    await reset();
+    await socOk(['addon', '--name', NAME, '--note', 'the teaching example']);
+    const id = await approvedDraft('a draft whose reply names it');
+    const outbox = path.join(workDir, 'outbox-thread');
+    const csv = writeCsv(path.join(workDir, 'replies-thread.csv'), [
+      ['linkedin', PERSON, POST, TS, String(id), TEXT],
+      ['x', PERSON, POST, TS, '', 'a reply that answers none'],
+    ]);
+
+    const r = await example(outbox, csv);
+    assert.equal(r.code, 0, `the example must exit 0, got ${r.code}:\n${r.output}`);
+    assert.equal(r.stderr, '', `nothing is refused:\n${r.stderr}`);
+
+    const out = await sql(`select id from interactions where direction = 'out' and draft_id = $1`, [id]);
+    assert.equal(out.length, 1, 'the example\'s own `soc sent` minted one out-interaction for the draft');
+    assert.deepEqual(await sql(`select network, in_reply_to from interactions where direction = 'in' order by network`), [
+      { network: 'linkedin', in_reply_to: out[0].id },
+      { network: 'x', in_reply_to: null },
+    ], 'the reply naming the draft is threaded to that out-interaction; the one naming none is not');
+
+    const again = await example(outbox, csv);
+    assert.equal(again.code, 0, `the second run must exit 0, got ${again.code}:\n${again.output}`);
+    assert.deepEqual(await counts(), { l: 1, o: 1, i: 2 }, 'the same CSV again stores nothing more');
+  });
+
+test('a reply row naming a draft that does not exist stops the run non-zero, names the refusal and stores no reply from the file',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    await reset();
+    await socOk(['addon', '--name', NAME, '--note', 'the teaching example']);
+    await approvedDraft('a draft sent alongside a bad reply batch');
+    const outbox = path.join(workDir, 'outbox-refused');
+    const csv = writeCsv(path.join(workDir, 'replies-refused.csv'), [
+      ['linkedin', PERSON, POST, TS, '', TEXT],
+      ['x', PERSON, POST, TS, '999999', 'answers a draft that is not there'],
+    ]);
+
+    const r = await example(outbox, csv);
+    assert.notEqual(r.code, 0, `a refused reply batch must not end the run at 0:\n${r.output}`);
+    assert.match(r.stderr, /no such draft 999999/, 'stderr names the refusal Scout gave');
+    assert.match(r.stderr, /replies were refused/, 'and the example says what it means');
+    assert.equal((await counts()).i, 0, 'all-or-nothing: not even the valid row of the file is stored');
+    assert.equal((await counts()).o, 1, 'the send half is unchanged: the draft was reported sent');
+  });
