@@ -44,6 +44,26 @@ const ADDON_PACE_SQL = `
     join interactions i on i.draft_id = d.id and i.direction = 'out'
    where i.addon = $1`;
 
+// The per-CAMPAIGN rate figure: one row per campaign that has sent at least once, grouped by
+// `drafts.campaign_id`. ONE constant, read by BOTH commands.approved (whose windowed trim enforces
+// the campaign's `daily_cap` / `min_gap_min` against it) and commands.pace (`soc pace --campaign
+// <id>`, which reports it), so the figure a campaign is held to and the figure an add-on can read
+// are one query. Same clock and same reasoning as ADDON_PACE_SQL above: `drafts.sent_at`, never a
+// text stamp, and every figure computed by the database. Every send of the campaign's drafts
+// counts, whoever reported it -- the campaign's policy is about the campaign, not about a caller.
+//
+// A campaign that has never sent has NO row here. commands.approved reads that as `coalesce(
+// sent_24h, 0)` and a skipped gap; commands.pace turns it into `sent_24h: 0` with null for the
+// other two. `last_sent_at` is not read by the hand-out (it selects its keys explicitly) and rides
+// along for the report.
+const CAMPAIGN_PACE_SQL = `select campaign_id,
+         count(*) filter (where sent_at > now() - interval '24 hours')::int as sent_24h,
+         max(sent_at) as last_sent_at,
+         floor(extract(epoch from (now() - max(sent_at))) / 60)::int as mins_since_last
+    from drafts
+   where status = 'sent' and campaign_id is not null
+   group by campaign_id`;
+
 // A limit flag on `soc addon`: `--daily-cap 20`, `--min-gap-min 10`, or the literal `none` to
 // clear one. THREE answers, because the column carries three states:
 //   undefined -> the flag was not given: leave whatever is stored ALONE. This is the scout-41 trap
@@ -104,7 +124,7 @@ const HANDOUT_KEYS = ['id', 'network', 'kind', 'target_person', 'target_url', 't
 const CONTRACT_FLAGS = {
   approved: ['--addon'],
   show: [],
-  pace: ['--network', '--addon'],
+  pace: ['--network', '--addon', '--campaign'],
   sent: ['--url', '--outcome', '--addon'],
   failed: ['--reason', '--addon'],
   inbound: ['--network', '--text', '--id', '--person', '--url', '--reply-to', '--draft', '--kind', '--ts', '--note', '--file', '--addon'],
@@ -458,7 +478,7 @@ const commands = {
     out(row ?? 'no such draft');
   },
 
-  // soc pace [--network linkedin] [--addon <name>]
+  // soc pace [--network linkedin] [--addon <name>] [--campaign <id>]
   //
   // The reporting half of the per-add-on limits: an add-on paces itself off this command, so
   // without `--addon` it has to pace itself off the FLEET's figure -- counting every other add-on's
@@ -477,7 +497,37 @@ const commands = {
   // "you have sent nothing, go ahead". `--network` cannot be combined with it (exit 2): per-network
   // limits per add-on do not exist, so answering one flag and dropping the other would be the very
   // silent-ignore this command is being fixed for.
+  //
+  // `--campaign <id>` is the campaign's own figure, CAMPAIGN_PACE_SQL -- the grouped subquery the
+  // campaign limits in commands.approved are enforced against -- in the same three-key shape as
+  // `--addon`, counting every send of that campaign's drafts whoever reported it. It exists so an
+  // add-on handed fewer rows than it expected can tell a campaign at its cap from one inside its
+  // gap (`soc campaigns` has the limits, this has the figures). A campaign with no send prints
+  // `sent_24h: 0` and nulls, never an empty result; a paused or done campaign is still readable.
+  // A non-integer id, or `--campaign` with `--addon` or `--network`, is exit 2; an integer naming
+  // no campaign is exit 3 (zeros would read as "nothing sent, go ahead").
   async pace() {
+    if (rest.includes('--campaign')) {
+      const ref = need(flag('campaign'), '--campaign <id>');
+      if (rest.includes('--addon') || rest.includes('--network')) {
+        console.error('--campaign cannot be combined with --addon or --network: a campaign\'s figure is its own');
+        process.exit(2);
+      }
+      if (!/^\d+$/.test(ref)) {
+        console.error(`--campaign "${ref}": expected a campaign id (a whole number); soc campaigns lists them`);
+        process.exit(2);
+      }
+      const row = Number.isSafeInteger(Number(ref))
+        ? await one(`select c.id, coalesce(p.sent_24h, 0) as sent_24h, p.last_sent_at, p.mins_since_last
+                       from campaigns c left join (${CAMPAIGN_PACE_SQL}) p on p.campaign_id = c.id
+                      where c.id = $1`, [ref])
+        : null;
+      if (!row) {
+        console.error(`no campaign ${ref}: run soc campaigns to list them`);
+        process.exit(3);
+      }
+      return out({ sent_24h: row.sent_24h, last_sent_at: row.last_sent_at, mins_since_last: row.mins_since_last });
+    }
     const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
     if (addon !== null) {
       if (rest.includes('--network')) {
@@ -659,12 +709,7 @@ const commands = {
                                 d.approved_at, c.daily_cap, c.min_gap_min, p.sent_24h, p.mins_since_last,
                                 row_number() over (partition by d.campaign_id order by d.approved_at, d.id) as rn
                            from drafts d left join campaigns c on c.id = d.campaign_id
-                           left join (select campaign_id,
-                                             count(*) filter (where sent_at > now() - interval '24 hours')::int as sent_24h,
-                                             floor(extract(epoch from (now() - max(sent_at))) / 60)::int as mins_since_last
-                                        from drafts
-                                       where status = 'sent' and campaign_id is not null
-                                       group by campaign_id) p on p.campaign_id = d.campaign_id
+                           left join (${CAMPAIGN_PACE_SQL}) p on p.campaign_id = d.campaign_id
                           where d.status = 'approved' and (c.id is null or c.status = 'active')) r
                   where (r.daily_cap is null or r.rn <= r.daily_cap - coalesce(r.sent_24h, 0))
                     and (r.min_gap_min is null or r.mins_since_last is null or r.mins_since_last >= r.min_gap_min)
@@ -1219,7 +1264,7 @@ const commands = {
   templates [--campaign <id|name>]   the template list: id, campaign, name, network, kind, status, approved_at, the body shortened, created_at (a template is not approvable and nothing creates a draft from it)
   template --campaign <id|name> --name <n> --network <n> --kind <k> --body|--body-file <text> [--status draft|waiting]   store a template or revise it by (campaign, name); a {{field}} placeholder is checked for syntax and never filled in by this command; --status draft|waiting only, and revising an approved template puts it back to waiting
   template render --campaign <id|name> --name <n> (--person <id> [--person <id> ...] | --all)   read-only preview, writes nothing: fills the stored template's {{field}} placeholders from each person's attributes and prints one {person, complete, text, missing} per person (text is null unless complete; an unknown person id is error "no such person"); exit 3 if any entry is incomplete or unknown
-  pace [--network <network>] [--addon <name>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network)
+  pace [--network <network>] [--addon <name>] [--campaign <id>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network; --campaign: that campaign's own sent_24h, last_sent_at and mins_since_last, counting every send of its drafts whoever reported it, null/0 for a campaign that never sent; a non-integer id or a combination with --addon or --network is exit 2, an unknown campaign exit 3)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)
   inbound --network --text [--id --person --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)

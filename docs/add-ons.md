@@ -52,7 +52,7 @@ The contract is these eight commands:
 | `soc addons` | read the registry |
 | `soc approved [--addon <name>]` | take approved work: what to send |
 | `soc show <id>` | read one draft again, with its status |
-| `soc pace [--addon <name>]` | read how much was sent and how recently |
+| `soc pace [--addon <name>] [--campaign <id>]` | read how much was sent and how recently |
 | `soc sent <id> --url <url> …` | report: it went out |
 | `soc failed <id> --reason "…" …` | report: the attempt did not go out |
 | `soc inbound --network <network> --text "…" …` or `soc inbound --file <path\|->` | report: a reply arrived, or a batch of them |
@@ -184,8 +184,8 @@ The row is the whole of it. The draft's status (it is `approved` by construction
 `question` for the approver and the limits are not in the row. An add-on reads **its own** figures
 with `soc pace --addon <name>` and the registry with `soc addons`, and a campaign's status and limits
 with `soc campaigns`. A campaign's **figures** — how much it has sent, and how recently — are in no
-row and in no command's output:
-[What version 1 does not promise](#what-version-1-does-not-promise) says what that costs an add-on.
+row: read them with `soc pace --campaign <id>`.
+[What version 1 does not promise](#what-version-1-does-not-promise) says how to tell a campaign at its cap from one inside its gap.
 
 The hand-out is a read, not a lease. Nothing is reserved: two calls in a row return the same rows,
 and two add-ons that both ask both get the same work. What stops a message being sent twice is
@@ -245,7 +245,7 @@ way. They withhold differently, and the difference is the one thing an add-on mu
 | | The add-on's | The campaign's |
 |---|---|---|
 | Where they live | `addons.daily_cap`, `addons.min_gap_min` | `campaigns.daily_cap`, `campaigns.min_gap_min` |
-| Set and read with | `soc addon`, `soc addons`, `soc pace --addon <name>` | `soc campaign`, `soc campaigns` |
+| Set and read with | `soc addon`, `soc addons`, `soc pace --addon <name>` | `soc campaign`, `soc campaigns`, `soc pace --campaign <id>` |
 | What they count | the sends that add-on reported with `--addon` | every send of the campaign's drafts, whoever reported it |
 | At the cap | the **whole call** is refused: exit 3, nothing on stdout | the campaign's **balance**, oldest approved first, is handed out and the rest left out: exit 0 |
 | Inside the gap | the whole call is refused: exit 3 | all of the campaign's approved drafts are left out: exit 0 |
@@ -263,9 +263,9 @@ lifecycle nor the campaign's limits apply here, which is what makes it the way t
 draft from the hand-out is still `approved` right before it is sent. It reads the draft, never its
 campaign: no limit of the campaign's is in the row.
 
-### `soc pace [--addon <name>]`: how much, how recently
+### `soc pace [--addon <name>] [--campaign <id>]`: how much, how recently
 
-Two shapes, with different keys in a different order. Read them by key, never by position.
+Three shapes, two of them with the same keys; the first has different keys in a different order. Read them by key, never by position.
 
 `soc pace`, optionally with `--network <network>`, is the figure for everything that was sent — by
 every add-on and by hand — for one network when asked:
@@ -294,6 +294,23 @@ every add-on and by hand — for one network when asked:
 
 `--addon` cannot be combined with `--network` (exit 2): an add-on's limits are not per network. An
 unregistered name is exit 3. A paused add-on can still read its pace.
+
+`soc pace --campaign <id>` is one campaign's own figures, the ones the campaign's `daily_cap` and
+`min_gap_min` are enforced against in the hand-out, in the same three keys as `--addon`:
+
+```json
+{
+  "sent_24h": 2,
+  "last_sent_at": "2026-12-10T09:14:56.928Z",
+  "mins_since_last": 0
+}
+```
+
+It counts every send of that campaign's drafts, whichever add-on (or hand) reported it. A campaign
+that has never sent prints `sent_24h: 0` with `null` for the other two, never an empty result. A
+paused or done campaign can still be read. `--campaign` takes the campaign's numeric `id` (the one
+`soc campaigns` prints): anything else is exit 2, as is combining it with `--addon` or `--network`;
+an integer that names no campaign is exit 3, one line on stderr and nothing on stdout.
 
 ## Results coming back
 
@@ -520,12 +537,12 @@ about who is calling (identity is still a claim).
 - **Reporting is never gated by a stop on the hand-out.** A paused add-on can report, and a draft
   in a paused campaign — or in one at its cap or inside its gap — can be reported sent or failed.
   The stops sit on the hand-out alone.
-- **A campaign's figures are not readable through `soc`.** `soc campaigns` prints a campaign's
-  status and its limits — `campaigns.daily_cap`, `campaigns.min_gap_min` — but no command prints how
-  much that campaign has sent or how recently, and `soc pace` reports the whole queue's figures or
-  one add-on's, never a campaign's. An add-on handed fewer rows than it expected therefore cannot
-  tell a campaign at its cap from one inside its gap: both answer the same way, a shorter array at
-  exit 0, and `soc show <id>` reads a draft, not its campaign.
+- **A short hand-out does not say why.** An add-on handed fewer rows than it expected cannot tell
+  from the array whether a campaign is at its cap or inside its gap: both answer with a shorter array
+  at exit 0. Read `soc campaigns` for the campaign's `daily_cap` and `min_gap_min`, then
+  `soc pace --campaign <id>` for its `sent_24h` and `mins_since_last`: `sent_24h` at or above
+  `daily_cap` is the cap, `mins_since_last` below `min_gap_min` is the gap. `soc show <id>` reads a
+  draft, not its campaign.
 - **Only `soc inbound` is retry-safe,** the batch form included. A retried `soc sent` or `soc failed` exits 3.
 - **An unknown id is not an error** on `soc sent` and `soc failed`: exit 0, `no such draft`.
 - **The hand-out is not a lease.** Nothing is reserved between two calls.

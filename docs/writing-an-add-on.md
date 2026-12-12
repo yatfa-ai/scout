@@ -131,7 +131,8 @@ that refusal is noticed after the second send has already happened.
 checked once per call, before the rows are handed out. Measured: with a cap of two and nothing sent,
 three approved drafts all come out at exit 0, and all three can be sent before the next call is
 refused with exit 3. A program that loops over the hand-out must therefore do the arithmetic itself —
-`soc pace --addon <name>` for `sent_24h`, `soc addons` for the cap — and take at most the difference.
+`soc pace --addon <name>` for `sent_24h`, `soc addons` for the cap — and take at most the difference. A hand-out shorter than that
+difference is a campaign's own cap or gap at work: `soc pace --campaign <id>` shows which.
 The example leaves that arithmetic out, to stay one small file: it sends every row it is handed, and
 the comment at its loop says so.
 
