@@ -1,6 +1,6 @@
 # scout_mail
 
-Slices 1 to 7 of the email channel. Python standard library only (smtplib, imaplib, email,
+Slices 1 to 10 of the email channel. Python standard library only (smtplib, imaplib, email,
 mimetypes, socketserver for the tests); needs Python 3.10 or newer. The Django app in `web-django/` never
 imports it, and nothing here touches the database.
 
@@ -119,9 +119,10 @@ PYTHONPATH=mail python3 -m scout_mail send batch.json --send --limit 3 --min-gap
 `scout_mail.run_send_pass(items, config=None, *, send=False, suppressed=(), limit=None,
 min_gap_seconds=0, deliver_fn=deliver, sleep=time.sleep)` composes `build_message`, the suppression
 check and `deliver` over a batch and returns a list of results, one per item in order. An item is
-`{"id": str|int, "approved": true, "spec": <build_message spec>}`: `id` is required and unique in
-the batch, and `approved` must be the literal JSON `true`. Missing, `"true"` and `1` are refused and
-nothing is built or sent.
+`{"id": str|int, "approved": true, "spec": <build_message spec>}` (or a `template` item, see
+[Templates](#templates)): `id` is required and unique in the batch, and `approved` must be the
+literal JSON `true`. Missing, `"true"` and `1` are refused and nothing is built or sent. An item
+carries a `spec` or a `template`, not both and not neither.
 
 **Dry run is the default.** Without `send=True` / `--send` no socket is opened and the SMTP settings
 are never loaded; items are built and checked against the suppression set. With `--send` the SMTP
@@ -130,7 +131,8 @@ settings are required (`ConfigError`, exit 3, before any item is touched).
 Result `{id, status, message_id, detail}`, `status` one of:
 
 - `refused`: not approved, a bad or duplicate id (every occurrence of a duplicated id is refused), a
-  spec `build_message` refuses, or a suppressed recipient. `detail` names addresses only.
+  spec `build_message` refuses, a template that cannot be filled, or a suppressed recipient. `detail`
+  names addresses, field names and malformed tokens only, never a field value or message content.
 - `dry_run`: built and checked, nothing sent.
 - `sent`: accepted by the server; `detail` lists recipients the server refused while taking the rest.
 - `failed`: `DeliveryError` (password already scrubbed). The first failure stops the pass.
@@ -171,6 +173,42 @@ The package stores nothing else.
 Not here: reading addresses from the ledger, recording replies or a ledger copy of sends in a database
 (a later slice), calling `append_sent` for you, writing the suppress file, and ramp and working-hours
 rules.
+
+## Templates
+
+```sh
+PYTHONPATH=mail python3 -m scout_mail send mail/examples/template-batch.json    # dry run
+```
+
+One batch can carry one template and per-target fields instead of one fully built spec per
+recipient. An item gives `template` (a `build_message` spec whose text holds placeholders) and
+optionally `fields` (a JSON object, default `{}`, keys `[a-z][a-z0-9_]*`, string values) and `to`
+(one address or a list). The item's `to` supplies the recipient, so the template must not carry
+its own (refused as ambiguous). `scout_mail.template.fill_spec(template, fields)` fills it, then
+the usual `build_message` and suppression checks run.
+
+- **Syntax**: `{{field}}` with `field` matching `[a-z][a-z0-9_]*`, the same rules as the ledger's
+  templates (`lib/template.mjs`). `{{Name}}`, `{{ name }}`, `{{}}`, `{{a-b}}`, `{{{x}}}` and a stray
+  `{{` or `}}` are malformed and refuse the item; a lone `{` or `}` is plain text.
+- **Single pass**: a value containing `{{x}}` is inserted literally, never expanded again.
+- **Which keys are filled**: `subject`, `body_text`, `body_html`, `signature_text`,
+  `signature_html` only. `from`, `to`, `reply_to`, `attachments`, `in_reply_to` and `references`
+  are copied as written, and a `{{` in one of them is refused as malformed.
+- **Escaping**: a value going into `body_html` or `signature_html` is `html.escape`d. Text parts
+  and the subject get the raw value (a line break landing in the subject is refused by
+  `build_message`).
+- **Refusals**: a missing field refuses that item only (siblings still go, a dry run reports it).
+  The detail lists the missing field names once each, in order, or the malformed token. A
+  non-string field value is refused (stricter than the Node renderer, which stringifies).
+  Field values never appear in a detail.
+- **Approval is attested, not verified**: `approved` is still the literal `true` per item and
+  means the caller attests the template was approved. This package reads no ledger and cannot
+  check it.
+
+Everything else (statuses, `limit`, `min_gap_seconds`, `thread`, `--sent-out`, suppression, exit
+codes) works as for a `spec` item, and a `spec` item behaves exactly as before. Not here: reading
+templates or people from the ledger (it has no email column), and checking that a template is
+approved.
 
 ## Inbound fetch
 

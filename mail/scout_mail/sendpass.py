@@ -8,6 +8,20 @@ Item contract (a dict, normally loaded from JSON):
 
     {"id": str | int, "approved": true, "spec": <build_message spec>, "thread": str | int}
 
+or, to build many messages from one template (slice 10):
+
+    {"id": ..., "approved": true, "template": <spec with {{field}} placeholders>,
+     "fields": {"first_name": "Ann"}, "to": "ann@example.test" | [...], "thread": ...}
+
+An item carries EITHER `spec` OR `template`, never both and never neither. `fields` is optional
+(default `{}`): a JSON object whose keys match `[a-z][a-z0-9_]*` and whose values are strings.
+`to` (a string or a list) is the recipient and is then not allowed in the template itself. The
+template is filled by `template.fill_spec`, and the result goes through the same `build_message`
+and suppression path as a `spec`. A missing field or a malformed placeholder refuses that item
+only; the detail names field names or the malformed token, never a field value. `approved` stays
+the literal `true` per item and is the CALLER'S attestation that the template was approved: this
+package reads no ledger and cannot check it.
+
 `id` is required, a non-empty string or an integer (not a boolean), and unique in the batch.
 `approved` must be the literal JSON `true`: missing, "true" and 1 are refused and nothing is built.
 `thread` is optional, the caller's thread key for `on_sent` (same scalar rule as `id`; default: the
@@ -42,6 +56,7 @@ import time
 
 from .message import MessageError, build_message
 from .suppress import SuppressedRecipient, check_recipients, recipient_addresses
+from .template import FIELD_NAME, TemplateError, fill_spec
 from .transport import ConfigError, DeliveryError, deliver
 
 STATUSES = ('refused', 'dry_run', 'sent', 'failed', 'deferred')
@@ -74,16 +89,40 @@ def _vet(item, suppressed):
         thread = _scalar_id(item['thread'])
         if thread is None:
             return item_id, None, 'thread must be a non-empty string or an integer', None
-    if 'spec' not in item:
-        return item_id, None, 'the item needs a spec', None
+    if 'spec' in item and 'template' in item:
+        return item_id, None, 'give a spec or a template, not both', None
+    if 'spec' not in item and 'template' not in item:
+        return item_id, None, 'the item needs a spec or a template', None
     try:
-        message = build_message(item['spec'])
+        spec = item['spec'] if 'spec' in item else _template_spec(item)
+        message = build_message(spec)
         check_recipients(message, suppressed)
     except SuppressedRecipient as error:
         return item_id, None, str(error), None
+    except TemplateError as error:
+        return item_id, None, 'template refused: %s' % error, None
     except MessageError as error:
         return item_id, None, 'message refused: %s' % error, None
     return item_id, message, None, thread
+
+
+def _template_spec(item):
+    """The spec of a template item: its template filled from `fields`, with the item's `to`."""
+    template = item['template']
+    if not isinstance(template, dict):
+        raise TemplateError('the template must be a JSON object')
+    fields = item.get('fields', {})
+    if not isinstance(fields, dict):
+        raise TemplateError('fields must be a JSON object')
+    if not all(isinstance(k, str) and FIELD_NAME.fullmatch(k) for k in fields):
+        raise TemplateError('fields keys must match [a-z][a-z0-9_]*')
+    if not all(isinstance(v, str) for v in fields.values()):
+        raise TemplateError('fields values must be strings')
+    if 'to' in item:
+        if 'to' in template:
+            raise TemplateError('to is given by both the item and the template: ambiguous')
+        template = dict(template, to=item['to'])
+    return fill_spec(template, fields)
 
 
 def _refused_detail(refused):

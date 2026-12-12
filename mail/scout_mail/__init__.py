@@ -1,6 +1,6 @@
 """scout_mail: build, dry-run render, deliver and send-pass email for Scout (stdlib only).
 
-Slices 1 to 9 of the email channel. This package builds an RFC 5322 message from a
+Slices 1 to 10 of the email channel. This package builds an RFC 5322 message from a
 plain spec (`message.build_message`), renders it without touching the network
 (`render.render`, `python3 -m scout_mail render`) and holds an SMTP transport
 (`transport.load_config`, `transport.deliver`). `inbound.classify` reads raw message bytes and says
@@ -22,6 +22,8 @@ the caller one `{thread, message_id, to}` record per real send, the list `sync -
 `match_thread` and `suppressed_from` into one read-only pass and returns a report dict (messages with
 their thread, the new UID cursor, newly suppressed addresses); the caller keeps the sent list, the
 cursor and the suppress set.
+`template.fill_spec` (pure) fills `{{field}}` placeholders in a spec from one target's fields; a send
+item may carry `template` + `fields` instead of a ready `spec`.
 
 The Django app in `web-django/` never imports this package.
 """
@@ -34,6 +36,7 @@ from .sendpass import run_send_pass
 from .sent import append_sent
 from .suppress import SuppressedRecipient, check_recipients, suppressed_from
 from .syncpass import UidValidityMismatch, parse_sent, run_sync_pass
+from .template import TemplateError, fill, fill_spec, placeholder_problem
 from .threads import SentRecord, ThreadMatch, match_thread
 from .transport import ConfigError, DeliveryError, SmtpConfig, deliver, load_config
 
@@ -48,6 +51,7 @@ __all__ = [
     'SentRecord',
     'SmtpConfig',
     'SuppressedRecipient',
+    'TemplateError',
     'ThreadMatch',
     'UidValidityChanged',
     'UidValidityMismatch',
@@ -57,10 +61,13 @@ __all__ = [
     'classify',
     'deliver',
     'fetch_new',
+    'fill',
+    'fill_spec',
     'load_config',
     'load_imap_config',
     'match_thread',
     'parse_sent',
+    'placeholder_problem',
     'render',
     'run_send_pass',
     'run_sync_pass',
