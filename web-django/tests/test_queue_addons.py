@@ -31,6 +31,7 @@ the Django tables `migrate` creates on top, as in
 honestly.
 """
 
+import html as html_lib
 import json
 import os
 import re
@@ -764,3 +765,210 @@ print(json.dumps({'status': response.status_code}))
         )
         self.assertEqual(out['status'], 403)
         self.assertEqual(_registry(), baseline)
+
+
+SOC_MJS = _db.REPO_ROOT / 'bin' / 'soc.mjs'
+
+FIGURE_PREFIX = 'qa-figures-'
+FIGURE_BODY = 'qa-figures draft'
+
+READ_ADMIN_CELLS = HTTP_PRELUDE + """
+import re
+from html import unescape
+
+# The queue operator is staff only; the admin changelist needs view permission.
+admin_user, _ = User.objects.get_or_create(
+    username='queue-addons-tests-admin',
+    defaults={'is_staff': True, 'is_active': True, 'is_superuser': True},
+)
+client = Client()
+client.force_login(admin_user)
+response = client.get(reverse('admin:social_addons_changelist'))
+body = response.content.decode('utf-8')
+table = body.split('<tbody>')[1].split('</tbody>')[0]
+rows = []
+for row in re.findall(r'<tr[^>]*>(.*?)</tr>', table, re.S):
+    cells = re.findall(r'<t[hd][^>]*>(.*?)</t[hd]>', row, re.S)
+    rows.append([unescape(re.sub(r'<[^>]+>', ' ', cell)).strip() for cell in cells])
+print(json.dumps({'status': response.status_code, 'rows': rows}))
+"""
+
+interaction_serial = 0
+
+
+def _figure_ts_text(stamp):
+    """What the card prints for a database instant: UTC, `Y-m-d H:i`."""
+    return database.sql("select to_char(%s at time zone 'UTC', 'YYYY-MM-DD HH24:MI') as t", (stamp,))[0]['t']
+
+
+class FigureTestCase(PageTest):
+    """The seven figures on each card, over reports seeded per example."""
+
+    def tearDown(self):
+        if database is not None:
+            # Referencing rows first: nothing here carries an ON DELETE.
+            database.sql("delete from interactions where id like %s", (FIGURE_PREFIX + '%',))
+            database.sql("delete from drafts where body = %s", (FIGURE_BODY,))
+        super().tearDown()
+
+    def draft(self, sent_ago=None, status='sent'):
+        return database.sql(
+            """insert into drafts (network, kind, status, body, sent_at)
+               values ('linkedin', 'comment', %s, %s,
+                       case when %s::text is null then null else now() - %s::interval end)
+               returning id""",
+            (status, FIGURE_BODY, sent_ago, sent_ago),
+        )[0]['id']
+
+    def interaction(self, direction, addon, ts='2026-12-09 10:00', draft_id=None, text='x'):
+        global interaction_serial
+        interaction_serial += 1
+        database.sql(
+            """insert into interactions (id, ts, network, direction, kind, text, draft_id, addon)
+               values (%s, %s, 'linkedin', %s, 'comment', %s, %s, %s)""",
+            (f'{FIGURE_PREFIX}{interaction_serial:04d}', ts, direction, text, draft_id, addon),
+        )
+
+    def send(self, addon, sent_ago):
+        """A sent draft with the `soc sent` report filed by `addon` (None: attributed to nobody)."""
+        draft_id = self.draft(sent_ago=sent_ago)
+        self.interaction('out', addon, draft_id=draft_id)
+        return draft_id
+
+    def fail(self, addon, reason, failed_ago):
+        draft_id = self.draft(status='approved')
+        database.sql(
+            """update drafts set status = 'waiting', fail_reason = %s,
+                                 failed_at = now() - %s::interval, fail_addon = %s
+               where id = %s""",
+            (reason, failed_ago, addon, draft_id),
+        )
+
+    def stamp_of(self, addon, column='sent_at', newest_first=True):
+        order = 'desc' if newest_first else 'asc'
+        return database.sql(
+            f"""select d.{column} as at from drafts d join interactions i on i.draft_id = d.id
+                where i.addon = %s and i.id like %s order by d.{column} {order} limit 1""",
+            (addon, FIGURE_PREFIX + '%'),
+        )[0]['at']
+
+    def tags(self, card):
+        """The card's meta tags, as the text an operator reads."""
+        return [
+            html_lib.unescape(re.sub(r'<[^>]+>', '', tag)).strip()
+            for tag in re.findall(r'<span class="tag">.*?</span>', card, re.S)
+        ]
+
+
+class CardFiguresTest(FigureTestCase):
+    def test_a_card_states_sent_in_24h_against_the_cap_last_sent_failures_and_replies(self):
+        self.send('alpha', '2 hours')
+        self.send('alpha', '30 minutes')
+        self.fail('alpha', 'rate limited by the network', '3 hours')
+        self.interaction('in', 'alpha', ts='2026-12-09 16:40', text='a reply')
+        self.interaction('in', 'alpha', ts='2026-12-08 09:00', text='an older reply')
+
+        tags = self.tags(self.cards(self.render()['html'])['alpha'])
+
+        last_sent = _figure_ts_text(self.stamp_of('alpha'))
+        failed_at = _figure_ts_text(
+            database.sql("select failed_at from drafts where fail_addon = 'alpha'")[0]['failed_at']
+        )
+        self.assertIn('sent in last 24h: 2 of 5', tags)
+        self.assertIn(f'last sent: {last_sent}', tags)
+        self.assertIn(
+            f'failed drafts: 1 · last: {failed_at} · rate limited by the network', tags
+        )
+        self.assertIn('replies: 2 · last: 2026-12-09 16:40', tags)
+
+    def test_an_add_on_without_a_cap_states_the_count_alone(self):
+        self.send('delta', '1 hour')
+
+        tags = self.tags(self.cards(self.render()['html'])['delta'])
+
+        self.assertIn('sent in last 24h: 1', tags)
+        self.assertNotIn(' of ', ' '.join(tag for tag in tags if tag.startswith('sent in')))
+
+    def test_an_add_on_with_no_reports_reads_zero_and_never(self):
+        tags = self.tags(self.cards(self.render()['html'])['beta'])
+
+        self.assertIn('sent in last 24h: 0 of 9', tags)
+        self.assertIn('last sent: never', tags)
+        self.assertIn('failed drafts: 0', tags)
+        self.assertIn('replies: 0', tags)
+        self.assertFalse([t for t in tags if t.startswith(('failed drafts: 0 ·', 'replies: 0 ·'))])
+
+    def test_two_add_ons_read_their_own_numbers_when_one_sends_and_another_fails(self):
+        # The join multiplication the admin docstring warns about: three sends
+        # beside two failed drafts of the SAME add-on would read six either way.
+        for ago in ('1 hour', '2 hours', '3 hours'):
+            self.send('alpha', ago)
+        self.fail('alpha', 'alpha failure one', '5 hours')
+        self.fail('alpha', 'alpha failure two', '4 hours')
+        self.send('beta', '10 minutes')
+        self.fail('gamma', 'gamma failure', '1 hour')
+        self.interaction('in', 'beta', ts='2026-12-09 12:00')
+
+        cards = self.cards(self.render()['html'])
+        alpha, beta, gamma = (self.tags(cards[name]) for name in ('alpha', 'beta', 'gamma'))
+
+        self.assertIn('sent in last 24h: 3 of 5', alpha)
+        self.assertTrue(any(t.startswith('failed drafts: 2 · ') and t.endswith('alpha failure two') for t in alpha), alpha)
+        self.assertIn('replies: 0', alpha)
+        self.assertIn('sent in last 24h: 1 of 9', beta)
+        self.assertIn('failed drafts: 0', beta)
+        self.assertIn('replies: 1 · last: 2026-12-09 12:00', beta)
+        self.assertIn('sent in last 24h: 0 of 3', gamma)
+        self.assertIn('last sent: never', gamma)
+        self.assertTrue(any(t.startswith('failed drafts: 1 · ') and t.endswith('gamma failure') for t in gamma), gamma)
+
+    def test_the_failure_reason_is_escaped_and_truncated_for_display(self):
+        self.fail('alpha', '<script>alert(1)</script> ' + 'x' * 400, '1 hour')
+
+        html = self.render()['html']
+        card = self.cards(html)['alpha']
+
+        self.assertNotIn('<script>alert(1)', card)
+        self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', card)
+        tag = [t for t in self.tags(card) if t.startswith('failed drafts: 1')][0]
+        self.assertLess(len(tag), 200, 'the reason is shortened on the card')
+        self.assertTrue(tag.endswith('…'))
+        stored = database.sql("select fail_reason from drafts where fail_addon = 'alpha'")[0]['fail_reason']
+        self.assertEqual(len(stored), 426, 'the stored reason itself is untouched')
+
+    def test_the_page_says_what_the_sent_and_failed_figures_are(self):
+        html = self.render()['html']
+
+        self.assertIn('soc pace --addon', html)
+        self.assertIn('daily-cap gate', html)
+        self.assertIn('last-attempt records', html)
+        self.assertIn('not a history of failures', html)
+
+
+class FigureParityTest(FigureTestCase):
+    def test_the_card_number_equals_the_admin_changelist_cell_and_the_pace_gate(self):
+        self.send('alpha', '2 hours')
+        self.send('alpha', '20 hours')
+        self.send('alpha', '25 hours')  # outside the window: not counted
+        self.send('beta', '1 hour')  # another add-on's interaction: never alpha's
+        self.send(None, '1 hour')  # attributed to nobody: in no add-on's figure
+
+        source = SOC_MJS.read_text(encoding='utf-8')
+        found = re.search(r'const ADDON_PACE_SQL = `(.*?)`;', source, re.S)
+        self.assertTrue(found, 'bin/soc.mjs must still declare ADDON_PACE_SQL')
+
+        cards = self.cards(self.render()['html'])
+        admin_rows = {row[0]: row for row in self.probe(READ_ADMIN_CELLS)['rows']}
+        sent_col = 5  # name, state, note, daily_cap, min_gap_min, sent_24h
+        for name in ('alpha', 'beta', 'gamma'):
+            with self.subTest(addon=name):
+                pace = database.sql(found.group(1).replace('$1', '%s'), (name,))[0]
+                tags = self.tags(cards[name])
+                card_sent = int(re.match(r'sent in last 24h: (\d+)', tags[2]).group(1))
+                self.assertEqual(card_sent, pace['sent_24h'])
+                self.assertEqual(str(card_sent), admin_rows[name][sent_col])
+        self.assertTrue(
+            self.tags(cards['alpha'])[2].startswith('sent in last 24h: 2 of 5'),
+            'positive control: the 25-hour-old send is outside the window and no other report entered it',
+        )
+        self.assertTrue(self.tags(cards['beta'])[2].startswith('sent in last 24h: 1 of 9'))
