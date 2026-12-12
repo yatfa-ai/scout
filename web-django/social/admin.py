@@ -63,6 +63,7 @@ from django.db.models import (
     Q,
     Subquery,
     TextField,
+    Value,
 )
 from django.db.models.functions import Coalesce, Now
 from django.urls import reverse
@@ -499,6 +500,61 @@ def _awaiting_reply_people():
     )
 
 
+def _contacted_in(campaign, person):
+    """Whether `person` has been contacted in `campaign`: the one definition.
+
+    True when EITHER a SENT draft of the campaign is addressed to the person
+    (`drafts.target_person`) OR an outbound message names the campaign
+    (`interactions.direction='out'`, `interactions.campaign_id`, `interactions.person`)
+    — the second is how a past contact loaded by `bin/import.mjs` counts, since it
+    has a message and no draft. `soc sent` writes both, and the person counts once:
+    this is a condition on the person, not a count of rows.
+
+    `campaign` and `person` are expressions: an integer id and `OuterRef('pk')` in
+    `CampaignFilter` (the People row is the outer one), `OuterRef(OuterRef('pk'))`
+    and `OuterRef('pk')` in `_people_contacted_count` (the campaign is two levels
+    out). `interactions.person` carries no foreign key, so a message whose person
+    is not a `people` row is counted by nothing: the People list cannot show it,
+    and a figure must equal the rows its link opens.
+
+    One definition: `CampaignFilter` filters on it and `CampaignsAdmin.get_queryset`
+    counts over it, so the number on the Campaigns pane and the People list its
+    link opens cannot disagree.
+    """
+    return Exists(
+        Drafts.objects.filter(target_person=person, campaign_id=campaign, status='sent')
+    ) | Exists(
+        Interactions.objects.filter(person=person, direction='out', campaign_id=campaign)
+    )
+
+
+def _people_contacted_count(*conditions):
+    """A correlated count of the people contacted in the outer `Campaigns` row.
+
+    A `Subquery` over `People` filtered by `_contacted_in` and by any further
+    `conditions` (each a filter over the same `People` row), so the widened
+    "contacted" set — which a join over `drafts` cannot express — stays inside
+    the one statement of the changelist rather than costing a query per row.
+    `People` is the counted relation, so the count is distinct by person by
+    construction. `Coalesce` to 0: a grouped subquery over no rows is NULL, and
+    a campaign nobody has been contacted in must read a real `0`.
+    """
+    contacted = People.objects.filter(
+        _contacted_in(OuterRef(OuterRef('pk')), OuterRef('pk')), *conditions
+    )
+    return Coalesce(
+        Subquery(
+            contacted.order_by()
+            .annotate(_group=Value(1))
+            .values('_group')
+            .annotate(_n=Count('pk'))
+            .values('_n'),
+            output_field=IntegerField(),
+        ),
+        0,
+    )
+
+
 class WhoseTurnFilter(admin.SimpleListFilter):
     """Whose move it is with a person — the 'turn' column, as a sidebar filter.
 
@@ -574,14 +630,16 @@ class WhoseTurnFilter(admin.SimpleListFilter):
 
 
 class CampaignFilter(admin.SimpleListFilter):
-    """People a campaign has addressed — the campaign's sent targets, as a filter.
+    """People a campaign has addressed — contacted in it, as a filter.
 
-    `?campaign=<id>` keeps the people addressed by a SENT draft of that
-    campaign (`Exists` over `drafts.target_person`), exactly the set
+    `?campaign=<id>` keeps the people `_contacted_in` selects: addressed by a
+    SENT draft of that campaign OR by an outbound message that names it (an
+    imported past contact has the message and no draft), exactly the set
     `CampaignsAdmin.people_contacted` counts, so the number on the Campaigns
     pane and the rows this opens agree. A draft that has only been written or
     approved addresses nobody yet, so a person with only a `waiting` draft in
-    the campaign is not in it. Combined with `turn=me` it is the campaign's
+    the campaign is not in it, and nor is one whose only message naming the
+    campaign is an inbound one. Combined with `turn=me` it is the campaign's
     reply worklist: who in this campaign is waiting on us.
 
     Attribution is by PERSON, like `people_replied`: a person contacted in two
@@ -608,13 +666,7 @@ class CampaignFilter(admin.SimpleListFilter):
         value = self.value()
         if value is None or not re.fullmatch(r'[0-9]{1,18}', value):
             return queryset
-        return queryset.filter(
-            Exists(
-                Drafts.objects.filter(
-                    target_person=OuterRef('pk'), campaign_id=int(value), status='sent'
-                )
-            )
-        )
+        return queryset.filter(_contacted_in(int(value), OuterRef('pk')))
 
 
 @admin.register(People)
@@ -635,7 +687,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     # 'whose turn' first: "who is waiting on me" is the question the outreach
     # ledger exists to answer, and one click on it is worth more than the three
     # descriptive filters beside it. `WhoseTurnFilter` carries the states;
-    # `CampaignFilter` narrows to one campaign's sent targets, and the two
+    # `CampaignFilter` narrows to the people contacted in one campaign, and the two
     # together are a campaign's reply worklist.
     list_filter = (WhoseTurnFilter, CampaignFilter, 'network', 'status', 'segment')
     # `profile` is here as well as in the listing: an operator who has the
@@ -901,15 +953,19 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
 
         Standing on a campaign, the questions are how much work it is, how
         much of it needs a person next, how much has gone out, how much of
-        that went out in the last day, and when the last of it left. All five
+        that went out in the last day, and when the last of it left. Those five
         are aggregates over the ONE reverse relation `drafts` (the query
         name: `Drafts.campaign` declares no `related_name`), so Django reuses
         a single join and a campaign with three drafts reads 3 rather than 9.
 
-        `awaiting_reply_total` is the same distinct-person count as
-        `replied_total`, restricted to the people `_awaiting_reply_people`
-        selects (their message is the latest, no open draft of ours): an `IN`
-        over a subquery, so it stays inside the one statement.
+        `contacted_total`, `replied_total` and `awaiting_reply_total` are NOT
+        aggregates over that join: "contacted" also takes an outbound
+        interaction that names the campaign (`_contacted_in`), which a join over
+        `drafts` cannot express, so each is a correlated count of `People`
+        (`_people_contacted_count`) — still inside the one statement, never a
+        query per row. `replied_total` keeps the contacted people with any
+        inbound message; `awaiting_reply_total` those `_awaiting_reply_people`
+        selects (their message is the latest, no open draft of ours).
 
         Annotated rather than read per row: per-row reads cost a query per
         figure per row, and the count then grows with the page — the
@@ -947,29 +1003,11 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
                     ),
                 ),
                 last_sent_at=Max('drafts__sent_at', filter=Q(drafts__status='sent')),
-                contacted_total=Count(
-                    'drafts__target_person',
-                    distinct=True,
-                    filter=Q(drafts__status='sent'),
+                contacted_total=_people_contacted_count(),
+                replied_total=_people_contacted_count(
+                    Exists(Interactions.objects.filter(direction='in', person=OuterRef('pk')))
                 ),
-                replied_total=Count(
-                    'drafts__target_person',
-                    distinct=True,
-                    filter=Q(
-                        drafts__status='sent',
-                        drafts__target_person__in=Interactions.objects.filter(
-                            direction='in'
-                        ).values('person'),
-                    ),
-                ),
-                awaiting_reply_total=Count(
-                    'drafts__target_person',
-                    distinct=True,
-                    filter=Q(
-                        drafts__status='sent',
-                        drafts__target_person__in=_awaiting_reply_people(),
-                    ),
-                ),
+                awaiting_reply_total=_people_contacted_count(Q(pk__in=_awaiting_reply_people())),
             )
         )
 
@@ -997,19 +1035,23 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         """Drafts this campaign has sent.
 
         The draft's own record of having gone out (`bin/soc.mjs`'s `sent`
-        command writes it); the message history lives in `interactions` and
-        `ledger`, neither of which carries a campaign of its own.
+        command writes it). Draft-based on purpose: an imported past contact
+        has no draft, so it counts in `people contacted` (message-based, see
+        `_contacted_in`) and not here.
         """
         return obj.sent_total
 
     @admin.display(description='people contacted', ordering='contacted_total')
     def people_contacted(self, obj):
-        """Distinct people addressed by a SENT draft of this campaign.
+        """Distinct people contacted in this campaign (`_contacted_in`).
 
-        Counted by person, not by message: five sent drafts to one person read
-        1. A person contacted in two campaigns counts in both, and a draft
-        with no `target_person` counts for nobody. Zero reads `0`, not the
-        empty marker.
+        A person is contacted when a SENT draft of the campaign is addressed to
+        them or an outbound interaction names the campaign (an imported past
+        contact). Counted by person, not by message: five sent drafts, or a
+        sent draft and the `soc sent` message it wrote, to one person read 1.
+        A person contacted in two campaigns counts in both, a draft with no
+        `target_person` counts for nobody, and neither does a message whose
+        person is not a `people` row. Zero reads `0`, not the empty marker.
 
         A positive figure links to the People changelist filtered by this
         campaign (`CampaignFilter`), which selects exactly those people.
@@ -1022,9 +1064,10 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     def people_replied(self, obj):
         """Contacted people (see `people_contacted`) with an inbound interaction.
 
-        ⚠️ Attributed by PERSON, not by thread: `soc inbound` writes
-        `direction='in'` rows without a `draft_id` (`--reply-to` is optional),
-        so a reply cannot be tied to a campaign's draft. Any inbound
+        ⚠️ Attributed by PERSON, not by thread or by the reply's own
+        `interactions.campaign_id`: `soc inbound` writes `direction='in'` rows
+        without a `draft_id` (`--reply-to` is optional), and a legacy reply
+        may carry no campaign. Any inbound
         interaction whose `person` is a contacted person counts, whichever
         campaign it answers, and one that predates our first message still
         counts, because `interactions.ts` is free text and is not compared.
@@ -1041,15 +1084,16 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     def people_needing_reply(self, obj):
         """Contacted people (see `people_contacted`) who are waiting on us.
 
-        The campaign's reply worklist: people addressed by a SENT draft of this
-        campaign whose latest message is theirs and to whom no open draft of
-        ours is addressed — `_awaiting_reply_people`, the one definition behind
+        The campaign's reply worklist: people contacted in this campaign (a
+        sent draft or an outbound message naming it) whose latest message is
+        theirs and to whom no open draft of ours is addressed —
+        `_awaiting_reply_people`, the one definition behind
         People's `needs a reply` turn state, so this figure is the row count of
         the list it links to (`?campaign=<id>&turn=me`).
 
-        ⚠️ Attributed by PERSON, exactly like `people_replied`: a message cannot
-        be tied to a campaign's draft, so a person contacted in two campaigns
-        who wrote once needs a reply in both. "Latest" is the free-text `ts`
+        ⚠️ Attributed by PERSON, exactly like `people_replied`: the reply is not
+        tied to the campaign, so a person contacted in two campaigns who wrote
+        once needs a reply in both. "Latest" is the free-text `ts`
         display order documented on `WhoseTurnFilter`, not a clock. Zero reads
         a plain `0`; a positive figure links to the People changelist.
         """
