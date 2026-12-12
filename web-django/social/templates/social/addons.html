@@ -1,0 +1,117 @@
+{% comment %}
+The add-on registry with its pause lever, server-rendered like `queue.html`:
+no JavaScript, every action a form POST that redirects back here. Its own page
+and template rather than a section of the queue, so the queue's statement
+counts stay what `tests/` pin.
+
+Pausing is the operator's CENTRAL stop: `commands.approved` in `bin/soc.mjs`
+hands a paused add-on nothing. The page says what that does NOT do (recall,
+and refusing reports) because an operator who presses Pause on the strength of
+a guess about it is the failure this copy exists to prevent. Limits and
+registering stay with `soc addon`; the table's read-only detail page is the
+admin's, linked from the heading and from each card.
+
+Every href here is an in-app path minted by `{% url %}`: the page-wide rule in
+`tests/test_queue_target_url_link.py` is that an anchor starts with `/` or an
+http(s) scheme.
+{% endcomment %}{% load admin_urls %}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scout — add-ons</title>
+<style>
+  :root { --bg:#f6f6f3; --card:#fff; --ink:#161614; --mute:#6b6b64; --line:#e3e2da; --accent:#2a78d6; --ok:#0a7a2f; --warn:#b45309; --bad:#b42318; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141413; --card:#1d1d1b; --ink:#ecebe6; --mute:#9a9a92; --line:#2e2e2b; --accent:#6aa8ff; --ok:#4cc77a; --warn:#e0a24a; --bad:#ff7a6e; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 "Segoe UI",system-ui,sans-serif; }
+  header { padding:20px 24px 0; display:flex; align-items:baseline; gap:16px; flex-wrap:wrap; }
+  h1 { margin:0; font-size:20px; }
+  h2 { margin:0; font-size:17px; }
+  main { padding:20px 24px 60px; max-width:960px; }
+  .sub, .meta { color:var(--mute); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin-bottom:16px; }
+  .card.paused { border-color:var(--warn); }
+  .head { display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; }
+  .state { border:1px solid var(--line); border-radius:6px; padding:0 8px; font-size:13px; }
+  .state.on { color:var(--ok); border-color:var(--ok); }
+  .state.off { color:var(--warn); border-color:var(--warn); font-weight:600; }
+  .meta { display:flex; gap:10px; flex-wrap:wrap; margin:8px 0; }
+  .tag { border:1px solid var(--line); border-radius:6px; padding:0 8px; }
+  .reason { margin:8px 0; }
+  .actions { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; align-items:flex-start; }
+  .actions form { display:flex; gap:6px; align-items:flex-start; margin:0; flex-wrap:wrap; }
+  .btn { border:1px solid var(--line); background:var(--card); color:var(--ink); border-radius:8px; padding:8px 14px; font:inherit; cursor:pointer; }
+  .btn.go { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  .btn.stop { background:var(--warn); border-color:var(--warn); color:#fff; font-weight:600; }
+  input[type=text] { border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; background:var(--bg); color:var(--ink); min-width:260px; }
+  .help { color:var(--mute); font-size:13px; margin:0 0 16px; }
+  nav { display:flex; gap:4px; padding:12px 24px 0; flex-wrap:wrap; border-bottom:1px solid var(--line); }
+  nav a, nav span.on { padding:8px 14px; color:var(--mute); border-bottom:2px solid transparent; text-decoration:none; }
+  nav span.on { color:var(--ink); border-color:var(--accent); font-weight:600; }
+  .messages { list-style:none; margin:16px 24px 0; padding:0; max-width:960px; }
+  .messages li { border:1px solid var(--line); border-left:4px solid var(--warn); border-radius:8px; background:var(--card); padding:10px 14px; margin-bottom:8px; }
+  .messages li.error { border-left-color:var(--bad); }
+  .empty { color:var(--mute); padding:30px 0; text-align:center; }
+  a { color:var(--accent); }
+  @media (max-width:640px) { main, header, nav, .messages { padding-left:14px; padding-right:14px; margin-left:0; margin-right:0; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Scout — add-ons</h1>
+  <span class="sub">{{ addons|length }} registered · <a href="{% url 'admin:social_addons_changelist' %}">figures and history in the admin</a></span>
+</header>
+
+<nav>
+  <a href="{% url 'queue' %}">Waiting</a>
+  <span class="on">Add-ons</span>
+  <a href="{% url 'admin:index' %}">Admin</a>
+</nav>
+
+{% if messages %}
+<ul class="messages">
+  {% for message in messages %}<li class="{{ message.tags }}">{{ message }}</li>{% endfor %}
+</ul>
+{% endif %}
+
+<main>
+<p class="help">«Pause» is the central stop for an add-on: a paused add-on is handed nothing by <code>soc approved --addon &lt;name&gt;</code>. It does not recall anything already handed out, and reports from a paused add-on (<code>soc sent</code>, <code>soc failed</code>, <code>soc inbound</code>) are still accepted. «Resume» clears the reason and lets it be handed work again. Limits (daily cap, minimum gap) are set with <code>soc addon</code>, which also registers a new add-on.</p>
+{% for addon in addons %}
+<article class="card{% if not addon.enabled %} paused{% endif %}">
+  <div class="head">
+    <h2>{{ addon.name }}</h2>
+    <span class="state {% if addon.enabled %}on{% else %}off{% endif %}">{% if addon.enabled %}Active{% else %}Paused{% endif %}</span>
+  </div>
+  {% if addon.note %}<div class="note">{{ addon.note }}</div>{% endif %}
+  <div class="meta">
+    <span class="tag">daily cap: {% if addon.daily_cap is None %}none{% else %}{{ addon.daily_cap }}{% endif %}</span>
+    <span class="tag">minimum gap: {% if addon.min_gap_min is None %}none{% else %}{{ addon.min_gap_min }} min{% endif %}</span>
+    <a href="{% url 'admin:social_addons_change' addon.pk|admin_urlquote %}">details</a>
+  </div>
+  {% if not addon.enabled %}
+  <div class="reason">Paused{% if addon.disabled_at %} since {{ addon.disabled_at|date:"Y-m-d H:i" }}{% endif %}{% if addon.disabled_reason %}: {{ addon.disabled_reason }}{% else %} — no reason recorded{% endif %}</div>
+  {% endif %}
+  <div class="actions">
+    {% if addon.enabled %}
+    <form method="post" action="{% url 'queue_addons_pause' %}">
+      {% csrf_token %}
+      <input type="hidden" name="name" value="{{ addon.name }}">
+      <input type="text" name="reason" placeholder="why (optional)" aria-label="Reason for pausing {{ addon.name }}">
+      <button class="btn stop" type="submit">Pause</button>
+    </form>
+    {% else %}
+    <form method="post" action="{% url 'queue_addons_resume' %}">
+      {% csrf_token %}
+      <input type="hidden" name="name" value="{{ addon.name }}">
+      <button class="btn go" type="submit">Resume</button>
+    </form>
+    {% endif %}
+  </div>
+</article>
+{% empty %}
+<div class="empty">No add-on is registered. An add-on registers itself with <code>soc addon --name &lt;name&gt;</code>.</div>
+{% endfor %}
+</main>
+</body>
+</html>

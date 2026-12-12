@@ -1,4 +1,4 @@
-"""The approval queue's guarded transitions.
+"""The approval queue's guarded transitions, and the add-on pause lever.
 
 This module is the Django mirror of the four POST routes in `web/server.mjs`
 (`/api/approve`, `/api/unapprove`, `/api/edit`, `/api/skip`), which remain the
@@ -12,6 +12,12 @@ is a plain CHECK over the five legal values, with no trigger; see `schema.sql`).
 Each function returns the row when the write landed, and `None` when the status
 precondition refused it — the equivalent of `one()` returning null in
 `web/server.mjs`, which the server answers with `NO_CHANGE` and HTTP 200.
+
+`pause_addon` and `resume_addon` at the bottom are the one other writer here:
+the web twins of `soc addon --enabled false --reason` / `--enabled true`, the
+operator's central stop for a misbehaving add-on. They have no Node route to
+mirror (`web/server.mjs` never touched `addons`); `bin/soc.mjs#commands.addon`
+is their reference, and they follow the same one-guarded-UPDATE shape.
 
 Three details below are parity with the Node routes rather than style:
 
@@ -45,7 +51,7 @@ here instead of in the view.
 
 from django.db.models.functions import Now
 
-from .models import Drafts, Templates
+from .models import Addons, Drafts, Templates
 
 # The gate's own answer to a write its status precondition refused, verbatim
 # from `web/server.mjs`: a refusal is not an error, it is "nothing changed".
@@ -150,3 +156,44 @@ def unapprove_template(template_id):
         status='waiting', approved_at=None
     )
     return _template_row(template_id) if changed else None
+
+
+def pause_addon(name, reason):
+    """Pause the add-on `name`, storing `reason` (or NULL) and the stamp.
+
+    The web twin of `soc addon --name <name> --enabled false --reason <reason>`
+    (`commands.addon` in `bin/soc.mjs`): the same row result, `enabled` false,
+    `disabled_reason` the operator's words and `disabled_at` the database's
+    clock. A blank reason stores NULL, not `''`, the way `skip` does.
+
+    ONE guarded UPDATE, the precondition `enabled = true` in its WHERE clause.
+    Pausing an add-on that is ALREADY paused is a refusal, not a refresh: the
+    CLI keeps the existing reason and stamp on a repeated pause unless a new
+    reason is given, and a form that quietly rewrote either would erase the
+    words of whoever paused it first. The operator who wants a different reason
+    uses `soc addon --reason`. An unknown name changes nothing and registers
+    nothing — registering is `soc addon`'s job, and an UPDATE cannot insert.
+
+    Touches `enabled`, `disabled_reason` and `disabled_at` only: never `note`,
+    `daily_cap`, `min_gap_min` or another add-on's row. Returns the row, or
+    None when the precondition refused it (the caller answers `NO_CHANGE`).
+    """
+    changed = Addons.objects.filter(pk=name, enabled=True).update(
+        enabled=False, disabled_reason=reason or None, disabled_at=Now()
+    )
+    return Addons.objects.filter(pk=name).first() if changed else None
+
+
+def resume_addon(name):
+    """Resume the add-on `name`, clearing the reason and the stamp.
+
+    The web twin of `soc addon --name <name> --enabled true`: `enabled` true and
+    both pause columns NULL, so a resumed add-on carries no stale explanation.
+    ONE guarded UPDATE with `enabled = false` in its WHERE clause, so resuming
+    an add-on that is already active is a refusal and changes nothing. Touches
+    no other column and no other row. Returns the row, or None on a refusal.
+    """
+    changed = Addons.objects.filter(pk=name, enabled=False).update(
+        enabled=True, disabled_reason=None, disabled_at=None
+    )
+    return Addons.objects.filter(pk=name).first() if changed else None

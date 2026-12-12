@@ -6,8 +6,9 @@ gets a custom UI, and it has one: `/queue/`. All nine tables are registered
 here: `drafts` view-only because that queue owns its writes (see
 `DraftsAdmin`), `templates` view-only because their text is written by `soc template` and
 approved on `/queue/templates/` (see `TemplatesAdmin`), and `addons` view-only because its
-levers belong to `soc addon` — though its health and last report, which no CLI
-command shows, are read here (see `AddonsAdmin`).
+limit levers belong to `soc addon` and its pause/resume lever to `/queue/addons/` —
+though its health and last report, which no CLI command shows, are read here (see
+`AddonsAdmin`).
 
 The changelists carry the content the Node screen (`web/index.html`, the
 parity reference) puts in front of the operator, so each of its panes is
@@ -1118,11 +1119,15 @@ class TemplatesAdmin(admin.ModelAdmin):
 
 @admin.register(Addons)
 class AddonsAdmin(admin.ModelAdmin):
-    """View-only: the registry's health and last report, read; its levers written by `soc addon`.
+    """View-only: the registry's health and last report, read; its levers written elsewhere.
 
     An add-on registers itself, pauses and resumes, and takes its limits
     through `soc addon` (`bin/soc.mjs#commands.addon`), the one writer of this
-    table. Before this slice that CLI and `soc addons` were also the only way
+    table's limits and registrations. The web's one lever on the registry
+    is NOT here but on `/queue/addons/` (`social.queue.pause_addon` /
+    `resume_addon`): Pause with a reason and Resume, the same row result as
+    `soc addon --enabled false --reason` / `--enabled true`. Before the
+    figures pane that CLI and `soc addons` were also the only way
     to READ it — and `soc addons` prints the eight registry columns with no
     figure, so "is it sending, when did it last report, has it been failing"
     had no answer anywhere. This pane is that answer, standing on the same

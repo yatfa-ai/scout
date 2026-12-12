@@ -97,6 +97,16 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   queue's nav): *Approve* / *Withdraw approval* for a stored message template's text, one guarded
   `UPDATE` of one `templates` row each. It approves the text once, creates no draft and sends
   nothing — see *Templates* below.
+- **`/queue/addons/` — the add-on pause lever**, the operator's central stop for a misbehaving
+  add-on from the web (staff only, like the queue). One card per registry row, ordered by name,
+  with its note, Active or Paused (the reason and the time when paused) and its two limits,
+  read-only. **Pause** takes an optional reason and **Resume** clears it: each is one guarded
+  `UPDATE` with the add-on's current state in its `WHERE` clause, so pausing a paused add-on or
+  resuming an active one is refused (`nothing changed (wrong status)`) and changes nothing, and
+  both leave the same row `soc addon --enabled false --reason` / `--enabled true` leave. A paused
+  add-on is handed nothing by `soc approved --addon <name>`; pausing does not recall anything
+  already handed out, and reports from a paused add-on are still accepted. Limits are not
+  editable here and an add-on is not registered here: both stay with `soc addon`.
 - **The admin over the nine tables.** Five of its panes are on the queue's tab row: the send
   log (*Sent*), leads, market questions, the replies to us (`direction = in`) and people. Its
   changelists carry the content the Node screen puts in front of the operator, so each pane is
@@ -118,7 +128,7 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   attempt that nothing clears when the draft is approved again, not a sign the draft is failing
   now. `campaigns` is listed there as well, reached through the tab row's *Admin* link
   rather than a tab of its own, and it is the only surface that creates one. Its pane also counts *people contacted* (distinct people addressed by a sent draft of the campaign) and *people replied* (those of them with any inbound interaction): replies are attributed by person, not by thread, since an inbound message need not name a draft, so a person contacted in two campaigns counts in both. `addons` is listed
-  there too, view-only as well: its pause and limit levers stay with `soc addon`. It is the one
+  there too, view-only as well: its limit levers stay with `soc addon`, and the one lever the web owns — pause and resume — lives on `/queue/addons/` (below). It is the one
   surface that shows the full reason an add-on gave for a failed send, and that gathers what it
   has reported back — its failure count and last failure, and the replies it filed — beside its
   sends in the last 24 hours and its last send. The failure and reply counts link, when above
