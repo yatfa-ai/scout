@@ -25,6 +25,9 @@ Three details below are parity with the Node routes rather than style:
   clears `approved_at`, so text A cannot be approved and text B sent. That
   invariant is pinned on the Node side by `test/web-approval-gate.test.mjs`.
 
+`approve_template` and `unapprove_template` at the bottom have no Node
+counterpart: they apply the same rules to a `templates` row (see them).
+
 One deviation from a literal reading of the Node routes, and the reason it is
 parity rather than a departure: `edit` normalises the submitted body's line
 endings to LF before storing it. `web/index.html` posts `textarea.value` — the
@@ -42,7 +45,7 @@ here instead of in the view.
 
 from django.db.models.functions import Now
 
-from .models import Drafts
+from .models import Drafts, Templates
 
 # The gate's own answer to a write its status precondition refused, verbatim
 # from `web/server.mjs`: a refusal is not an error, it is "nothing changed".
@@ -116,3 +119,34 @@ def skip(draft_id, reason):
         status='skipped', skip_reason=reason or None
     )
     return _row(draft_id) if changed else None
+
+
+def _template_row(template_id):
+    """The template as the UPDATE left it, or None when it is gone."""
+    return Templates.objects.filter(pk=template_id).first()
+
+
+def approve_template(template_id):
+    """`waiting` -> `approved` for ONE template, stamping `approved_at`.
+
+    The same rules as `approve`: the status precondition is in the `WHERE`
+    clause, the stamp is the database's `Now()`, the row is never loaded and
+    then saved, and exactly one row moves. A `draft` template is not
+    approvable — only the operator's own `waiting` state is.
+
+    This approves the TEXT, once. It creates no draft and sends nothing: no
+    code reads an approved template to build a `drafts` row, so "one text, one
+    approval" for what is actually sent is still `approve` on a `drafts` row.
+    """
+    changed = Templates.objects.filter(pk=template_id, status='waiting').update(
+        status='approved', approved_at=Now()
+    )
+    return _template_row(template_id) if changed else None
+
+
+def unapprove_template(template_id):
+    """`approved` -> `waiting` for ONE template, clearing `approved_at`."""
+    changed = Templates.objects.filter(pk=template_id, status='approved').update(
+        status='waiting', approved_at=None
+    )
+    return _template_row(template_id) if changed else None

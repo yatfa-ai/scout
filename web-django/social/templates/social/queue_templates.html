@@ -1,0 +1,102 @@
+{% comment %}
+Template approval, server-rendered, on its own page so `/queue/`'s statement
+counts stay what they are. No JavaScript: every action is a form POST that
+redirects back here, as on the queue.
+
+What approving a template means, and the page says it in `.help`: the TEXT is
+approved once. No draft is created from it and nothing is sent — no code reads
+an approved template to build a `drafts` row — and `soc template` revising the
+body returns the template to waiting, so the approval always names the text
+that is stored. The body is shown whole with its `{{field}}` placeholders
+visible, escaped like every other value.
+{% endcomment %}<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scout — templates</title>
+<style>
+  :root { --bg:#f6f6f3; --card:#fff; --ink:#161614; --mute:#6b6b64; --line:#e3e2da; --accent:#2a78d6; --ok:#0a7a2f; --warn:#b45309; --bad:#b42318; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141413; --card:#1d1d1b; --ink:#ecebe6; --mute:#9a9a92; --line:#2e2e2b; --accent:#6aa8ff; --ok:#4cc77a; --warn:#e0a24a; --bad:#ff7a6e; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 "Segoe UI",system-ui,sans-serif; }
+  header { padding:20px 24px 0; display:flex; align-items:baseline; gap:16px; flex-wrap:wrap; }
+  h1 { margin:0; font-size:20px; }
+  main { padding:20px 24px 60px; max-width:960px; }
+  .sub, .meta { color:var(--mute); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin-bottom:16px; }
+  .meta { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:8px; }
+  .tag { border:1px solid var(--line); border-radius:6px; padding:0 8px; }
+  pre.text { width:100%; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px; font:14px/1.55 "Segoe UI",system-ui,sans-serif; color:var(--ink); white-space:pre-wrap; margin:0; }
+  .actions { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; align-items:flex-start; }
+  .actions form { margin:0; }
+  .btn { border:1px solid var(--line); background:var(--card); color:var(--ink); border-radius:8px; padding:8px 14px; font:inherit; cursor:pointer; }
+  .btn.go { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  .approved { border-color:var(--ok); }
+  .approved .stamp { color:var(--ok); font-weight:600; }
+  .help { color:var(--mute); font-size:13px; margin:0 0 16px; }
+  nav { display:flex; gap:4px; padding:12px 24px 0; flex-wrap:wrap; border-bottom:1px solid var(--line); }
+  nav a, nav span.on { padding:8px 14px; color:var(--mute); border-bottom:2px solid transparent; text-decoration:none; }
+  nav span.on { color:var(--ink); border-color:var(--accent); font-weight:600; }
+  .messages { list-style:none; margin:16px 24px 0; padding:0; max-width:960px; }
+  .messages li { border:1px solid var(--line); border-left:4px solid var(--warn); border-radius:8px; background:var(--card); padding:10px 14px; margin-bottom:8px; }
+  .messages li.error { border-left-color:var(--bad); }
+  .empty { color:var(--mute); padding:30px 0; text-align:center; }
+  a { color:var(--accent); }
+  @media (max-width:640px) { main, header, nav, .messages { padding-left:14px; padding-right:14px; margin-left:0; margin-right:0; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Scout — templates</h1>
+  <span class="sub">{{ waiting_count }} waiting · {{ approved_count }} approved</span>
+</header>
+
+<nav>
+  <a href="{% url 'queue' %}">Waiting</a>
+  <span class="on">Templates</span>
+  <a href="{% url 'admin:social_templates_changelist' %}">All templates (admin)</a>
+  <a href="{% url 'admin:index' %}">Admin</a>
+</nav>
+
+{% if messages %}
+<ul class="messages">
+  {% for message in messages %}<li class="{{ message.tags }}">{{ message }}</li>{% endfor %}
+</ul>
+{% endif %}
+
+<main>
+<p class="help">Approving a template approves its TEXT, once. It creates no draft and sends nothing: drafts are still approved one text at a time on the queue. If <code>soc template</code> revises an approved template, it returns to waiting and has to be approved again. A template still in <em>draft</em> is not listed here.</p>
+{% for template in templates %}
+<article class="card{% if template.status == 'approved' %} approved{% endif %}">
+  <div class="meta">
+    <span class="tag">{{ template.campaign }}</span>
+    <span class="tag">{{ template.name }}</span>
+    <span class="tag">{{ template.get_network_display }}</span>
+    <span class="tag">{{ template.get_kind_display }}</span>
+    {% if template.status == 'approved' %}<span class="stamp">approved {{ template.approved_at|date:"d.m H:i" }}</span>{% else %}<span class="tag">waiting</span>{% endif %}
+  </div>
+  {% comment %} One newline after the start tag, exactly one: the parser drops it,
+  so this hands back a body whose own first character is a newline unchanged. {% endcomment %}
+  <pre class="text">
+{{ template.body }}</pre>
+  <div class="actions">
+    {% if template.status == 'waiting' %}
+      <form method="post" action="{% url 'queue_template_approve' %}">
+        {% csrf_token %}<input type="hidden" name="id" value="{{ template.id }}">
+        <button class="btn go" type="submit">Approve</button>
+      </form>
+    {% else %}
+      <form method="post" action="{% url 'queue_template_unapprove' %}">
+        {% csrf_token %}<input type="hidden" name="id" value="{{ template.id }}">
+        <button class="btn" type="submit">Withdraw approval</button>
+      </form>
+    {% endif %}
+  </div>
+</article>
+{% empty %}
+<div class="empty">No template is waiting for approval. A template is stored with <code>soc template</code>.</div>
+{% endfor %}
+</main>
+</body>
+</html>

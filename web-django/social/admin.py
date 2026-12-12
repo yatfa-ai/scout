@@ -4,8 +4,8 @@ Per the v2 conventions (knowledge scout-3) the admin is how people, leads,
 questions, campaigns and the send log are maintained; only the approval queue
 gets a custom UI, and it has one: `/queue/`. All nine tables are registered
 here: `drafts` view-only because that queue owns its writes (see
-`DraftsAdmin`), `templates` view-only because nothing in it is approvable or
-renderable yet (see `TemplatesAdmin`), and `addons` view-only because its
+`DraftsAdmin`), `templates` view-only because their text is written by `soc template` and
+approved on `/queue/templates/` (see `TemplatesAdmin`), and `addons` view-only because its
 levers belong to `soc addon` — though its health and last report, which no CLI
 command shows, are read here (see `AddonsAdmin`).
 
@@ -1081,17 +1081,18 @@ class TemplatesAdmin(admin.ModelAdmin):
     A template is the text of an outreach message written once for a campaign,
     with `{{field}}` placeholders. It is STORAGE ONLY (`social.models
     .Templates`): nothing renders a draft from it, nothing fills a
-    placeholder, and nothing approves it — so this pane has no approve button
-    and, on the `DraftsAdmin` and `AddonsAdmin` precedent, no add, change or
-    delete either. `soc template` is the one writer (it creates and revises
-    as `draft` or `waiting` and puts a revised `approved` template back to
-    `waiting`), and a generic change form would write none of those rules.
-    "One text, one approval" is unchanged: the queue's approve still moves
-    exactly one `drafts` row.
+    placeholder. A human approves a template's TEXT on `/queue/templates/`
+    (`queue.approve_template`, one guarded UPDATE), not here — so this pane
+    has no approve button and, on the `DraftsAdmin` and `AddonsAdmin`
+    precedent, no add, change or delete either. `soc template` is the one
+    writer of the text (it creates and revises as `draft` or `waiting` and
+    puts a revised `approved` template back to `waiting`), and a generic
+    change form would write none of those rules. Approving a template creates
+    no draft: the queue's approve still moves exactly one `drafts` row.
 
     The changelist is the operator's scan: which campaign, which template,
-    for which network and kind, in which review state and — when a later
-    slice makes one approvable — since when. `campaign` renders the related
+    for which network and kind, in which review state and, once it is
+    approved, since when. `campaign` renders the related
     row's own label, so it is loaded with the template (`list_select_related`)
     instead of costing one query per row. The body is on the detail page.
     """

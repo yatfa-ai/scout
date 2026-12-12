@@ -871,10 +871,11 @@ const commands = {
   // soc template --campaign <id|name> --name <n> --network <n> --kind <k> (--body "..." | --body-file f) [--status draft|waiting]
   //
   // Store a template, or revise one: upsert on (campaign, name), templates_campaign_name_uniq.
-  // STORAGE ONLY. A template is not approvable and nothing creates a draft from it: no command and
-  // no page moves a template to `approved`, this command substitutes no `{{field}}` (the read-only
-  // preview is `soc template render`, below), and `drafts` -- whose rows are approved one text at
-  // a time -- is not touched by this command.
+  // A template's text is approved by a human on the web page /queue/templates/ -- never by a
+  // command (approval stays human-in-the-queue only) -- and nothing creates a draft from a
+  // template: this command substitutes no `{{field}}` (the read-only preview is
+  // `soc template render`, below), and `drafts` -- whose rows are approved one text at a time --
+  // is not touched by this command.
   //
   // Refusals, in this order, and every one before the first query except the campaign lookup:
   //   * a missing flag, an unknown --network or --kind, an unbalanced or malformed `{{...}}` in
@@ -886,7 +887,7 @@ const commands = {
   // A refusal writes nothing.
   //
   // Without --status a NEW template is `waiting`, and a REVISED one keeps its status -- except
-  // that revising an `approved` template (a state no command reaches today) puts it back to
+  // that revising an `approved` template (a state only the web page /queue/templates/ sets) puts it back to
   // `waiting` and clears approved_at, the `soc revise` rule: new text is not the text that was
   // approved. network, kind and body are replaced by every call; only the campaign and name are
   // the key. The command prints the template's row without the body (`soc templates` shortens it,
@@ -1253,7 +1254,7 @@ const commands = {
   addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."] [--daily-cap <n>|none] [--min-gap-min <n>|none]   register an add-on, pause/resume it or set its limits; --enabled false records the reason, --enabled true clears it; omitting a flag leaves that field unchanged, "none" clears a limit (no limit of that kind)
   campaigns                     the campaign list: id, name, purpose, status, the per-campaign limits, created_at
   campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none]   create a campaign or change its purpose, status or limits; a new campaign is active and unlimited; omitting a flag leaves that field unchanged, "none" clears a limit, an unknown --status is a usage refusal
-  templates [--campaign <id|name>]   the template list: id, campaign, name, network, kind, status, approved_at, the body shortened, created_at (a template is not approvable and nothing creates a draft from it)
+  templates [--campaign <id|name>]   the template list: id, campaign, name, network, kind, status, approved_at, the body shortened, created_at (a human approves a template's text on /queue/templates/; nothing creates a draft from it)
   template --campaign <id|name> --name <n> --network <n> --kind <k> --body|--body-file <text> [--status draft|waiting]   store a template or revise it by (campaign, name); a {{field}} placeholder is checked for syntax and never filled in by this command; --status draft|waiting only, and revising an approved template puts it back to waiting
   template render --campaign <id|name> --name <n> (--person <id> [--person <id> ...] | --all)   read-only preview, writes nothing: fills the stored template's {{field}} placeholders from each person's attributes and prints one {person, complete, text, missing} per person (text is null unless complete; an unknown person id is error "no such person"); exit 3 if any entry is incomplete or unknown
   pace [--network <network>] [--addon <name>] [--campaign <id>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network; --campaign: that campaign's own sent_24h, last_sent_at and mins_since_last, counting every send of its drafts whoever reported it, null/0 for a campaign that never sent; a non-integer id or a combination with --addon or --network is exit 2, an unknown campaign exit 3)

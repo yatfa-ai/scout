@@ -270,21 +270,21 @@ ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS daily_cap   int CHECK (daily_cap 
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS min_gap_min int CHECK (min_gap_min >= 0);
 
 -- Templates: a place to STORE the text of an outreach message that is written once for a
--- campaign and meant for many targets. Storage only. Nothing reads this table to build a draft,
--- nothing substitutes a placeholder, and nothing approves a template: `drafts` is still the only
--- table whose rows are approved, one text at a time, by the web queue's single-row update
--- (web-django/social/queue.py#approve) -- "one text, one approval" is untouched.
+-- campaign and meant for many targets. Nothing reads this table to build a draft and nothing
+-- substitutes a placeholder. A human approves a template's TEXT, once, on the web page
+-- /queue/templates/ (web-django/social/queue.py#approve_template, one guarded single-row update);
+-- that creates no draft and sends nothing, so `drafts` is still the only table whose rows are
+-- approved, one text at a time, to be sent (web-django/social/queue.py#approve).
 --
 -- `network` and `kind` take exactly the vocabularies `drafts` takes, so a template is a draft
 -- text that has not been addressed to anyone yet. `body` may carry placeholders spelled
 -- `{{field}}`, `field` matching [a-z][a-z0-9_]*; only that SYNTAX is defined here (and checked
 -- by `soc template` before it writes), nothing is ever filled in.
 --
--- `status` is the template's own review state and has the three values the future approval
--- seam needs, but only the first two are reachable today: `soc template` creates a template as
--- `draft` or `waiting`, and no command and no page sets `approved` -- the column and
--- `approved_at` exist so that a later slice does not have to alter this table. Revising the body
--- of a template that is somehow `approved` puts it back to `waiting` and clears `approved_at`,
+-- `status` is the template's own review state: `soc template` creates a template as `draft` or
+-- `waiting`, and only the web page /queue/templates/ sets `approved` (waiting -> approved, and
+-- back again on "Withdraw approval"; a `draft` is not approvable). Revising the body of an
+-- `approved` template with `soc template` puts it back to `waiting` and clears `approved_at`,
 -- the rule `soc revise` applies to a draft.
 --
 -- A template belongs to ONE campaign (`campaign_id` is NOT NULL, a plain foreign key like

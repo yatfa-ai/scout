@@ -4,8 +4,8 @@
 // What it is for. A message that is written once for forty targets had nowhere to live: Scout had
 // no template record at all, so forty targets cost forty drafts and forty approvals. This slice
 // files ONLY the storage seam. A template is a stored text with `{{field}}` placeholders, a
-// network, a kind and a review status; nothing approves it, nothing renders a draft from it and
-// nothing substitutes a placeholder, and "one text, one approval" — the web queue's approve
+// network, a kind and a review status; no `soc` command approves it (a human does, on the web page
+// /queue/templates/), nothing renders a draft from it and nothing substitutes a placeholder, and "one text, one approval" — the web queue's approve
 // updates exactly one `drafts` row — is untouched. The assertions below are about ROWS and EXIT
 // CODES, never about stdout prose, except where the prose is the contract (the refusal that names
 // the offending token).

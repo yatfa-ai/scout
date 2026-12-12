@@ -60,7 +60,7 @@ from django.views.decorators.http import require_POST
 
 from . import queue
 from .links import web_href
-from .models import Drafts, Interactions
+from .models import Drafts, Interactions, Templates
 
 # The query string's whole vocabulary. `?needs=me` is the only recognised
 # value of `needs`, and anything else — a mistyped `?needs=mine`, an unknown
@@ -517,3 +517,59 @@ def edit(request):
 @staff_member_required
 def skip(request):
     return _apply(request, queue.skip, request.POST.get('reason', ''))
+
+
+# --- templates --------------------------------------------------------------
+#
+# A template is the text of a message written once for a campaign. Approving it
+# approves THAT TEXT, once: it creates no draft and sends nothing, and
+# `soc template` revising an approved template returns it to `waiting`. The
+# page is its own route rather than a section of `queue_page`, whose statement
+# counts `tests/test_queue_filter.py` and `tests/test_queue_prior_contact.py`
+# pin. The write routes mirror the draft ones: `require_POST` outside the auth
+# gate, an int id guard, `queue.NO_CHANGE` on a refusal.
+
+
+@staff_member_required
+def templates_page(request):
+    """`GET /queue/templates/`: every `waiting` and `approved` template, by id.
+
+    `select_related('campaign')` because each card renders the campaign's own
+    label, so without the join the statement count grows with the page
+    (`tests/test_queue_templates.py` measures 3 templates against 30). A
+    `draft` template is not listed: it is not yet offered for approval.
+    """
+    templates = list(
+        Templates.objects.select_related('campaign')
+        .filter(status__in=queue.OPEN_STATUSES)
+        .order_by('id')
+    )
+    return render(
+        request,
+        'social/queue_templates.html',
+        {
+            'templates': templates,
+            'waiting_count': sum(1 for template in templates if template.status == 'waiting'),
+            'approved_count': sum(1 for template in templates if template.status == 'approved'),
+        },
+    )
+
+
+def _apply_template(request, transition):
+    template_id = _draft_id(request)
+    row = None if template_id is None else transition(template_id)
+    if row is None:
+        messages.error(request, queue.NO_CHANGE)
+    return redirect(reverse('queue_templates'))
+
+
+@require_POST
+@staff_member_required
+def approve_template(request):
+    return _apply_template(request, queue.approve_template)
+
+
+@require_POST
+@staff_member_required
+def unapprove_template(request):
+    return _apply_template(request, queue.unapprove_template)
