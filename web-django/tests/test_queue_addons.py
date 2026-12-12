@@ -795,6 +795,10 @@ print(json.dumps({'status': response.status_code, 'rows': rows}))
 
 interaction_serial = 0
 
+# Statements `/queue/addons/` issues for the operator: session, user, the registry query
+# and the two unattributed counts. Was 3 before the unattributed line, so the line adds two.
+PAGE_STATEMENTS = 5
+
 
 def _figure_ts_text(stamp):
     """What the card prints for a database instant: UTC, `Y-m-d H:i`."""
@@ -972,6 +976,137 @@ class FigureParityTest(FigureTestCase):
             'positive control: the 25-hour-old send is outside the window and no other report entered it',
         )
         self.assertTrue(self.tags(cards['beta'])[2].startswith('sent in last 24h: 1 of 9'))
+
+
+ADMIN_GET = HTTP_PRELUDE + """
+admin_user, _ = User.objects.get_or_create(
+    username='queue-addons-tests-admin',
+    defaults={'is_staff': True, 'is_active': True, 'is_superuser': True},
+)
+client = Client()
+client.force_login(admin_user)
+response = client.get(os.environ['PROBE_URL'])
+print(json.dumps({'status': response.status_code, 'html': response.content.decode('utf-8')}))
+"""
+
+
+class UnattributedLineTest(FigureTestCase):
+    """The one line about reports filed with no `--addon`: they enter no card's figure."""
+
+    def line(self, html):
+        found = re.search(r'<p class="unattributed"[^>]*>(.*?)</p>', html, re.S)
+        return None if found is None else html_lib.unescape(re.sub(r'<[^>]+>', '', found.group(1))).strip()
+
+    def test_it_counts_unattributed_sends_in_24h_and_leaves_the_attributed_card_alone(self):
+        self.send('alpha', '2 hours')
+        self.send(None, '1 hour')
+        self.send(None, '23 hours')
+        self.send(None, '25 hours')  # outside the window: not counted
+        out = self.render()
+        line = self.line(out['html'])
+        self.assertIsNotNone(line)
+        self.assertTrue(
+            line.startswith('Reported with no add-on named in the last 24 hours: 2 sent, 0 failed.'), line
+        )
+        self.assertIn("These count against no add-on's daily cap or minimum gap.", line)
+        self.assertTrue(
+            self.tags(self.cards(out['html'])['alpha'])[2].startswith('sent in last 24h: 1 of 5'),
+            'the attributed card still reads its own send, and none of the unattributed ones',
+        )
+
+    def test_a_send_whose_interaction_names_an_add_on_is_not_counted(self):
+        self.send('beta', '1 hour')
+        self.send('alpha', '1 hour')
+        self.assertIsNone(self.line(self.render()['html']))
+
+    def test_a_draft_less_out_row_is_not_counted(self):
+        self.interaction('out', None, draft_id=None)  # an import: no draft, no sent_at
+        self.assertIsNone(self.line(self.render()['html']))
+
+    def test_a_reply_with_no_add_on_is_not_counted(self):
+        self.interaction('in', None, ts='2026-12-12 09:00')
+        self.assertIsNone(self.line(self.render()['html']))
+
+    def test_it_counts_failed_drafts_with_no_fail_addon_in_the_window_only(self):
+        self.fail(None, 'timeout', '2 hours')  # counts
+        self.fail('alpha', 'timeout', '2 hours')  # attributed: not counted
+        self.fail(None, 'timeout', '30 hours')  # outside the window: not counted
+        line = self.line(self.render()['html'])
+        self.assertIsNotNone(line)
+        self.assertIn('0 sent, 1 failed.', line)
+
+    def test_nothing_unattributed_leaves_no_line(self):
+        self.send('alpha', '1 hour')
+        self.fail('alpha', 'x', '1 hour')
+        html = self.render()['html']
+        self.assertIsNone(self.line(html))
+        self.assertNotIn('Reported with no add-on named', html)
+
+    def test_the_line_renders_beside_the_empty_registry_sentence(self):
+        database.sql('delete from addons')
+        self.send(None, '1 hour')
+        html = self.render()['html']
+        self.assertEqual(self.cards(html), {})
+        self.assertIn('No add-on is registered.', html)
+        self.assertIn('1 sent, 0 failed.', self.line(html))
+
+    def test_the_sent_figure_links_to_the_null_addon_out_rows_and_says_the_list_is_all_time(self):
+        self.send(None, '1 hour')
+        self.send('alpha', '1 hour')
+        self.send(None, '40 hours')  # outside 24h, but the linked list is all-time
+        html = self.render()['html']
+        found = re.search(r'<p class="unattributed".*?<a href="([^"]*)">1 sent</a>', html, re.S)
+        self.assertTrue(found, 'the sent figure is the link')
+        href = html_lib.unescape(found.group(1))
+        self.assertEqual(
+            href, '/admin/social/interactions/?addon__isnull=True&direction__exact=out'
+        )
+        self.assertIn('all-time', html_lib.unescape(self.line(html)))
+        changelist = self.probe(ADMIN_GET, PROBE_URL=href)
+        self.assertEqual(changelist['status'], 200)
+        shown = set(re.findall(rf'{FIGURE_PREFIX}\d{{4}}', changelist['html']))
+        expected = {
+            row['id']
+            for row in database.sql(
+                "select id from interactions where id like %s and addon is null and direction = 'out'",
+                (FIGURE_PREFIX + '%',),
+            )
+        }
+        self.assertEqual(len(expected), 2)
+        self.assertTrue(expected <= shown, (expected, shown))
+        attributed = {
+            row['id']
+            for row in database.sql(
+                "select id from interactions where id like %s and addon is not null",
+                (FIGURE_PREFIX + '%',),
+            )
+        }
+        self.assertFalse(attributed & shown, 'the filter must exclude the attributed row')
+
+    def test_the_line_is_plain_text_with_no_health_colour(self):
+        self.send(None, '1 hour')
+        found = re.search(r'<p class="unattributed"[^>]*>', self.render()['html'])
+        self.assertTrue(found)
+        self.assertNotIn('style=', found.group(0))
+        self.assertNotRegex(found.group(0), r'class="unattributed [^"]+"')
+
+    def test_the_statement_count_is_constant_and_the_line_costs_exactly_two_statements(self):
+        quiet = self.render()['statements']
+        self.send(None, '10 minutes')
+        self.fail(None, 'x', '10 minutes')
+        few = self.render()['statements']
+        self.assertEqual(few, quiet, 'the two counts run whether or not anything is unattributed')
+        for index in range(30):
+            database.sql(
+                "insert into addons (name, daily_cap, min_gap_min) values (%s, %s, 60)",
+                (f'bulk-{index:02d}', index),
+            )
+            self.send(None, f'{index + 1} minutes')
+        many = self.render()
+        self.assertEqual(len(self.cards(many['html'])), 34)
+        self.assertEqual(many['statements'], few)
+        # Session, user, the registry query, and the two unattributed counts.
+        self.assertEqual(few, PAGE_STATEMENTS)
 
 
 class HandoutNowLineTest(FigureTestCase):

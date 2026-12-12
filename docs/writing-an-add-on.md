@@ -74,7 +74,9 @@ no send-log row. A flag given without its value (`--addon` as the last token) is
 Only the token after a flag that takes a value is read as that value whatever it looks like, so a
 reason that begins with `--` is still a reason. Read exit 2 as a malformed call: fix the spelling and
 do not retry it in a loop — and the first time you run anything, read your own rows back
-(`select addon, count(*) from ledger group by addon`) to confirm the attribution landed.
+(`select addon, count(*) from ledger group by addon`) to confirm the attribution landed. A send or
+failure reported without `--addon` is also stated, for the last 24 hours, in one line above the
+cards on `/queue/addons/`.
 
 **Check the contract version first.** `node bin/soc.mjs contract` prints the version of the add-on
 contract this Scout speaks (`contract_version`, an integer) with the commands, the hand-out keys and
