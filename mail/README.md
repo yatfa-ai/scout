@@ -1,6 +1,6 @@
 # scout_mail
 
-Slices 1 to 5 of the email channel. Python standard library only (smtplib, imaplib, email,
+Slices 1 to 7 of the email channel. Python standard library only (smtplib, imaplib, email,
 mimetypes, socketserver for the tests); needs Python 3.10 or newer. The Django app in `web-django/` never
 imports it, and nothing here touches the database.
 
@@ -30,8 +30,7 @@ address itself, an empty recipient list and a missing attachment are refused.
 `SCOUT_SMTP_PASSWORD` from the environment and from an optional git-ignored env file
 (`SCOUT_ENV_FILE`, default `./.env`); the environment wins. `none` is refused unless the host is
 loopback. `scout_mail.deliver(message, config)` sends `message.as_bytes()` and returns the
-mapping of refused recipients. It is a library function only: there is deliberately no command
-that sends, because sending must go through approved text and policy checks that do not exist yet.
+mapping of refused recipients. The only command that reaches it is the send pass (next section).
 The password never appears in an exception message. Messages are built on a 7-bit policy, so a
 non-ASCII body is transfer-encoded and goes out valid on a server that does not advertise
 `8BITMIME`.
@@ -60,7 +59,8 @@ header-less or garbage input is `unrelated`). Rules, first match wins:
 Classification is header-only. Which of our threads a message belongs to is decided by
 `match_thread` (next section). A reply without threading headers lands as `unrelated`, so
 `unrelated` means "no signal in this message's headers", not "proven not ours". Fetching mail is
-the section after next; suppression is the "Suppression" section below, and there is no CLI here.
+the section after next; suppression is the "Suppression" section below, and the only other CLI
+is `send` ("Send pass").
 
 ## Thread matching
 
@@ -105,8 +105,49 @@ whole message is refused; no recipient is silently dropped.
 same To/Cc addresses it would send to; with the default `suppressed=()` behaviour is unchanged.
 
 Persistence is the caller's job: this package keeps no suppression list, the set must be rebuilt
-or stored by the caller (storing it is a later slice, once the ledger has an address column), and
-no command sends.
+or stored by the caller (storing it is a later slice, once the ledger has an address column). The
+`send` command reads a set from a file (`--suppress-file`, one address per line).
+
+## Send pass
+
+```sh
+PYTHONPATH=mail python3 -m scout_mail send batch.json                       # dry run (default); "-" reads stdin
+PYTHONPATH=mail python3 -m scout_mail send batch.json --send --limit 3 --min-gap-seconds 600 \
+    --suppress-file suppressed.txt
+```
+
+`scout_mail.run_send_pass(items, config=None, *, send=False, suppressed=(), limit=None,
+min_gap_seconds=0, deliver_fn=deliver, sleep=time.sleep)` composes `build_message`, the suppression
+check and `deliver` over a batch and returns a list of results, one per item in order. An item is
+`{"id": str|int, "approved": true, "spec": <build_message spec>}`: `id` is required and unique in
+the batch, and `approved` must be the literal JSON `true`. Missing, `"true"` and `1` are refused and
+nothing is built or sent.
+
+**Dry run is the default.** Without `send=True` / `--send` no socket is opened and the SMTP settings
+are never loaded; items are built and checked against the suppression set. With `--send` the SMTP
+settings are required (`ConfigError`, exit 3, before any item is touched).
+
+Result `{id, status, message_id, detail}`, `status` one of:
+
+- `refused`: not approved, a bad or duplicate id (every occurrence of a duplicated id is refused), a
+  spec `build_message` refuses, or a suppressed recipient. `detail` names addresses only.
+- `dry_run`: built and checked, nothing sent.
+- `sent`: accepted by the server; `detail` lists recipients the server refused while taking the rest.
+- `failed`: `DeliveryError` (password already scrubbed). The first failure stops the pass.
+- `deferred`: not attempted, because the pass was over `limit` or an earlier send failed.
+
+Every item is vetted before the first send, so a refused item is `refused` wherever it sits and never
+aborts the others. `limit` bounds the real sends in a pass (a dry run applies it too, so its report
+predicts the real pass); `min_gap_seconds` sleeps between consecutive real sends. Both are the
+caller's numbers: the pass knows no campaign rules. The campaign cap, minimum gap and day rules stay
+in `soc approved` (`bin/soc.mjs`), so pass the balance it reports as `--limit`.
+
+The CLI prints the result list as JSON on stdout. Exit 0 when no item failed (refused and deferred
+items do not count), 1 when any item failed, 2 for a usage error, 3 for a refused batch (unreadable
+file, not a JSON list, bad suppress file) or missing SMTP settings.
+
+Not here: reading addresses from the ledger, recording sends or replies in it, calling `append_sent`
+for you, ramp and working-hours rules, and a `sync` command.
 
 ## Inbound fetch
 
@@ -146,7 +187,7 @@ modules on purpose.
 
 **When to call it is the caller's choice.** Some providers file SMTP-sent mail in
 Sent themselves, and an `APPEND` there would create a duplicate; others do not. Nothing in this package
-calls `append_sent` for you, and there is no command that sends or appends.
+calls `append_sent` for you, and there is no command that appends.
 
 Failures raise `FetchError` with the password (and its quoted and base64 forms) scrubbed, among them a
 refused login and a folder that does not exist (the server's text is in the message; the folder is

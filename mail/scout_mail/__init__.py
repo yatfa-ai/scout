@@ -1,10 +1,9 @@
-"""scout_mail: build, dry-run render and deliver email for Scout (stdlib only).
+"""scout_mail: build, dry-run render, deliver and send-pass email for Scout (stdlib only).
 
-Slices 1 to 6 of the email channel. This package builds an RFC 5322 message from a
+Slices 1 to 7 of the email channel. This package builds an RFC 5322 message from a
 plain spec (`message.build_message`), renders it without touching the network
 (`render.render`, `python3 -m scout_mail render`) and holds an SMTP transport
-(`transport.load_config`, `transport.deliver`) that is a library function only:
-there is deliberately no command that sends. `inbound.classify` reads raw message bytes and says
+(`transport.load_config`, `transport.deliver`). `inbound.classify` reads raw message bytes and says
 whether they are a reply, an automatic reply, a delivery failure or unrelated (no network, no
 database). `imap.fetch_new` is a read-only IMAP fetch (`imap.load_imap_config`, a UID
 cursor held by the caller, EXAMINE and BODY.PEEK only) that returns the raw bytes `classify` reads.
@@ -15,6 +14,9 @@ caller supplies `SentRecord`s; Message-ID headers first, then an unambiguous add
 `suppress.suppressed_from` folds permanent bounces into a set of addresses and
 `suppress.check_recipients` (also `deliver(..., suppressed=...)`) refuses a message addressed to one
 (pure; the caller holds the set).
+`sendpass.run_send_pass` (`python3 -m scout_mail send`) composes build, suppression and `deliver`
+over a batch of approved items: a dry run unless `send=True` / `--send`, with a per-pass limit, a gap
+between sends and a per-item report.
 
 The Django app in `web-django/` never imports this package.
 """
@@ -23,6 +25,7 @@ from .imap import FetchError, FetchResult, ImapConfig, fetch_new, load_imap_conf
 from .inbound import Inbound, classify
 from .message import MessageError, build_message
 from .render import render
+from .sendpass import run_send_pass
 from .sent import append_sent
 from .suppress import SuppressedRecipient, check_recipients, suppressed_from
 from .threads import SentRecord, ThreadMatch, match_thread
@@ -50,5 +53,6 @@ __all__ = [
     'load_imap_config',
     'match_thread',
     'render',
+    'run_send_pass',
     'suppressed_from',
 ]
