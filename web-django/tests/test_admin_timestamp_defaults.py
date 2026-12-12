@@ -99,10 +99,10 @@ ADD_FORM_FIELDS = {
     'Leads': ['person', 'stage', 'source_url', 'pain', 'next_step'],
     # The campaigns add form is where a campaign comes into existence, and
     # `id` is a `bigserial` the database fills, so neither the key nor the
-    # stamp is the operator's to type. The two sending limits are the
+    # stamp is the operator's to type. The sending limits (and the ramp) are the
     # operator's, though: they are nullable (blank stores NULL) and follow
     # `status` in declaration order.
-    'Campaigns': ['name', 'purpose', 'status', 'daily_cap', 'min_gap_min'],
+    'Campaigns': ['name', 'purpose', 'status', 'daily_cap', 'min_gap_min', 'ramp_days'],
 }
 ADD_FORM_REQUIRED = {
     'People': ['id', 'name', 'network', 'status'],

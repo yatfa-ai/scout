@@ -55,10 +55,12 @@ const ADDON_PACE_SQL = `
 // A campaign that has never sent has NO row here. commands.approved reads that as `coalesce(
 // sent_24h, 0)` and a skipped gap; commands.pace turns it into `sent_24h: 0` with null for the
 // other two. `last_sent_at` is not read by the hand-out (it selects its keys explicitly) and rides
-// along for the report.
+// along for the report. `first_sent_at` is read ONLY by the hand-out (the campaign's ramp clock:
+// `campaigns.ramp_days` counts 24-hour steps from it) and `commands.pace` does not print it.
 const CAMPAIGN_PACE_SQL = `select campaign_id,
          count(*) filter (where sent_at > now() - interval '24 hours')::int as sent_24h,
          max(sent_at) as last_sent_at,
+         min(sent_at) as first_sent_at,
          floor(extract(epoch from (now() - max(sent_at))) / 60)::int as mins_since_last
     from drafts
    where status = 'sent' and campaign_id is not null
@@ -696,6 +698,12 @@ const commands = {
     //   * `partition by` is load-bearing. Without it the row numbers run across EVERY campaign in
     //     one global order, so one campaign's approved drafts consume another campaign's balance.
     //     The interleaved example in test/soc-campaign-limits.test.mjs is what catches it.
+    //   * THE RAMP: `campaigns.ramp_days` lowers the cap in the first days of a campaign's life. The
+    //     cap in the trim is `effective_cap`, not `daily_cap`: ceil(daily_cap * least(ramp_day,
+    //     ramp_days) / ramp_days), where ramp_day is the number of whole 24-hour steps since the
+    //     campaign's first send, plus one (a campaign that never sent is on day 1). 30 over 5 days
+    //     is 6, 12, 18, 24, 30. `sent_24h` is still subtracted from it, a NULL ramp_days leaves
+    //     the cap exactly as it was, and a NULL daily_cap is still no limit.
     //   * a campaign-less draft is never limited: `c.daily_cap` and `c.min_gap_min` are both NULL
     //     through the left join, so both conditions hold and the row is handed out as before.
     //
@@ -705,11 +713,23 @@ const commands = {
     out(await q(`select ${HANDOUT_KEYS.map(k => 'r.' + k).join(', ')}
                    from (select ${HANDOUT_KEYS.map(k => 'd.' + k).join(', ')},
                                 d.approved_at, c.daily_cap, c.min_gap_min, p.sent_24h, p.mins_since_last,
+                                -- THE RAMP (campaigns.ramp_days; NULL = no ramp, and a ramp does nothing
+                                -- while daily_cap is NULL, because NULL stays NULL through the arithmetic).
+                                -- ramp_day counts 24-hour steps of the DB clock from the campaign's first
+                                -- send; a never-sent campaign (no row in p) is on day 1. effective_cap =
+                                -- ceil(daily_cap * least(ramp_day, ramp_days) / ramp_days), in bigint integer
+                                -- arithmetic: (a * b + n - 1) / n. daily_cap = 0 stays 0.
+                                case when c.ramp_days is null then c.daily_cap
+                                     else (c.daily_cap::bigint
+                                           * least(greatest(1, coalesce(floor(extract(epoch from (now() - p.first_sent_at)) / 86400)::int + 1, 1)),
+                                                   c.ramp_days)
+                                           + c.ramp_days - 1) / c.ramp_days
+                                end as effective_cap,
                                 row_number() over (partition by d.campaign_id order by d.approved_at, d.id) as rn
                            from drafts d left join campaigns c on c.id = d.campaign_id
                            left join (${CAMPAIGN_PACE_SQL}) p on p.campaign_id = d.campaign_id
                           where d.status = 'approved' and (c.id is null or c.status = 'active')) r
-                  where (r.daily_cap is null or r.rn <= r.daily_cap - coalesce(r.sent_24h, 0))
+                  where (r.daily_cap is null or r.rn <= r.effective_cap - coalesce(r.sent_24h, 0))
                     and (r.min_gap_min is null or r.mins_since_last is null or r.mins_since_last >= r.min_gap_min)
                   order by r.approved_at`));
   },
@@ -791,11 +811,11 @@ const commands = {
   // nobody could list or create from here, so filing a draft under a campaign meant reading an id
   // out of the database by hand.
   async campaigns() {
-    out(await q(`select id, name, purpose, status, daily_cap, min_gap_min, created_at
+    out(await q(`select id, name, purpose, status, daily_cap, min_gap_min, ramp_days, created_at
                    from campaigns order by id`));
   },
 
-  // soc campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none]
+  // soc campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none] [--ramp-days <n>|none]
   //
   // Create a campaign, or change what an existing one carries. Upsert on campaigns_name_uniq
   // (schema.sql), modelled line for line on commands.addon: the name is the key the operator
@@ -818,7 +838,11 @@ const commands = {
   // line on stderr naming the value and the three it may be, and NOTHING written (the upsert is
   // one statement, so a refusal before it cannot half-write).
   //
-  // The command prints the campaign's row — the same seven keys `soc campaigns` prints — so the
+  // `--ramp-days <n>|none` is the campaign's ramp (schema.sql, `campaigns.ramp_days`): the cap
+  // reaches `--daily-cap` over n 24-hour steps from the campaign's first send. It uses the same
+  // omitted / none / n answers, except that 0 is refused (exit 2): a ramp has at least one day.
+  //
+  // The command prints the campaign's row — the same eight keys `soc campaigns` prints — so the
   // operator reads the id they will pass to `soc add --campaign` off the creating call itself.
   // `id` is a bigserial, which node-postgres hands back as a JSON string, the way `id` is on
   // `soc approved`'s rows and `campaign_id` on a draft.
@@ -834,25 +858,37 @@ const commands = {
     }
     const cap = limitFlag('daily-cap');
     const gap = limitFlag('min-gap-min');
+    // `--ramp-days`: unlike the two limits above, 0 is NOT a measured zero -- a ramp of zero days
+    // has no meaning (the column's CHECK is `>= 1`), so it is a usage refusal here (exit 2) rather
+    // than a raw constraint error at exit 1. `none` clears the ramp, omitted leaves it alone.
+    const ramp = limitFlag('ramp-days');
+    if (ramp === 0) {
+      console.error('--ramp-days "0": expected a whole number of days, 1 or more, or none');
+      process.exit(2);
+    }
     const capGiven = cap !== undefined;
     const gapGiven = gap !== undefined;
+    const rampGiven = ramp !== undefined;
     // Each limit travels as a PAIR of parameters — a "was it given" boolean and the value — for
     // the reason commands.addon states: `coalesce` cannot tell "clear this limit" from "do not
     // touch it", both of which arrive as NULL. `status` needs no pair: a campaign is always in
     // exactly one of its three states, so NULL there means "leave it alone" and `coalesce` is the
     // whole of it.
     const row = await one(
-      `insert into campaigns (name, purpose, status, daily_cap, min_gap_min)
+      `insert into campaigns (name, purpose, status, daily_cap, min_gap_min, ramp_days)
        values ($1, $2, coalesce($3::text, 'active'),
                case when $4::boolean then $5::int end,
-               case when $6::boolean then $7::int end)
+               case when $6::boolean then $7::int end,
+               case when $8::boolean then $9::int end)
        on conflict (name) do update set
          purpose     = coalesce($2, campaigns.purpose),
          status      = coalesce($3::text, campaigns.status),
          daily_cap   = case when $4::boolean then $5::int else campaigns.daily_cap end,
-         min_gap_min = case when $6::boolean then $7::int else campaigns.min_gap_min end
-       returning id, name, purpose, status, daily_cap, min_gap_min, created_at`,
-      [name, flag('purpose'), status, capGiven, capGiven ? cap : null, gapGiven, gapGiven ? gap : null]);
+         min_gap_min = case when $6::boolean then $7::int else campaigns.min_gap_min end,
+         ramp_days   = case when $8::boolean then $9::int else campaigns.ramp_days end
+       returning id, name, purpose, status, daily_cap, min_gap_min, ramp_days, created_at`,
+      [name, flag('purpose'), status, capGiven, capGiven ? cap : null, gapGiven, gapGiven ? gap : null,
+       rampGiven, rampGiven ? ramp : null]);
     out(row);
   },
 
@@ -1262,7 +1298,7 @@ const commands = {
   addons                        the add-on registry: name, enabled, note, the per-add-on limits, and why a paused one is paused
   addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."] [--daily-cap <n>|none] [--min-gap-min <n>|none]   register an add-on, pause/resume it or set its limits; --enabled false records the reason, --enabled true clears it; omitting a flag leaves that field unchanged, "none" clears a limit (no limit of that kind)
   campaigns                     the campaign list: id, name, purpose, status, the per-campaign limits, created_at
-  campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none]   create a campaign or change its purpose, status or limits; a new campaign is active and unlimited; omitting a flag leaves that field unchanged, "none" clears a limit, an unknown --status is a usage refusal
+  campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none] [--ramp-days <n>|none]   create a campaign or change its purpose, status or limits; a new campaign is active and unlimited; omitting a flag leaves that field unchanged, "none" clears a limit or the ramp, --ramp-days 0 and an unknown --status are usage refusals
   templates [--campaign <id|name>]   the template list: id, campaign, name, network, kind, status, approved_at, the body shortened, created_at (a human approves a template's text on /queue/templates/; nothing creates a draft from it)
   template --campaign <id|name> --name <n> --network <n> --kind <k> --body|--body-file <text> [--status draft|waiting]   store a template or revise it by (campaign, name); a {{field}} placeholder is checked for syntax and never filled in by this command; --status draft|waiting only, and revising an approved template puts it back to waiting
   template render --campaign <id|name> --name <n> (--person <id> [--person <id> ...] | --all)   read-only preview, writes nothing: fills the stored template's {{field}} placeholders from each person's attributes and prints one {person, complete, text, missing} per person (text is null unless complete; an unknown person id is error "no such person"); exit 3 if any entry is incomplete or unknown
