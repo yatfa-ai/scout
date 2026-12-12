@@ -6,7 +6,9 @@ prints a report (slice 8).
 """
 
 import json
+import os
 import sys
+import tempfile
 
 from .imap import FetchError, load_imap_config
 from .message import MessageError, build_message
@@ -20,10 +22,14 @@ USAGE = (
     '  Builds the message from the JSON spec ("-" reads stdin) and prints it with\n'
     '  attachment bodies elided. It opens no network connection and sends nothing.\n'
     '       python3 -m scout_mail send <batch.json|-> [--send] [--limit N]\n'
-    '                  [--min-gap-seconds S] [--suppress-file PATH]\n'
+    '                  [--min-gap-seconds S] [--suppress-file PATH] [--sent-out PATH]\n'
     '  Runs a send pass over a JSON list of {"id", "approved": true, "spec"} items and prints the\n'
     '  per-item results as JSON. Without --send it is a dry run: no connection, no SMTP settings.\n'
-    '  Exit: 0 no item failed, 1 an item failed, 2 usage, 3 refused batch or config.\n'
+    '  An item may carry "thread" (default: its id). --sent-out PATH records each real send as a\n'
+    '  {"thread", "message_id", "to"} entry in the JSON list at PATH (created if missing, an existing\n'
+    '  file must be such a list, else exit 3 and nothing is sent), rewritten after each send; feed it\n'
+    '  to sync --sent. In a dry run it is accepted and nothing is written. One writer at a time.\n'
+    '  Exit: 0 no item failed, 1 an item failed, 2 usage, 3 refused batch, config or --sent-out file.\n'
     '       python3 -m scout_mail sync --sent FILE|- [--after-uid N] [--uidvalidity V] [--limit N]\n'
     '                  [--suppress-file PATH]\n'
     '  Reads the mailbox read-only (SCOUT_IMAP_* settings; no SMTP settings) and prints a JSON report:\n'
@@ -37,19 +43,21 @@ USAGE = (
 
 def _parse_send_args(args):
     """Return (options, None) or (None, error text). Values must be non-negative numbers."""
-    options = {'source': None, 'send': False, 'limit': None, 'min_gap_seconds': 0, 'suppress_file': None}
+    options = {'source': None, 'send': False, 'limit': None, 'min_gap_seconds': 0, 'suppress_file': None, 'sent_out': None}
     position = 0
     while position < len(args):
         arg = args[position]
         if arg == '--send':
             options['send'] = True
-        elif arg in ('--limit', '--min-gap-seconds', '--suppress-file'):
+        elif arg in ('--limit', '--min-gap-seconds', '--suppress-file', '--sent-out'):
             position += 1
             if position >= len(args):
                 return None, '%s needs a value' % arg
             value = args[position]
             if arg == '--suppress-file':
                 options['suppress_file'] = value
+            elif arg == '--sent-out':
+                options['sent_out'] = value
             else:
                 try:
                     number = int(value) if arg == '--limit' else float(value)
@@ -151,6 +159,59 @@ def _sync(args, stdin, stdout, stderr):
     return 0
 
 
+def _write_json_atomically(path, data):
+    """Replace `path` with `data` as JSON: temp file in the same directory, then os.replace."""
+    directory = os.path.dirname(os.path.abspath(path))
+    handle, temp = tempfile.mkstemp(prefix='.sent-out-', suffix='.tmp', dir=directory)
+    try:
+        with os.fdopen(handle, 'w', encoding='utf-8') as out:
+            json.dump(data, out, indent=2, ensure_ascii=False)
+            out.write('\n')
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _open_sent_out(path):
+    """Load (or create) the sent-out list at `path` and return it. Raises OSError or ValueError.
+
+    An existing file must parse with `parse_sent`; the file is rewritten as it stands, which also
+    proves the directory is writable before anything is sent.
+    """
+    entries = []
+    if os.path.exists(path):
+        try:
+            with open(path, encoding='utf-8') as handle:
+                entries = json.loads(handle.read())
+            parse_sent(entries)
+        except ValueError as error:
+            raise ValueError('--sent-out file %s is not a valid sent list: %s' % (path, error))
+    _write_json_atomically(path, entries)
+    return entries
+
+
+def _sent_recorder(path, entries, stderr):
+    """An `on_sent` callback that merges a record into `entries` and rewrites `path` each time."""
+
+    def record(entry):
+        if any(isinstance(known, dict) and known.get('message_id') == entry['message_id'] for known in entries):
+            return
+        entries.append(entry)
+        try:
+            _write_json_atomically(path, entries)
+        except OSError:
+            stderr.write('scout_mail send: this sent message was NOT recorded: %s\n' % json.dumps(entry))
+            raise
+
+    return record
+
+
 def _send(args, stdin, stdout, stderr):
     options, problem = _parse_send_args(args)
     if problem:
@@ -173,6 +234,9 @@ def _send(args, stdin, stdout, stderr):
                     line.strip() for line in handle if line.strip() and not line.lstrip().startswith('#')
                 ]
         config = load_config() if options['send'] else None
+        on_sent = None
+        if options['sent_out'] and options['send']:
+            on_sent = _sent_recorder(options['sent_out'], _open_sent_out(options['sent_out']), stderr)
         results = run_send_pass(
             items,
             config,
@@ -180,6 +244,7 @@ def _send(args, stdin, stdout, stderr):
             suppressed=suppressed,
             limit=options['limit'],
             min_gap_seconds=options['min_gap_seconds'],
+            on_sent=on_sent,
         )
     except (OSError, ValueError, ConfigError) as error:
         # json.JSONDecodeError is a ValueError; ConfigError is a ValueError too.

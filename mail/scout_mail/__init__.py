@@ -1,6 +1,6 @@
 """scout_mail: build, dry-run render, deliver and send-pass email for Scout (stdlib only).
 
-Slices 1 to 8 of the email channel. This package builds an RFC 5322 message from a
+Slices 1 to 9 of the email channel. This package builds an RFC 5322 message from a
 plain spec (`message.build_message`), renders it without touching the network
 (`render.render`, `python3 -m scout_mail render`) and holds an SMTP transport
 (`transport.load_config`, `transport.deliver`). `inbound.classify` reads raw message bytes and says
@@ -16,7 +16,8 @@ caller supplies `SentRecord`s; Message-ID headers first, then an unambiguous add
 (pure; the caller holds the set).
 `sendpass.run_send_pass` (`python3 -m scout_mail send`) composes build, suppression and `deliver`
 over a batch of approved items: a dry run unless `send=True` / `--send`, with a per-pass limit, a gap
-between sends and a per-item report.
+between sends and a per-item report; its `on_sent` callback (CLI: `send --sent-out FILE`) hands
+the caller one `{thread, message_id, to}` record per real send, the list `sync --sent` reads.
 `syncpass.run_sync_pass` (`python3 -m scout_mail sync`) composes `fetch_new`, `classify`,
 `match_thread` and `suppressed_from` into one read-only pass and returns a report dict (messages with
 their thread, the new UID cursor, newly suppressed addresses); the caller keeps the sent list, the

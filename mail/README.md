@@ -146,8 +146,31 @@ The CLI prints the result list as JSON on stdout. Exit 0 when no item failed (re
 items do not count), 1 when any item failed, 2 for a usage error, 3 for a refused batch (unreadable
 file, not a JSON list, bad suppress file) or missing SMTP settings.
 
-Not here: reading addresses from the ledger, recording sends or replies in it, calling `append_sent`
-for you, and ramp and working-hours rules.
+**Recording sends for `sync`.** An item may carry `"thread"` (a non-empty string or an integer, not a
+boolean; default: the item's `id`), the caller's thread key; a bad one refuses the item. `run_send_pass(...,
+on_sent=callback)` calls `callback({"thread", "message_id", "to"})` as soon as a real send is accepted
+(before the next item and before the min-gap sleep), `to` being the To and Cc addresses. It is never
+called for a dry run, a refused, failed or deferred item, and the result list is unchanged. On the
+command line:
+
+```sh
+PYTHONPATH=mail python3 -m scout_mail send batch.json --send --sent-out sent.json
+PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json
+```
+
+`--sent-out PATH` keeps a JSON list of those records: an existing file must parse as one (the same
+rules as `sync --sent`, else exit 3 and nothing is sent), a missing file is created, an unwritable
+path is exit 3 before any send. After EACH real send the record is merged in (skipped when its
+message_id is already there) and the file is rewritten atomically (temp file plus `os.replace`), so a
+crash or a later failed item loses no record of a message that left. If that rewrite itself fails
+mid-pass, the record is printed on stderr and the pass stops with exit 3. The file is the whole
+history you feed to `sync --sent`; two passes into one file accumulate. In a dry run the option is
+accepted and nothing is written. Use one writer per file: concurrent send passes are last-write-wins.
+The package stores nothing else.
+
+Not here: reading addresses from the ledger, recording replies or a ledger copy of sends in a database
+(a later slice), calling `append_sent` for you, writing the suppress file, and ramp and working-hours
+rules.
 
 ## Inbound fetch
 
@@ -225,7 +248,8 @@ each message, and returns a plain report dict:
   FETCH`) and `UidValidityMismatch` is raised with the new value in `.uidvalidity`.
 
 The pass is read-only like `fetch_new` (`EXAMINE`, `BODY.PEEK[]`, no `STORE`, `EXPUNGE` or `APPEND`),
-never calls `append_sent`, and needs no SMTP settings. The CLI writes no cursor or suppress file: the
+never calls `append_sent`, and needs no SMTP settings. The `--sent` file is the one `send --sent-out`
+writes (see "Send pass"); its `thread` key is the caller's (the item's `thread`, default its `id`). The CLI writes no cursor or suppress file: the
 caller owns both. Exit 0 ok, 1 `FetchError` (password scrubbed), 2 usage, 3 refused (unreadable or
 badly shaped `--sent` or suppress file, UIDVALIDITY changed, missing `SCOUT_IMAP_*` settings).
 

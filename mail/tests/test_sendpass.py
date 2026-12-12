@@ -7,10 +7,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scout_mail import ConfigError, DeliveryError, SmtpConfig, SuppressedRecipient, run_send_pass
+from scout_mail import build_message, ConfigError, DeliveryError, SmtpConfig, SuppressedRecipient, parse_sent, run_send_pass
 from scout_mail.__main__ import main
 
+from .fake_imap import FakeImapServer
 from .fake_smtp import FakeSmtpServer
+from .test_inbound import crlf
 
 PASSWORD = 'pass-word-xyz-123'
 
@@ -243,6 +245,116 @@ class SendPassTest(unittest.TestCase):
         json.dumps(result)
 
 
+class OnSentTest(unittest.TestCase):
+    def run_recording(self, items, **kwargs):
+        records = []
+        with FakeSmtpServer() as server:
+            results = run_send_pass(items, config(server), send=True, on_sent=records.append, **kwargs)
+            ids = message_ids(server)
+        return results, records, ids
+
+    def test_a_sent_item_gives_a_record_with_the_results_message_id_and_the_thread_defaults_to_id(self):
+        results, records, ids = self.run_recording([item(7), item('b')])
+        self.assertEqual(
+            records,
+            [
+                {'thread': 7, 'message_id': results[0]['message_id'], 'to': ['r7@example.net']},
+                {'thread': 'b', 'message_id': results[1]['message_id'], 'to': ['rb@example.net']},
+            ],
+        )
+        self.assertEqual([r['message_id'] for r in records], ids)
+
+    def test_an_explicit_thread_is_honoured_string_or_integer(self):
+        _, records, _ = self.run_recording([item(1, thread='campaign-a'), item(2, thread=42)])
+        self.assertEqual([r['thread'] for r in records], ['campaign-a', 42])
+
+    def test_to_lists_every_recipient_and_includes_cc_when_the_message_has_one(self):
+        multi = {'id': 2, 'approved': True, 'spec': spec(to=['a@example.net', 'B <b@example.net>'])}
+        _, more, _ = self.run_recording([multi])
+        self.assertEqual(more[0]['to'], ['a@example.net', 'b@example.net'])
+        # build_message has no Cc key today; the record reads the built message's To and Cc.
+        real = build_message(spec(to='a@example.net'))
+        real['Cc'] = 'c@example.net'
+        calls = []
+        with mock.patch('scout_mail.sendpass.build_message', return_value=real):
+            run_send_pass([item(3)], object(), send=True, deliver_fn=lambda *a, **k: {}, on_sent=calls.append)
+        self.assertEqual(calls[0]['to'], ['a@example.net', 'c@example.net'])
+
+    def test_a_bad_thread_refuses_the_item_naming_the_key_not_the_content(self):
+        for bad in (True, '', None, 1.5, ['x'], {'a': 1}):
+            with self.subTest(thread=repr(bad)):
+                calls = []
+                results = run_send_pass([item(1, thread=bad)], on_sent=calls.append)
+                self.assertEqual(statuses(results), ['refused'])
+                self.assertIn('thread', results[0]['detail'])
+                self.assertEqual(calls, [])
+        (result,) = run_send_pass([item(1, thread=['secret-thread-name'])])
+        self.assertNotIn('secret-thread-name', result['detail'])
+
+    def test_a_dry_run_adds_no_record(self):
+        calls = []
+        run_send_pass([item(1), item(2)], on_sent=calls.append)
+        self.assertEqual(calls, [])
+
+    def test_refused_failed_and_deferred_items_add_no_record(self):
+        with FakeSmtpServer(credentials=('scout', 'right')) as server:
+            cfg = config(server, user='scout', password=PASSWORD)
+            calls = []
+            results = run_send_pass(
+                [item(1, approved='true'), item(2, to='blocked@example.net'), item(3), item(4)],
+                cfg,
+                send=True,
+                suppressed=['blocked@example.net'],
+                on_sent=calls.append,
+            )
+        self.assertEqual(statuses(results), ['refused', 'refused', 'failed', 'deferred'])
+        self.assertEqual(calls, [])
+
+    def test_a_deferred_item_over_the_limit_adds_no_record(self):
+        results, records, _ = self.run_recording([item(1), item(2), item(3)], limit=1)
+        self.assertEqual(statuses(results), ['sent', 'deferred', 'deferred'])
+        self.assertEqual([r['thread'] for r in records], [1])
+
+    def test_on_sent_is_called_before_the_gap_sleep_and_the_next_delivery(self):
+        events = []
+
+        def deliver_fn(message, cfg, suppressed=()):
+            events.append('deliver %s' % message['To'])
+            return {}
+
+        run_send_pass(
+            [item(1), item(2), item(3)],
+            object(),
+            send=True,
+            min_gap_seconds=5,
+            deliver_fn=deliver_fn,
+            sleep=lambda seconds: events.append('sleep'),
+            on_sent=lambda record: events.append('record %s' % record['thread']),
+        )
+        self.assertEqual(
+            events,
+            [
+                'deliver r1@example.net', 'record 1', 'sleep',
+                'deliver r2@example.net', 'record 2', 'sleep',
+                'deliver r3@example.net', 'record 3',
+            ],
+        )
+
+    def test_the_result_keys_are_unchanged_when_on_sent_is_given(self):
+        results, _, _ = self.run_recording([item(1)])
+        self.assertEqual(sorted(results[0]), ['detail', 'id', 'message_id', 'status'])
+
+    def test_an_on_sent_error_propagates_and_stops_the_pass(self):
+        deliver_fn = mock.Mock(return_value={})
+
+        def boom(record):
+            raise OSError('disk full')
+
+        with self.assertRaises(OSError):
+            run_send_pass([item(1), item(2)], object(), send=True, deliver_fn=deliver_fn, on_sent=boom)
+        self.assertEqual(deliver_fn.call_count, 1)
+
+
 def _no_network(*args, **kwargs):
     raise AssertionError('the dry run opened a socket')
 
@@ -351,6 +463,158 @@ class SendCliTest(unittest.TestCase):
                 code, out, err = self.run_cli(argv, stdin='[]', environ={})
                 self.assertEqual((code, out), (2, ''))
                 self.assertIn('usage:', err)
+
+    def env_for(self, server):
+        return {'SCOUT_SMTP_HOST': '127.0.0.1', 'SCOUT_SMTP_PORT': str(server.port), 'SCOUT_SMTP_SECURITY': 'none'}
+
+    def read_json(self, path):
+        with open(path, encoding='utf-8') as handle:
+            return json.load(handle)
+
+    def test_sent_out_records_each_real_send_in_a_file_parse_sent_accepts(self):
+        out_path = os.path.join(self.dir.name, 'sent.json')
+        batch = json.dumps([item(1, thread='t-one'), item(2)])
+        with FakeSmtpServer() as server:
+            code, out, err = self.run_cli(
+                ['send', '-', '--send', '--sent-out', out_path], stdin=batch, environ=self.env_for(server)
+            )
+            ids = message_ids(server)
+        self.assertEqual((code, err), (0, ''))
+        results = json.loads(out)
+        records = self.read_json(out_path)
+        self.assertEqual([r['message_id'] for r in records], [r['message_id'] for r in results])
+        self.assertEqual([r['message_id'] for r in records], ids)
+        self.assertEqual([r['thread'] for r in records], ['t-one', 2])
+        self.assertEqual([r.thread for r in parse_sent(records)], ['t-one', 2])
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ['sent.json'])
+
+    def test_two_passes_accumulate_and_a_repeated_message_id_is_not_duplicated(self):
+        out_path = os.path.join(self.dir.name, 'sent.json')
+        with FakeSmtpServer() as server:
+            env = self.env_for(server)
+            self.run_cli(['send', '-', '--send', '--sent-out', out_path], stdin=json.dumps([item(1)]), environ=env)
+            self.run_cli(['send', '-', '--send', '--sent-out', out_path], stdin=json.dumps([item(2)]), environ=env)
+        records = self.read_json(out_path)
+        self.assertEqual([r['thread'] for r in records], [1, 2])
+        # The same message_id again (a retried record) is skipped, not appended.
+        from scout_mail.__main__ import _sent_recorder
+
+        record = _sent_recorder(out_path, list(records), io.StringIO())
+        record(dict(records[0]))
+        self.assertEqual(self.read_json(out_path), records)
+
+    def test_a_dry_run_accepts_the_option_and_writes_nothing(self):
+        out_path = os.path.join(self.dir.name, 'sent.json')
+        code, _, err = self.run_cli(['send', '-', '--sent-out', out_path], stdin=json.dumps([item(1)]), environ={})
+        self.assertEqual((code, err), (0, ''))
+        self.assertFalse(os.path.exists(out_path))
+        existing = self.path('existing.json', 'not json at all')
+        code, _, _ = self.run_cli(['send', '-', '--sent-out', existing], stdin=json.dumps([item(1)]), environ={})
+        self.assertEqual(code, 0)
+        with open(existing, encoding='utf-8') as handle:
+            self.assertEqual(handle.read(), 'not json at all')
+
+    def test_a_malformed_existing_file_exits_three_and_the_server_sees_nothing(self):
+        for text in ('{nope', '{"thread": 1}', json.dumps([{'thread': 'a'}])):
+            with self.subTest(text=text):
+                path = self.path('bad.json', text)
+                with FakeSmtpServer() as server:
+                    code, out, err = self.run_cli(
+                        ['send', '-', '--send', '--sent-out', path], stdin=json.dumps([item(1)]), environ=self.env_for(server)
+                    )
+                    count, sessions = received(server), len(server.sessions)
+                self.assertEqual((code, out, count, sessions), (3, '', 0, 0))
+                self.assertIn('--sent-out', err)
+                with open(path, encoding='utf-8') as handle:
+                    self.assertEqual(handle.read(), text)
+
+    def test_an_unwritable_path_exits_three_before_any_send(self):
+        path = os.path.join(self.dir.name, 'no-such-dir', 'sent.json')
+        with FakeSmtpServer() as server:
+            code, out, _ = self.run_cli(
+                ['send', '-', '--send', '--sent-out', path], stdin=json.dumps([item(1)]), environ=self.env_for(server)
+            )
+            sessions = len(server.sessions)
+        self.assertEqual((code, out, sessions), (3, '', 0))
+
+    def test_the_file_is_updated_after_each_send_so_a_later_failure_loses_nothing(self):
+        out_path = os.path.join(self.dir.name, 'sent.json')
+        snapshots = []
+
+        def deliver_fn(message, cfg, suppressed=()):
+            snapshots.append(self.read_json(out_path))
+            if len(snapshots) == 3:
+                raise DeliveryError('server went away')
+            return {}
+
+        real_pass = run_send_pass
+        with mock.patch(
+            'scout_mail.__main__.run_send_pass', lambda *a, **k: real_pass(*a, deliver_fn=deliver_fn, **k)
+        ):
+            code, out, _ = self.run_cli(
+                ['send', '-', '--send', '--sent-out', out_path],
+                stdin=json.dumps([item(1), item(2), item(3)]),
+                environ={'SCOUT_SMTP_HOST': '127.0.0.1', 'SCOUT_SMTP_SECURITY': 'none'},
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(statuses(json.loads(out)), ['sent', 'sent', 'failed'])
+        self.assertEqual([len(s) for s in snapshots], [0, 1, 2])
+        self.assertEqual([r['thread'] for r in self.read_json(out_path)], [1, 2])
+
+    def test_a_failed_rewrite_prints_the_unsaved_record_and_exits_three(self):
+        out_path = os.path.join(self.dir.name, 'sent.json')
+        real = os.replace
+        calls = []
+
+        def flaky(src, dst):
+            calls.append(src)
+            if len(calls) > 1:
+                raise OSError('disk full')
+            return real(src, dst)
+
+        with FakeSmtpServer() as server, mock.patch('scout_mail.__main__.os.replace', flaky):
+            code, out, err = self.run_cli(
+                ['send', '-', '--send', '--sent-out', out_path], stdin=json.dumps([item(1)]), environ=self.env_for(server)
+            )
+        self.assertEqual((code, out), (3, ''))
+        self.assertIn('NOT recorded', err)
+        self.assertIn('"thread": 1', err)
+        self.assertEqual(self.read_json(out_path), [])
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ['sent.json'])
+
+    def test_sent_out_needs_a_value(self):
+        code, out, err = self.run_cli(['send', '-', '--sent-out'], stdin='[]', environ={})
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('usage:', err)
+
+    def test_round_trip_a_reply_to_a_sent_out_message_is_matched_by_sync(self):
+        out_path = os.path.join(self.dir.name, 'sent.json')
+        with FakeSmtpServer() as server:
+            self.run_cli(
+                ['send', '-', '--send', '--sent-out', out_path],
+                stdin=json.dumps([item(1, thread='lead-9'), item(2)]),
+                environ=self.env_for(server),
+            )
+        records = self.read_json(out_path)
+        parse_sent(records)
+        reply = crlf(
+            'From: R1 <r1@example.net>\nTo: scout@example.org\nSubject: Re: Hello\n'
+            'Message-ID: <reply-1@example.net>\nIn-Reply-To: %s\n\nYes please.\n' % records[0]['message_id']
+        )
+        empty_env = self.path('empty.env', '')
+        env = {
+            'SCOUT_ENV_FILE': empty_env,
+            'SCOUT_IMAP_HOST': '127.0.0.1',
+            'SCOUT_IMAP_SECURITY': 'none',
+            'SCOUT_IMAP_USER': 'scout',
+            'SCOUT_IMAP_PASSWORD': 'secret',
+        }
+        with FakeImapServer(messages={1: reply}) as imap:
+            env['SCOUT_IMAP_PORT'] = str(imap.port)
+            code, out, err = self.run_cli(['sync', '--sent', out_path], environ=env)
+        self.assertEqual((code, err), (0, ''))
+        (message,) = json.loads(out)['messages']
+        self.assertEqual((message['kind'], message['thread'], message['how']), ('reply', 'lead-9', 'in_reply_to'))
 
 
 if __name__ == '__main__':

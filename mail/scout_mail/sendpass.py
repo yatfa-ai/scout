@@ -6,10 +6,12 @@ RUN unless `send=True`: without it no socket is opened and `config` is not neede
 
 Item contract (a dict, normally loaded from JSON):
 
-    {"id": str | int, "approved": true, "spec": <build_message spec>}
+    {"id": str | int, "approved": true, "spec": <build_message spec>, "thread": str | int}
 
 `id` is required, a non-empty string or an integer (not a boolean), and unique in the batch.
 `approved` must be the literal JSON `true`: missing, "true" and 1 are refused and nothing is built.
+`thread` is optional, the caller's thread key for `on_sent` (same scalar rule as `id`; default: the
+item's `id`). A bad `thread` refuses the item; the detail names the key, never its content.
 
 Each result is `{id, status, message_id, detail}`:
 
@@ -27,12 +29,19 @@ campaign pace; this module knows no campaign rules). A dry run applies the same 
 report predicts the real pass. `min_gap_seconds` sleeps between consecutive real sends through the
 injectable `sleep`. The first `DeliveryError` stops the pass and defers every later vetted item.
 Suppression is `check_recipients` (the dry-run and pre-send check) and `deliver(suppressed=)`.
+
+`on_sent(record)` is an optional callback, called as soon as `deliver_fn` returns for a sent item
+(before the next item is touched and before the min-gap sleep) with `{"thread", "message_id",
+"to"}`, `to` being the To and Cc addresses (`suppress.recipient_addresses`). That is the record
+`python3 -m scout_mail sync --sent` reads. It is never called for a dry run, a refused, failed or
+deferred item. The result list is unchanged. If `on_sent` raises, the exception propagates and the
+pass stops: the message already left, so the caller must treat that as "sent, not recorded".
 """
 
 import time
 
 from .message import MessageError, build_message
-from .suppress import SuppressedRecipient, check_recipients
+from .suppress import SuppressedRecipient, check_recipients, recipient_addresses
 from .transport import ConfigError, DeliveryError, deliver
 
 STATUSES = ('refused', 'dry_run', 'sent', 'failed', 'deferred')
@@ -52,24 +61,29 @@ def _scalar_id(value):
 
 
 def _vet(item, suppressed):
-    """Return (id, message, None) for a sendable item, or (id, None, refusal detail)."""
+    """Return (id, message, None, thread) for a sendable item, or (id, None, refusal detail, None)."""
     if not isinstance(item, dict):
-        return None, None, 'the item must be a JSON object'
+        return None, None, 'the item must be a JSON object', None
     item_id = _scalar_id(item.get('id'))
     if item_id is None:
-        return None, None, 'the item needs an id that is a non-empty string or an integer'
+        return None, None, 'the item needs an id that is a non-empty string or an integer', None
     if item.get('approved') is not True:
-        return item_id, None, 'not approved: approved must be the literal true'
+        return item_id, None, 'not approved: approved must be the literal true', None
+    thread = item_id
+    if 'thread' in item:
+        thread = _scalar_id(item['thread'])
+        if thread is None:
+            return item_id, None, 'thread must be a non-empty string or an integer', None
     if 'spec' not in item:
-        return item_id, None, 'the item needs a spec'
+        return item_id, None, 'the item needs a spec', None
     try:
         message = build_message(item['spec'])
         check_recipients(message, suppressed)
     except SuppressedRecipient as error:
-        return item_id, None, str(error)
+        return item_id, None, str(error), None
     except MessageError as error:
-        return item_id, None, 'message refused: %s' % error
-    return item_id, message, None
+        return item_id, None, 'message refused: %s' % error, None
+    return item_id, message, None, thread
 
 
 def _refused_detail(refused):
@@ -88,6 +102,7 @@ def run_send_pass(
     min_gap_seconds=0,
     deliver_fn=deliver,
     sleep=time.sleep,
+    on_sent=None,
 ):
     """Run one pass over `items` and return a list of result dicts, one per item, in order.
 
@@ -111,15 +126,15 @@ def run_send_pass(
 
     vetted = []
     for item in items:
-        item_id, message, refusal = _vet(item, suppressed)
+        item_id, message, refusal, thread = _vet(item, suppressed)
         if item_id is not None and counts.get(item_id, 0) > 1:
             message, refusal = None, 'duplicate id in the batch'
-        vetted.append((item_id, message, refusal))
+        vetted.append((item_id, message, refusal, thread))
 
     results = []
     attempts = 0
     stopped = False
-    for item_id, message, refusal in vetted:
+    for item_id, message, refusal, thread in vetted:
         if refusal is not None:
             results.append(_result(item_id, 'refused', detail=refusal))
             continue
@@ -146,4 +161,6 @@ def run_send_pass(
             results.append(_result(item_id, 'failed', message_id, str(error)))
         else:
             results.append(_result(item_id, 'sent', message_id, _refused_detail(refused)))
+            if on_sent is not None:
+                on_sent({'thread': thread, 'message_id': message_id, 'to': recipient_addresses(message)})
     return results
