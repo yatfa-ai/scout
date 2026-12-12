@@ -115,6 +115,7 @@ CAMPAIGNS_LISTING = {
         'draft_count',
         'awaiting_decision_count',
         'sent_count',
+        'skipped_count',
         'people_contacted',
         'people_replied',
         'people_needing_reply',
@@ -137,7 +138,7 @@ ACTION_CHECKBOX = 1
 # `get_actions` — so a drafts row is one cell narrower.
 DRAFTS_LIST_DISPLAY = [
     'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at', 'sent_at',
-    'last_failure',
+    'last_failure', 'rejection_reason',
 ]
 DRAFTS_ACTION_CHECKBOX = 0
 
@@ -365,11 +366,27 @@ out = {}
 for row in ROW.findall(table):
     name = re.search(r'<td class="field-name">(.*?)</td>', row, re.S)
     links = {}
-    for column in ('people_contacted', 'people_replied', 'people_needing_reply'):
+    for column in ('skipped_count', 'people_contacted', 'people_replied', 'people_needing_reply'):
         cell = re.search(r'<td class="field-%s">(.*?)</td>' % column, row, re.S)
         links[column] = [entities.unescape(h) for h in re.findall(r'href="([^"]*)"', cell.group(1))]
     out[text_of(name.group(1))] = links
 print(json.dumps(out, ensure_ascii=False))
+"""
+
+# The header and sort field of the slice-26 columns, read off the admin objects.
+READ_SKIPPED_COLUMNS = """
+import json
+import django
+django.setup()
+from django.contrib import admin
+from social.models import Campaigns, Drafts
+
+campaigns = admin.site._registry[Campaigns].skipped_count
+drafts = admin.site._registry[Drafts].rejection_reason
+print(json.dumps({
+    'campaigns': [campaigns.short_description, campaigns.admin_order_field],
+    'drafts': [drafts.short_description, drafts.admin_order_field],
+}))
 """
 
 # The People sidebar's `campaign` section, read off the rendered page: each
@@ -1153,6 +1170,161 @@ class CampaignSendingColumnsTest(CampaignChangelistTestCase):
     def _remove_campaigns(self, campaign_ids):
         database.sql('delete from drafts where campaign_id = any(%s)', (campaign_ids,))
         database.sql('delete from campaigns where id = any(%s)', (campaign_ids,))
+
+
+class CampaignSkippedFigureTest(CampaignChangelistTestCase):
+    """Slice 26: how many drafts a campaign declined, and why, from the two lists.
+
+    A campaign holds drafts the approver declined (`status = 'skipped'`, the
+    free-text reason in `skip_reason`), and before this the pane could not
+    say how many and the Drafts list could not say why. Each example seeds a
+    campaign around the distinction the cell must draw — a waiting or sent
+    draft is not a skipped one, a skipped draft of ANOTHER campaign is not
+    this one's — and reads the cell and the href, never the page text.
+    Expected hrefs are written out literally, not built with the helper under
+    test.
+
+    Seeded per example and removed afterwards, so the pane and drafts examples
+    above keep reading the two-campaign fixture they assert on whole.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.campaign_ids = []
+        self.addCleanup(self._remove_campaigns)
+
+    def _remove_campaigns(self):
+        database.sql('delete from drafts where campaign_id = any(%s)', (self.campaign_ids,))
+        database.sql('delete from campaigns where id = any(%s)', (self.campaign_ids,))
+
+    def campaign(self, name):
+        campaign_id = database.sql(
+            'insert into campaigns (name) values (%s) returning id', (name,)
+        )[0]['id']
+        self.campaign_ids.append(campaign_id)
+        return campaign_id
+
+    def draft(self, campaign_id, status, reason=None):
+        return database.sql(
+            """insert into drafts (network, kind, status, campaign_id, body, skip_reason)
+               values ('linkedin', 'comment', %s, %s, %s, %s) returning id""",
+            (status, campaign_id, f'a {status} draft', reason),
+        )[0]['id']
+
+    def row_of(self, name):
+        return next(row for row in self.campaign_rows() if self.campaign_cell(row, 'name') == name)
+
+    def href_of(self, name):
+        return self.probe(FIGURE_LINKS)[name]['skipped_count']
+
+    def test_a_campaign_with_two_skipped_one_sent_and_one_waiting_reads_two(self):
+        mine = self.campaign('Skip Mine')
+        for status in ('skipped', 'skipped', 'sent', 'waiting'):
+            self.draft(mine, status)
+        self.assertEqual(self.campaign_cell(self.row_of('Skip Mine'), 'skipped_count'), '2')
+
+    def test_waiting_approved_and_sent_drafts_are_not_skipped(self):
+        # Drops the status filter from the Count and this reads 4, not 1.
+        mine = self.campaign('Skip Status')
+        for status in ('draft', 'waiting', 'approved', 'sent'):
+            self.draft(mine, status)
+        self.draft(mine, 'skipped')
+        self.assertEqual(self.campaign_cell(self.row_of('Skip Status'), 'skipped_count'), '1')
+
+    def test_a_skipped_draft_in_another_campaign_is_not_counted(self):
+        mine, other = self.campaign('Skip Own'), self.campaign('Skip Other')
+        self.draft(mine, 'skipped')
+        self.draft(other, 'skipped')
+        self.draft(other, 'skipped')
+        self.assertEqual(self.campaign_cell(self.row_of('Skip Own'), 'skipped_count'), '1')
+        self.assertEqual(self.campaign_cell(self.row_of('Skip Other'), 'skipped_count'), '2')
+
+    def test_a_skipped_draft_stays_counted_in_the_drafts_figure(self):
+        mine = self.campaign('Skip Total')
+        self.draft(mine, 'skipped')
+        self.draft(mine, 'waiting')
+        row = self.row_of('Skip Total')
+        self.assertEqual(self.campaign_cell(row, 'draft_count'), '2')
+        self.assertEqual(self.campaign_cell(row, 'skipped_count'), '1')
+
+    def test_the_figure_links_to_the_drafts_list_and_the_list_has_that_many_rows(self):
+        mine, other = self.campaign('Skip Link'), self.campaign('Skip Link Other')
+        skipped = [self.draft(mine, 'skipped', 'not a fit'), self.draft(mine, 'skipped')]
+        self.draft(mine, 'sent')
+        self.draft(mine, 'waiting')
+        self.draft(other, 'skipped')
+        self.assertEqual(
+            self.href_of('Skip Link'),
+            [f'/admin/social/drafts/?campaign__id__exact={mine}&status__exact=skipped'],
+        )
+        rows = self.draft_rows(f'?campaign__id__exact={mine}&status__exact=skipped')
+        self.assertEqual(
+            sorted(self.draft_cell(row, 'id') for row in rows),
+            sorted(str(draft_id) for draft_id in skipped),
+            'the list the figure opens is exactly the skipped drafts of this campaign',
+        )
+        self.assertEqual(
+            len(rows), int(self.campaign_cell(self.row_of("Skip Link"), "skipped_count"))
+        )
+
+    def test_zero_skipped_renders_a_plain_zero_not_a_link(self):
+        mine = self.campaign('Skip None')
+        self.draft(mine, 'sent')
+        self.assertEqual(self.campaign_cell(self.row_of('Skip None'), 'skipped_count'), '0')
+        self.assertEqual(self.href_of('Skip None'), [])
+        empty = self.campaign('Skip No Drafts')
+        self.assertEqual(self.campaign_cell(self.row_of('Skip No Drafts'), 'skipped_count'), '0')
+        self.assertEqual(self.href_of('Skip No Drafts'), [])
+
+    def test_the_skipped_column_is_an_english_header_that_sorts_by_its_own_annotation(self):
+        header = self.probe(SORT_EVERY_COLUMN)['headers']['skipped_count']
+        self.assertEqual(header['label'].lower(), 'skipped')
+        self.assertTrue(header['sortable'])
+        self.assertEqual(header['status'], 200)
+        admin_meta = self.probe(READ_SKIPPED_COLUMNS)
+        self.assertEqual(admin_meta['campaigns'], ['skipped', 'skipped_total'])
+
+    def test_the_drafts_list_shows_the_skip_reason_truncated_and_null_as_the_empty_marker(self):
+        mine = self.campaign('Skip Reasons')
+        long_reason = 'too far from our ICP ' * 10
+        short = self.draft(mine, 'skipped', 'wrong   person\nfor this')
+        long = self.draft(mine, 'skipped', long_reason)
+        bare = self.draft(mine, 'skipped')
+        cells = {
+            self.draft_cell(row, 'id'): self.draft_cell(row, 'rejection_reason')
+            for row in self.draft_rows(f'?campaign__id__exact={mine}')
+        }
+        self.assertEqual(cells[str(short)], 'wrong person for this')
+        self.assertEqual(cells[str(long)], ' '.join(long_reason.split())[:90].rstrip() + '…')
+        self.assertEqual(cells[str(bare)], '-', 'NULL is "nothing stored", the empty marker')
+
+    def test_the_reason_column_is_an_english_header_that_sorts_by_skip_reason(self):
+        self.assertEqual(
+            self.probe(READ_SKIPPED_COLUMNS)['drafts'], ['rejection reason', 'skip_reason']
+        )
+
+    def test_searching_the_drafts_list_by_a_word_in_the_skip_reason_finds_it(self):
+        mine = self.campaign('Skip Search')
+        hit = self.draft(mine, 'skipped', 'competitor employee, zzquokka')
+        self.draft(mine, 'skipped', 'something else entirely')
+        self.draft(mine, 'waiting')
+        rows = self.draft_rows('?q=zzquokka')
+        self.assertEqual([self.draft_cell(row, 'id') for row in rows], [str(hit)])
+
+    def test_the_changelist_costs_the_same_statements_at_one_and_at_many_campaigns(self):
+        first = self.campaign('Skip Volume 0')
+        self.draft(first, 'skipped', 'r')
+        one = self.probe(QUERY_COUNT)
+        self.assertEqual(one['status'], 200)
+        for index in range(1, 9):
+            campaign_id = self.campaign(f'Skip Volume {index}')
+            self.draft(campaign_id, 'skipped', 'r')
+            self.draft(campaign_id, 'sent')
+        many = self.probe(QUERY_COUNT)
+        self.assertEqual(many['status'], 200)
+        self.assertGreater(many['rows'], one['rows'])
+        self.assertEqual(many['queries'], one['queries'], 'no query per campaign for skipped')
+        self.assertEqual(many['queries'], 5)
 
 
 class ReplySeedingTestCase(CampaignChangelistTestCase):

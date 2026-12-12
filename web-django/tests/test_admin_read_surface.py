@@ -129,7 +129,7 @@ LIST_DISPLAY = {
     # belongs on a view-only admin.
     'Drafts': [
         'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at',
-        'sent_at', 'last_failure',
+        'sent_at', 'last_failure', 'rejection_reason',
     ],
 }
 
@@ -170,7 +170,7 @@ NEW_COLUMNS = {
     },
     'Ledger': {'url_link': 'url'},
     # The last send attempt that did not go out, sorted by when it failed.
-    'Drafts': {'last_failure': 'failed_at'},
+    'Drafts': {'last_failure': 'failed_at', 'rejection_reason': 'skip_reason'},
 }
 
 MODEL_URLS = {
