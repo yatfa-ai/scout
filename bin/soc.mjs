@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeFlag, makeGuards } from '../lib/cli.mjs';
-import { placeholderProblem, renderTemplate } from '../lib/template.mjs';
+import { placeholderProblem, renderTemplate, TEMPLATE_NETWORKS, TEMPLATE_KINDS } from '../lib/template.mjs';
 
 // lib/db.mjs opens a connection pool at module load and throws without a DATABASE_URL, so it is
 // imported lazily, in the dispatch at the bottom, and only for a command that touches the database.
@@ -335,9 +335,7 @@ function attributeFlags() {
   return { set: { ...set }, unset };
 }
 
-// The template vocabularies are `drafts`' own (schema.sql): the same networks, the same six kinds.
-const TEMPLATE_NETWORKS = ['linkedin', 'x', 'reddit'];
-const TEMPLATE_KINDS = ['post', 'comment', 'reply', 'thread', 'connect', 'dm'];
+// The template vocabularies (TEMPLATE_NETWORKS, TEMPLATE_KINDS) live in lib/template.mjs, shared with bin/import.mjs.
 
 // A campaign named the way an operator says it: its id, or its name. Digits are tried as an id
 // first (compared as text, so an out-of-range number is a miss and not a bigint overflow), then as

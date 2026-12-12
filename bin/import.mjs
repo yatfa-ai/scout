@@ -1,9 +1,11 @@
 // Restore from JSONL backups (addons, people, campaigns, templates, drafts, interactions, questions, ledger, leads) written by `soc export`,
-// or load records an operator wrote themselves in the same shape (README: "Importing your own records").
+// or load records an operator wrote themselves in the same shape (README: "Importing your own records"):
+// people, campaigns, drafts and templates may all arrive without an id.
 // Reads SCOUT_DATA_DIR (default ./data) or --dir <path>. Safe to re-run: existing rows are kept.
 import fs from 'node:fs';
 import path from 'node:path';
 import { pool, q, close, dataDir } from '../lib/db.mjs';
+import { placeholderProblem, TEMPLATE_NETWORKS, TEMPLATE_KINDS } from '../lib/template.mjs';
 
 const i = process.argv.indexOf('--dir');
 const dir = i >= 0 ? process.argv[i + 1] : dataDir;
@@ -98,21 +100,60 @@ try {
   }
   await cli.query(`select setval(pg_get_serial_sequence('campaigns','id'), max(id)) from campaigns having max(id) is not null`);
 
-  // templates after campaigns: templates.campaign_id points at them. Ids are kept and the sequence
-  // moves past them, like the campaigns leg. Every column rides in this explicit list because `soc
-  // export` is `select *`: a column left out here is dropped on restore with exit 0 -- `status` and
-  // `approved_at` included, so a template restores in the review state the dump recorded and not
-  // silently back at the column default. `created_at` is the dump's own, not the column default.
-  // Templates have no operator-written shape (README: "Importing your own records" covers people,
-  // campaigns and drafts only), so a row without an id is refused rather than guessed at.
-  // `on conflict do nothing` (the id key and the (campaign, name) key alike) keeps the restore
-  // re-runnable and keeps a template already in this database exactly as the operator has it.
+  // templates after campaigns: templates.campaign_id points at them.
+  //
+  // A template WITH an id is a restore, byte for byte as before: ids are kept and the sequence moves
+  // past them, and every column rides in the explicit list because `soc export` is `select *` -- a
+  // column left out here is dropped on restore with exit 0, `status` and `approved_at` included, so a
+  // template restores in the review state the dump recorded and not silently back at the column
+  // default. `created_at` is the dump's own, not the column default.
+  //
+  // A template WITHOUT an id is one the operator wrote (README: "Importing your own records"). It
+  // names its campaign by NAME (`campaign`), resolved exactly as the drafts leg resolves it below
+  // (against the campaigns file, read first, or what is already in this database); `campaign_id`
+  // may ride beside it and must agree. It needs `campaign`, `name`, `network`, `kind` and `body`, and
+  // is checked BEFORE it is written -- network and kind against the vocabularies lib/template.mjs
+  // shares with `soc template`, the body with `placeholderProblem` -- so a bad row is a readable
+  // rollback naming the line and not a raw CHECK error. Its status is `waiting` unless it says
+  // `draft`; `approved` is refused, because the import is a bulk path and never manufactures an
+  // approval (the drafts leg's rule). It is inserted by (campaign, name) with `do nothing`: a re-run
+  // inserts 0, and a template the operator has since revised in the database is KEPT -- unlike
+  // `soc template`, which upserts. In both shapes `on conflict do nothing` (the id key and the
+  // (campaign, name) key alike) keeps the restore re-runnable and keeps a template already in this
+  // database exactly as the operator has it.
+  let skippedTemplates = 0;
   for (const { line, row: r } of readLines('templates')) {
-    if (r.id == null) throw new Error(`templates.jsonl line ${line}: a template needs its id (templates are restored from a \`soc export\` dump, not written by hand)`);
-    await cli.query(
-      `insert into templates (id,campaign_id,name,network,kind,body,status,approved_at,created_at)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict do nothing`,
-      [r.id, r.campaign_id, r.name, r.network, r.kind, r.body, r.status, r.approved_at ?? null, r.created_at]);
+    if (r.id != null) {
+      await cli.query(
+        `insert into templates (id,campaign_id,name,network,kind,body,status,approved_at,created_at)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict do nothing`,
+        [r.id, r.campaign_id, r.name, r.network, r.kind, r.body, r.status, r.approved_at ?? null, r.created_at]);
+      continue;
+    }
+    const where = `templates.jsonl line ${line}`;
+    for (const k of ['campaign', 'name', 'network', 'kind', 'body']) {
+      if (typeof r[k] !== 'string' || r[k] === '') throw new Error(`${where}: a template without an id needs a non-empty "${k}"`);
+    }
+    const found = (await cli.query(`select id from campaigns where name = $1`, [r.campaign])).rows[0];
+    if (!found) throw new Error(`${where}: campaign "${r.campaign}" is not in campaigns.jsonl and not in this database`);
+    if (r.campaign_id != null && String(r.campaign_id) !== String(found.id)) {
+      throw new Error(`${where}: campaign "${r.campaign}" is campaign ${found.id}, but campaign_id ${r.campaign_id} names another`);
+    }
+    if (!TEMPLATE_NETWORKS.includes(r.network)) throw new Error(`${where}: network "${r.network}": expected ${TEMPLATE_NETWORKS.join(', ')}`);
+    if (!TEMPLATE_KINDS.includes(r.kind)) throw new Error(`${where}: kind "${r.kind}": expected ${TEMPLATE_KINDS.join(', ')}`);
+    const bad = placeholderProblem(r.body);
+    if (bad !== null) {
+      throw new Error(`${where}: the body has a malformed placeholder "${bad}": a placeholder is {{field}} with field matching [a-z][a-z0-9_]*, and every {{ needs its }}`);
+    }
+    const status = r.status ?? 'waiting';
+    if (!['draft', 'waiting'].includes(status)) {
+      throw new Error(`${where}: a template without an id may only be "draft" or "waiting", not "${status}" -- approval is not something a bulk import manufactures`);
+    }
+    const inserted = await cli.query(
+      `insert into templates (campaign_id,name,network,kind,body,status,created_at)
+       values ($1,$2,$3,$4,$5,$6,coalesce($7::timestamptz,now())) on conflict (campaign_id, name) do nothing returning id`,
+      [found.id, r.name, r.network, r.kind, r.body, status, r.created_at ?? null]);
+    if (!inserted.rows.length) skippedTemplates++;
   }
   await cli.query(`select setval(pg_get_serial_sequence('templates','id'), max(id)) from templates having max(id) is not null`);
 
@@ -239,6 +280,10 @@ try {
   if (skippedDuplicates > 0) {
     console.log(`skipped ${skippedDuplicates} duplicate draft${skippedDuplicates === 1 ? '' : 's'} without an id `
       + `(same network, kind, target_person, body and campaign as a draft already in the database)`);
+  }
+  if (skippedTemplates > 0) {
+    console.log(`skipped ${skippedTemplates} template${skippedTemplates === 1 ? '' : 's'} without an id `
+      + `(a template of that name already exists in its campaign; the one in the database is kept)`);
   }
 } catch (e) {
   await cli.query('rollback');
