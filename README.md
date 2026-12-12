@@ -212,6 +212,7 @@ record rolls back everything and exits 1.
 |------|----------|-----------------------------------------------|
 | `people.jsonl` | `id`, `name`, `network` | `status` → `watching`; `attributes` → `{}` (a JSON object of string values, see *Templates*); `profile`, `headline`, `followers`, `segment`, `relevance`, `first_seen` → NULL |
 | `campaigns.jsonl` | `name` | `id` — carry it only for a dump's own campaign. Without it the campaign is keyed by its name, and a re-run keeps the one already in the database. `purpose`, `daily_cap`, `min_gap_min` → NULL; `status` → `active`; `created_at` → now |
+| `templates.jsonl` | `campaign` (the campaign **name**), `name`, `network`, `kind`, `body` | `id` — carry it only for a dump's own template. `status` → `waiting` (only `draft` or `waiting` without an `id`). `campaign_id` may ride beside `campaign` and must agree with it. `approved_at` → NULL; `created_at` → now |
 | `drafts.jsonl` | `network`, `kind`, `body` | `id` — see below. `campaign` — the campaign **name**, resolved to `campaign_id`: the campaigns file is read first, so the name may be one you import in the same run or one already in the database. `status` → `waiting`; `created_at` → now; every other column → NULL |
 
 A draft you write yourself has no `id`: it is inserted as a new row unless a draft with the same
@@ -225,17 +226,28 @@ timestamps exactly as written.
 An unknown `campaign` name, or a `campaign` and a `campaign_id` that disagree, rolls the whole
 import back with a message naming the line and the name — never a silently empty `campaign_id`.
 
+A template you write yourself has no `id` either, and names its campaign by `campaign` the same
+way (the campaigns file is read first). It is checked before it is written: `network` and `kind`
+must be the vocabularies `soc template` takes, the `body` must have well-formed `{{field}}`
+placeholders, and `status` may only be `draft` or `waiting` — `approved` rolls the whole import back,
+naming the line, because the bulk path never manufactures an approval. It is inserted by
+(campaign, name) and **never overwrites**: re-running the same file inserts nothing, and a template
+you have since revised in the database is kept (unlike `soc template`, which updates it); the count
+of skipped templates is reported. A template that carries an `id` is a restore, exactly as before.
+
 ```jsonl
 # people.jsonl
 {"id":"ann","name":"Ann","network":"x"}
 # campaigns.jsonl
 {"name":"Alpha","purpose":"find design partners"}
+# templates.jsonl
+{"campaign":"Alpha","name":"intro","network":"linkedin","kind":"connect","body":"Hi {{first_name}}, saw your post on {{topic}}."}
 # drafts.jsonl
 {"network":"linkedin","kind":"comment","target_person":"ann","body":"Hello Ann — …","campaign":"Alpha"}
 ```
 
 `node bin/import.mjs` prints `imported:` with the row counts per table, then the number of skipped
-duplicates when there was one.
+duplicate drafts and templates when there were any.
 
 ## Templates
 
@@ -276,8 +288,7 @@ person"}`. `--all` is every person, ordered by id. Exit 0 when every entry is co
 is incomplete or unknown (and for an unknown campaign or template); missing `--name`, or neither
 `--person` nor `--all`, is exit 2.
 
-Templates are not part of the "Importing your own records" shapes below: only
-a `soc export` dump restores them.
+Templates can be loaded from a file too: see *Importing your own records* (`templates.jsonl`).
 
 **Per-target values** — the `Hi {{first_name}}` a template leaves open — live in `people.attributes`,
 a JSON object of string values on each person (`{}` when there are none). Keys follow the

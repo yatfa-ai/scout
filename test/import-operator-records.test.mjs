@@ -10,6 +10,10 @@
 //   * a draft without `id` is a NEW row, deduplicated on (network, kind, target_person, body,
 //     campaign_id) so a re-run inserts 0, and it may only be `draft` or `waiting` -- the bulk
 //     path must not manufacture an approval;
+//   * a template without `id` is an operator-written one: it names its campaign by NAME, is checked
+//     (network, kind, placeholders, status) before it is written, lands `waiting`, is inserted by
+//     (campaign, name) and never overwrites, so a re-run inserts 0 and a revised template is kept;
+//     a template WITH an id still restores (test/soc-template.test.mjs holds the dump round trip);
 //   * a draft may name its campaign by `campaign` (its NAME), resolved to `campaign_id`; an
 //     unknown name is a rollback naming the line, never the silent NULL it used to be.
 //
@@ -91,7 +95,7 @@ const sql = async (text, params = []) => {
 
 // Each test starts from an empty database and writes its own files: one shape per test, so a
 // failure names the shape rather than the test order.
-const reset = () => sql('truncate people, campaigns, drafts, interactions, questions, ledger, leads, addons restart identity cascade');
+const reset = () => sql('truncate people, campaigns, templates, drafts, interactions, questions, ledger, leads, addons restart identity cascade');
 
 function writeFiles(files) {
   fs.rmSync(seedDir, { recursive: true, force: true });
@@ -258,4 +262,95 @@ test('campaign and campaign_id that disagree roll the import back with nothing w
   assert.match(imported.output, /drafts\.jsonl line 1/, 'the refusal must name the line');
   assert.match(imported.output, /Beta/, 'the refusal must name the campaign');
   assert.deepEqual(await counts(), { p: 0, c: 0, d: 0 }, 'a refused import must write nothing, the campaign included');
+});
+
+const templateCount = async () => (await sql('select count(*)::int as n from templates'))[0].n;
+
+test('a template without an id names its campaign by a name imported in the same run, lands waiting, and a re-run inserts 0 and keeps a revised body', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  writeFiles({
+    campaigns: [{ name: 'Alpha' }],
+    templates: [{ campaign: 'Alpha', name: 'intro', network: 'linkedin', kind: 'connect', body: 'Hi {{first_name}}, saw your post on {{topic}}.' }],
+  });
+
+  const first = await runCli(importPath, []);
+  assert.equal(first.code, 0, `import failed:\n${first.output}`);
+  const row = (await sql('select t.campaign_id, c.name as campaign, t.name, t.network, t.kind, t.status, t.approved_at, t.created_at from templates t join campaigns c on c.id = t.campaign_id'))[0];
+  assert.equal(row?.campaign, 'Alpha', 'the template must point at the campaign it named');
+  assert.deepEqual([row.name, row.network, row.kind, row.status], ['intro', 'linkedin', 'connect', 'waiting'],
+    'a template without a status must come in as waiting');
+  assert.equal(row.approved_at, null, 'the bulk path must not stamp an approval');
+  assert.ok(row.created_at, 'a template without a created_at must still get one');
+  assert.doesNotMatch(first.output, /skipped \d+ template/, 'a first run skips nothing');
+
+  // The operator revises the template in the database; a re-run of the same file must keep that.
+  await sql(`update templates set body = 'revised in the database' where name = 'intro'`);
+  const second = await runCli(importPath, []);
+  assert.equal(second.code, 0, `the re-run failed:\n${second.output}`);
+  assert.equal(await templateCount(), 1, 'a re-run inserted the same (campaign, name) template again');
+  assert.equal((await sql('select body from templates'))[0].body, 'revised in the database',
+    'a re-run must keep the template as the operator has it, not overwrite it');
+  assert.match(second.output, /skipped 1 template without an id/, 'the re-run must report the skipped template');
+  assert.match(second.output, /"t":"1"|"t":1/, 'the imported: line must still count the templates table');
+});
+
+test('a template without an id also resolves a campaign that is already in the database, and a matching campaign_id is accepted', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  writeFiles({ campaigns: [{ id: 7, name: 'Beta' }] });
+  assert.equal((await runCli(importPath, [])).code, 0);
+  writeFiles({ templates: [{ campaign: 'Beta', campaign_id: 7, name: 'dm1', network: 'x', kind: 'dm', body: 'plain text', status: 'draft' }] });
+  const imported = await runCli(importPath, []);
+  assert.equal(imported.code, 0, `import failed:\n${imported.output}`);
+  const row = (await sql('select campaign_id, status from templates'))[0];
+  assert.deepEqual([String(row.campaign_id), row.status], ['7', 'draft']);
+});
+
+test('a bad template without an id rolls the whole import back, naming the line: unknown campaign, approved, malformed placeholder, bad kind, bad network, disagreeing campaign_id, missing key', { timeout: 120_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const good = { campaign: 'Alpha', name: 'fine', network: 'x', kind: 'post', body: 'ok {{first_name}}' };
+  const cases = [
+    ['an unknown campaign name', { ...good, name: 'bad', campaign: 'Nope' }, /Nope/],
+    ['status approved', { ...good, name: 'bad', status: 'approved' }, /approved/],
+    ['a malformed placeholder', { ...good, name: 'bad', body: 'Hi {{First Name}}' }, /\{\{First Name\}\}/],
+    ['a bad kind', { ...good, name: 'bad', kind: 'tweet' }, /kind "tweet"/],
+    ['a bad network', { ...good, name: 'bad', network: 'myspace' }, /network "myspace"/],
+    ['a campaign_id that disagrees with the name', { ...good, name: 'bad', campaign_id: 99 }, /Alpha/],
+    ['a missing body', { campaign: 'Alpha', name: 'bad', network: 'x', kind: 'post' }, /"body"/],
+  ];
+  for (const [label, bad, expected] of cases) {
+    await reset();
+    writeFiles({
+      people: [{ id: 'ann', name: 'Ann', network: 'x' }],
+      campaigns: [{ name: 'Alpha' }],
+      templates: [good, bad],
+    });
+    const imported = await runCli(importPath, []);
+    assert.equal(imported.code, 1, `${label} must exit 1, got ${imported.code}:\n${imported.output}`);
+    assert.match(imported.output, /rolled back/, `${label}: not a rollback`);
+    assert.match(imported.output, /templates\.jsonl line 2/, `${label}: the refusal must name the line`);
+    assert.match(imported.output, expected, `${label}: the refusal must name the offender`);
+    assert.doesNotMatch(imported.output, /violates check constraint/, `${label}: a raw CHECK error leaked out`);
+    assert.deepEqual(await counts(), { p: 0, c: 0, d: 0 }, `${label}: the import must write nothing`);
+    assert.equal(await templateCount(), 0, `${label}: the good template on line 1 must be rolled back too`);
+  }
+});
+
+test('a template WITH an id still restores every column, status and approval included', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  writeFiles({
+    campaigns: [{ id: 3, name: 'Gamma' }],
+    templates: [{ id: 41, campaign_id: 3, name: 'restored', network: 'reddit', kind: 'reply', body: 'dumped body',
+      status: 'approved', approved_at: '2026-01-02T03:04:05Z', created_at: '2026-01-01T00:00:00Z' }],
+  });
+  const imported = await runCli(importPath, []);
+  assert.equal(imported.code, 0, `import failed:\n${imported.output}`);
+  const row = (await sql('select id, campaign_id, name, status, approved_at, created_at from templates'))[0];
+  assert.equal(String(row.id), '41');
+  assert.equal(row.status, 'approved', 'a restore keeps the status as dumped');
+  assert.equal(row.approved_at.toISOString(), '2026-01-02T03:04:05.000Z');
+  assert.equal(row.created_at.toISOString(), '2026-01-01T00:00:00.000Z');
+  assert.doesNotMatch(imported.output, /skipped \d+ template/);
 });
