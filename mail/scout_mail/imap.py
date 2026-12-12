@@ -1,0 +1,174 @@
+"""Read-only IMAP fetch transport: configuration from the environment, and `fetch_new`.
+
+Slice 3 of the email channel. `fetch_new` logs in, opens one mailbox read-only and returns the raw
+RFC 5322 bytes of messages newer than a UID the caller already holds, which is exactly what
+`inbound.classify(raw)` consumes. It touches no database and stores nothing: the caller owns the
+cursor, the pair (`FetchResult.uidvalidity`, highest UID processed). If the server reports a
+different UIDVALIDITY than the one the caller stored, the stored UIDs mean nothing and the caller
+must start over; this module only reports the value.
+
+Configuration follows `transport.load_config`: environment variables plus an optional git-ignored
+env file (path in SCOUT_ENV_FILE, default `./.env`), the environment wins, an empty value counts
+as unset.
+
+    SCOUT_IMAP_HOST       required
+    SCOUT_IMAP_PORT       default 993 (ssl), 143 (starttls, none)
+    SCOUT_IMAP_SECURITY   ssl (default) | starttls | none; none only for loopback
+    SCOUT_IMAP_USER       required, together with SCOUT_IMAP_PASSWORD
+    SCOUT_IMAP_PASSWORD
+    SCOUT_IMAP_MAILBOX    default INBOX
+
+Read-only by construction: the mailbox is opened with EXAMINE, messages are fetched with
+BODY.PEEK[] (which never sets \\Seen), and the only commands ever sent are CAPABILITY, STARTTLS,
+LOGIN, EXAMINE, UID SEARCH, UID FETCH and LOGOUT. There is no STORE, EXPUNGE, DELETE or APPEND.
+The password never appears in an exception message: everything raised from `fetch_new` is scrubbed.
+"""
+
+import dataclasses
+import imaplib
+import os
+import ssl
+from typing import List, Tuple
+
+from .transport import DEFAULT_TIMEOUT, ConfigError, _is_loopback, _scrubber, read_settings
+
+SECURITY_MODES = ('ssl', 'starttls', 'none')
+DEFAULT_PORTS = {'ssl': 993, 'starttls': 143, 'none': 143}
+DEFAULT_MAILBOX = 'INBOX'
+DEFAULT_LIMIT = 100
+
+
+class FetchError(Exception):
+    """Fetching failed. The message has the password scrubbed out of it."""
+
+
+@dataclasses.dataclass(frozen=True)
+class ImapConfig:
+    host: str
+    port: int
+    security: str
+    user: str
+    password: str = dataclasses.field(repr=False)
+    mailbox: str = DEFAULT_MAILBOX
+
+
+@dataclasses.dataclass(frozen=True)
+class FetchResult:
+    """`uidvalidity` of the mailbox and `messages` as (uid, raw bytes), oldest first."""
+
+    uidvalidity: int
+    messages: List[Tuple[int, bytes]]
+
+
+def load_imap_config(environ=None):
+    """Build an `ImapConfig` from `environ` (default `os.environ`) and the env file."""
+    environ = os.environ if environ is None else environ
+    merged = read_settings(environ, 'SCOUT_IMAP_')
+
+    def get(name):
+        value = merged.get(name)
+        return value.strip() if value and value.strip() else None
+
+    host = get('SCOUT_IMAP_HOST')
+    if not host:
+        raise ConfigError('SCOUT_IMAP_HOST is not set')
+    security = (get('SCOUT_IMAP_SECURITY') or 'ssl').lower()
+    if security not in SECURITY_MODES:
+        raise ConfigError('SCOUT_IMAP_SECURITY must be one of %s' % ', '.join(SECURITY_MODES))
+    if security == 'none' and not _is_loopback(host):
+        raise ConfigError('SCOUT_IMAP_SECURITY=none is only allowed for a loopback host')
+    raw_port = get('SCOUT_IMAP_PORT')
+    if raw_port is None:
+        port = DEFAULT_PORTS[security]
+    else:
+        try:
+            port = int(raw_port)
+        except ValueError:
+            raise ConfigError('SCOUT_IMAP_PORT must be a number') from None
+        if not 1 <= port <= 65535:
+            raise ConfigError('SCOUT_IMAP_PORT must be between 1 and 65535')
+    user = get('SCOUT_IMAP_USER')
+    password = merged.get('SCOUT_IMAP_PASSWORD') or None
+    if user is None or password is None:
+        raise ConfigError('SCOUT_IMAP_USER and SCOUT_IMAP_PASSWORD must both be set')
+    mailbox = get('SCOUT_IMAP_MAILBOX') or DEFAULT_MAILBOX
+    if not all(' ' <= c <= '~' for c in mailbox):
+        raise ConfigError('SCOUT_IMAP_MAILBOX must be printable ASCII')
+    return ImapConfig(
+        host=host, port=port, security=security, user=user, password=password, mailbox=mailbox
+    )
+
+
+def _quote(text):
+    return '"%s"' % text.replace('\\', '\\\\').replace('"', '\\"')
+
+
+def _connect(config, timeout):
+    if config.security == 'ssl':
+        return imaplib.IMAP4_SSL(
+            config.host, config.port, ssl_context=ssl.create_default_context(), timeout=timeout
+        )
+    connection = imaplib.IMAP4(config.host, config.port, timeout=timeout)
+    if config.security == 'starttls':
+        connection.starttls(ssl_context=ssl.create_default_context())
+    return connection
+
+
+def _uidvalidity(connection):
+    _, values = connection.response('UIDVALIDITY')
+    for value in reversed(values or []):
+        if value:
+            return int(value)
+    raise FetchError('the server did not report UIDVALIDITY for the mailbox')
+
+
+def _expect_ok(result, what):
+    status, data = result
+    if status != 'OK':
+        detail = b' '.join(part for part in data if isinstance(part, bytes)).decode('utf-8', 'replace')
+        raise FetchError('%s failed: %s' % (what, detail or status))
+    return data
+
+
+def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT):
+    """Return messages in `config.mailbox` with a UID above `after_uid`, oldest first.
+
+    At most `limit` messages come back, so a caller catching up on a large mailbox advances its
+    cursor to the highest UID returned and calls again. Never changes anything on the server (see
+    the module docstring). Raises `FetchError` with the password scrubbed on any failure.
+    """
+    if not isinstance(after_uid, int) or isinstance(after_uid, bool) or after_uid < 0:
+        raise ValueError('after_uid must be a non-negative integer')
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError('limit must be a positive integer')
+    scrub = _scrubber(config)
+    connection = None
+    try:
+        connection = _connect(config, timeout)
+        _expect_ok(connection.login(config.user, config.password), 'login')
+        _expect_ok(connection.select(_quote(config.mailbox), readonly=True), 'selecting the mailbox')
+        uidvalidity = _uidvalidity(connection)
+        data = _expect_ok(connection.uid('SEARCH', None, 'UID %d:*' % (after_uid + 1)), 'search')
+        # A server answers `n:*` with the last message when nothing is above n, so filter.
+        found = sorted({int(token) for chunk in data if chunk for token in chunk.split()})
+        wanted = [uid for uid in found if uid > after_uid][:limit]
+        messages = []
+        for uid in wanted:
+            reply = _expect_ok(connection.uid('FETCH', str(uid), '(BODY.PEEK[])'), 'fetching UID %d' % uid)
+            body = next((part[1] for part in reply if isinstance(part, tuple)), None)
+            if body is not None:  # absent when the message was expunged since the search
+                messages.append((uid, bytes(body)))
+        return FetchResult(uidvalidity=uidvalidity, messages=messages)
+    except FetchError as error:
+        raise FetchError(scrub(str(error))) from None
+    except (imaplib.IMAP4.error, OSError, ValueError) as error:
+        raise FetchError(scrub('%s: %s' % (type(error).__name__, error))) from None
+    finally:
+        if connection is not None:
+            try:
+                connection.logout()
+            except (imaplib.IMAP4.error, OSError):
+                try:
+                    connection.shutdown()
+                except (imaplib.IMAP4.error, OSError):
+                    pass

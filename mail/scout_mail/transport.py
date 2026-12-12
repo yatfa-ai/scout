@@ -86,9 +86,11 @@ def _is_loopback(host):
         return False
 
 
-def load_config(environ=None):
-    """Build an `SmtpConfig` from `environ` (default `os.environ`) and the env file."""
-    environ = os.environ if environ is None else environ
+def read_settings(environ, prefix):
+    """Merge the env file (SCOUT_ENV_FILE, default `./.env`) with `environ`'s `prefix` keys.
+
+    The environment wins over the file. Shared by every transport's config loader.
+    """
     path = environ.get('SCOUT_ENV_FILE') or ''
     explicit = bool(path)
     path = path or DEFAULT_ENV_FILE
@@ -101,7 +103,14 @@ def load_config(environ=None):
             raise ConfigError('SCOUT_ENV_FILE does not exist: %s' % path) from None
     except OSError as error:
         raise ConfigError('cannot read env file %s: %s' % (path, error.strerror)) from None
-    merged.update({k: v for k, v in environ.items() if k.startswith('SCOUT_SMTP_')})
+    merged.update({k: v for k, v in environ.items() if k.startswith(prefix)})
+    return merged
+
+
+def load_config(environ=None):
+    """Build an `SmtpConfig` from `environ` (default `os.environ`) and the env file."""
+    environ = os.environ if environ is None else environ
+    merged = read_settings(environ, 'SCOUT_SMTP_')
 
     def get(name):
         value = merged.get(name)
