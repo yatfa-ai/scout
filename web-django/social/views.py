@@ -60,7 +60,7 @@ from django.views.decorators.http import require_POST
 
 from . import queue
 from .links import web_href
-from .models import Drafts, Interactions, Templates
+from .models import Addons, Drafts, Interactions, Templates
 
 # The query string's whole vocabulary. `?needs=me` is the only recognised
 # value of `needs`, and anything else — a mistyped `?needs=mine`, an unknown
@@ -563,6 +563,37 @@ def _apply_template(request, transition):
     return redirect(reverse('queue_templates'))
 
 
+# --- /queue/addons/ -----------------------------------------------------------
+#
+# The operator's central stop for a misbehaving add-on, from the web. Its own
+# page and template rather than a section of `queue_page`, whose statement
+# counts are pinned by tests. The page is a roster of the registry with a
+# Pause / Resume lever per row; it registers nothing and edits no limit (both
+# stay with `soc addon`). `social.queue.pause_addon` / `resume_addon` carry the
+# write rules.
+
+
+@staff_member_required
+def addons_page(request):
+    """`GET /queue/addons/`: one card per registry row, ordered by name.
+
+    One statement however many add-ons there are: the cards read only the
+    registry's own columns.
+    """
+    return render(request, 'social/addons.html', {'addons': Addons.objects.order_by('name')})
+
+
+def _addon_name(request):
+    """The posted add-on name, or '' when none was posted."""
+    return request.POST.get('name', '')
+
+
+def _back_to_addons(request, row):
+    if row is None:
+        messages.error(request, queue.NO_CHANGE)
+    return redirect('queue_addons')
+
+
 @require_POST
 @staff_member_required
 def approve_template(request):
@@ -573,3 +604,16 @@ def approve_template(request):
 @staff_member_required
 def unapprove_template(request):
     return _apply_template(request, queue.unapprove_template)
+
+
+@require_POST
+@staff_member_required
+def pause_addon(request):
+    row = queue.pause_addon(_addon_name(request), request.POST.get('reason', ''))
+    return _back_to_addons(request, row)
+
+
+@require_POST
+@staff_member_required
+def resume_addon(request):
+    return _back_to_addons(request, queue.resume_addon(_addon_name(request)))

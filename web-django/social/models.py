@@ -249,8 +249,12 @@ class Addons(models.Model):
     `min_gap_min` are the dial between that stop and all the work; all three
     are read at the one place work leaves Scout
     (`bin/soc.mjs#commands.approved`) and written by the one command that
-    owns the registry (`soc addon`) — never by this app, whose `AddonsAdmin`
-    is view-only. `note` is one line about what the add-on does, and
+    owns the registry (`soc addon`). This app writes exactly one thing here:
+    `enabled`, `disabled_reason` and `disabled_at`, through the staff-only
+    Pause / Resume of `/queue/addons/` (`social.queue.pause_addon` /
+    `resume_addon`), the web twin of `soc addon --enabled false|true`. It
+    never writes `note`, either limit, or a new row, and its `AddonsAdmin` is
+    view-only. `note` is one line about what the add-on does, and
     `disabled_reason` / `disabled_at` say why it is paused and since when:
     written when `enabled` goes false, cleared when it goes true again, so an
     active row carries neither.

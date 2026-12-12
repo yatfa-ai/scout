@@ -103,7 +103,10 @@ when none is registered.
 **Pausing and resuming.** `--enabled false` pauses the add-on and records `--reason` and the time.
 `--enabled true` resumes it and clears both. Pausing an add-on that is already paused keeps its
 recorded reason and time unless a new `--reason` is given. The value is the literal `true` or
-`false`: anything else is a usage refusal (exit 2) that writes nothing.
+`false`: anything else is a usage refusal (exit 2) that writes nothing. The operator can also pause
+and resume from the web, on `/queue/addons/` in the Django queue app; that page leaves the same row
+`--enabled false --reason` / `--enabled true` leave, but refuses a repeated pause rather than
+keeping or refreshing the reason, and changes no limit.
 
 **An omitted flag leaves its field alone.** `soc addon --name x --note "..."` on a paused add-on
 changes the note and leaves it paused, and it lifts no limit either.

@@ -47,6 +47,7 @@ LOGIN_NEXT_QUEUE = f'/admin/login/?next={QUEUE_URL}'
 # gets. "Sent" is the ledger because `sent()` there renders `S.ledger`, and
 # "Replies to us" carries the admin's own filter value so the tab lands on the
 # set that pane shows (`direction = 'in'`) rather than on every interaction.
+# "Add-ons" has no Node tab: it is the add-on pause lever's own page.
 NAV = {
     'Sent': '/admin/social/ledger/',
     'Leads': '/admin/social/leads/',
@@ -56,6 +57,7 @@ NAV = {
     # Not a tab of the Node screen: the page where a template's text is
     # approved (`web/index.html` has no templates at all).
     'Templates': '/queue/templates/',
+    'Add-ons': '/queue/addons/',
     'Admin': ADMIN_INDEX,
 }
 
