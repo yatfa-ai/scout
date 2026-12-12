@@ -12,6 +12,12 @@ a guess about it is the failure this copy exists to prevent. The limits
 together; registering stays with `soc addon`. The table's read-only detail page
 is the admin's, linked from the heading and from each card.
 
+Each card's meta row also states the figures the limits are compared with, from
+`social.addon_figures.annotate_figures` (the same annotation the admin changelist
+reads, riding the one registry query): sent in the last 24 hours, last sent,
+failed drafts with the newest reason, and replies. They are stated, never judged:
+no verdict, no at-cap colour, no stale flag.
+
 Every href here is an in-app path minted by `{% url %}`: the page-wide rule in
 `tests/test_queue_target_url_link.py` is that an anchor starts with `/` or an
 http(s) scheme.
@@ -81,6 +87,7 @@ http(s) scheme.
 
 <main>
 <p class="help">«Pause» is the central stop for an add-on: a paused add-on is handed nothing by <code>soc approved --addon &lt;name&gt;</code>. It does not recall anything already handed out, and reports from a paused add-on (<code>soc sent</code>, <code>soc failed</code>, <code>soc inbound</code>) are still accepted. «Resume» clears the reason and lets it be handed work again. «Set limits» writes a card's daily cap and minimum gap together: blank means no limit, <code>0</code> hands out nothing (cap) or never waits (gap), and a cap withholds the whole <code>soc approved --addon</code> call while a gap refuses it. Registering a new add-on stays with <code>soc addon</code>.</p>
+<p class="help">The sent figures are the ones <code>soc pace --addon</code> and the daily-cap gate use: sends in the last 24 hours and the last send, counted from the draft's <code>sent_at</code>. The failed figures are last-attempt records, one per draft, overwritten by the next attempt and never cleared by a later send, so they are not a history of failures. Replies are the inbound reports the add-on filed; their last time is shown as it was reported.</p>
 {% for addon in addons %}
 <article class="card{% if not addon.enabled %} paused{% endif %}">
   <div class="head">
@@ -91,6 +98,10 @@ http(s) scheme.
   <div class="meta">
     <span class="tag">daily cap: {% if addon.daily_cap is None %}none{% else %}{{ addon.daily_cap }}{% endif %}</span>
     <span class="tag">minimum gap: {% if addon.min_gap_min is None %}none{% else %}{{ addon.min_gap_min }} min{% endif %}</span>
+    <span class="tag">sent in last 24h: {{ addon.sent_24h_total }}{% if addon.daily_cap is not None %} of {{ addon.daily_cap }}{% endif %}</span>
+    <span class="tag">last sent: {% if addon.last_sent_at %}{{ addon.last_sent_at|date:"Y-m-d H:i" }}{% else %}never{% endif %}</span>
+    <span class="tag">failed drafts: {{ addon.failed_total }}{% if addon.failed_total %} · last: {% if addon.last_failed_at %}{{ addon.last_failed_at|date:"Y-m-d H:i" }}{% else %}no stamp{% endif %}{% if addon.last_fail_reason %} · {{ addon.last_fail_reason|truncatechars:120 }}{% endif %}{% endif %}</span>
+    <span class="tag">replies: {{ addon.replies_total }}{% if addon.replies_total %} · last: {{ addon.last_reply_ts }}{% endif %}</span>
     <a href="{% url 'admin:social_addons_change' addon.pk|admin_urlquote %}">details</a>
   </div>
   <form class="limits" method="post" action="{% url 'queue_addons_limits' %}">
