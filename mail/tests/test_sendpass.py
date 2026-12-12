@@ -1,4 +1,6 @@
 import contextlib
+import email
+import email.policy
 import io
 import json
 import os
@@ -615,6 +617,218 @@ class SendCliTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ''))
         (message,) = json.loads(out)['messages']
         self.assertEqual((message['kind'], message['thread'], message['how']), ('reply', 'lead-9', 'in_reply_to'))
+
+
+TEMPLATE = {
+    'from': 'Scout <scout@example.org>',
+    'subject': 'About {{topic}}',
+    'body_text': 'Hi {{first_name}}, a question on {{topic}}.',
+    'body_html': '<p>Hi {{first_name}}</p>',
+}
+
+
+def titem(item_id, to='ann@example.test', fields=None, template=None, **extra):
+    value = {
+        'id': item_id,
+        'approved': True,
+        'template': dict(TEMPLATE if template is None else template),
+        'fields': {'first_name': 'Ann', 'topic': 'queues'} if fields is None else fields,
+    }
+    if to is not None:
+        value['to'] = to
+    value.update(extra)
+    return value
+
+
+def delivered(server):
+    """Every message the server took, parsed, in arrival order."""
+    return [
+        email.message_from_bytes(raw, policy=email.policy.default)
+        for session in server.sessions
+        for raw in session['messages']
+    ]
+
+
+class TemplateItemTest(unittest.TestCase):
+    def test_two_items_from_one_template_give_distinct_bodies_and_recipients(self):
+        items = [
+            titem(1, to='ann@example.test', fields={'first_name': 'Ann', 'topic': 'queues'}),
+            titem(2, to=['bo@example.invalid'], fields={'first_name': 'Bo', 'topic': 'tåg'}),
+        ]
+        results = run_send_pass(items)
+        self.assertEqual(statuses(results), ['dry_run', 'dry_run'])
+        self.assertNotEqual(results[0]['message_id'], results[1]['message_id'])
+
+    def test_a_real_send_delivers_each_filled_text_to_its_own_recipient(self):
+        items = [
+            titem(1, to='ann@example.test', fields={'first_name': 'Ann', 'topic': 'queues'}),
+            titem(2, to=['bo@example.invalid'], fields={'first_name': 'Bo<', 'topic': 'tåg'}),
+        ]
+        with FakeSmtpServer() as server:
+            results = run_send_pass(items, config(server), send=True)
+            rcpt = [s['rcpt'] for s in server.sessions]
+            messages = delivered(server)
+        self.assertEqual(statuses(results), ['sent', 'sent'])
+        self.assertEqual(sum(len(r) for r in rcpt), 2)
+        self.assertEqual([m['To'] for m in messages], ['ann@example.test', 'bo@example.invalid'])
+        self.assertEqual([m['Subject'] for m in messages], ['About queues', 'About tåg'])
+        self.assertIn('Hi Ann, a question on queues.', messages[0].get_body(('plain',)).get_content())
+        self.assertIn('Hi Bo<, a question on tåg.', messages[1].get_body(('plain',)).get_content())
+        self.assertEqual(messages[1].get_body(('html',)).get_content().strip(), '<p>Hi Bo&lt;</p>')
+
+    def test_an_item_with_a_missing_field_is_refused_and_a_sibling_still_sends(self):
+        items = [titem(1, fields={'first_name': 'Ann'}), titem(2)]
+        with FakeSmtpServer() as server:
+            results = run_send_pass(items, config(server), send=True)
+            count = received(server)
+        self.assertEqual(statuses(results), ['refused', 'sent'])
+        self.assertEqual(count, 1)
+        self.assertEqual(results[0]['detail'], 'template refused: missing field(s): topic')
+
+    def test_a_dry_run_reports_the_missing_field_item_as_refused(self):
+        results = run_send_pass([titem(1, fields={}), titem(2)])
+        self.assertEqual(statuses(results), ['refused', 'dry_run'])
+        self.assertIn('topic, first_name', results[0]['detail'])
+
+    def test_a_refusal_names_field_names_and_tokens_never_values_or_content(self):
+        secret = 'SECRET-VALUE-42'
+        bad_template = dict(TEMPLATE, body_text='Hi {{Name}} on {{topic}}')
+        results = run_send_pass(
+            [
+                titem(1, fields={'first_name': secret}),
+                titem(2, fields={'first_name': secret, 'topic': secret}, template=bad_template),
+                titem(3, fields={'first_name': 5}),
+                titem(4, fields={'first_name': secret, 'topic': 'x\nBcc: evil@example.test'}),
+            ]
+        )
+        self.assertEqual(statuses(results), ['refused'] * 4)
+        self.assertIn('{{Name}}', results[1]['detail'])
+        for result in results:
+            self.assertNotIn(secret, result['detail'])
+            self.assertNotIn('Bcc: evil', result['detail'])
+
+    def test_a_spec_and_a_template_together_or_neither_are_refused(self):
+        both = titem(1, spec=spec())
+        neither = {'id': 2, 'approved': True}
+        results = run_send_pass([both, neither, titem(3)])
+        self.assertEqual(statuses(results), ['refused', 'refused', 'dry_run'])
+        self.assertEqual(results[0]['detail'], 'give a spec or a template, not both')
+        self.assertEqual(results[1]['detail'], 'the item needs a spec or a template')
+
+    def test_an_item_to_and_a_template_to_together_are_refused_as_ambiguous(self):
+        both = titem(1, template=dict(TEMPLATE, to='x@example.test'))
+        (result,) = run_send_pass([both])
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('ambiguous', result['detail'])
+
+    def test_a_template_with_its_own_to_and_no_item_to_is_built_as_written(self):
+        item_ = titem(1, to=None, template=dict(TEMPLATE, to='own@example.test'))
+        (result,) = run_send_pass([item_])
+        self.assertEqual(result['status'], 'dry_run')
+
+    def test_no_recipient_anywhere_is_refused_by_build_message(self):
+        (result,) = run_send_pass([titem(1, to=None)])
+        self.assertEqual(result['status'], 'refused')
+        self.assertTrue(result['detail'].startswith('message refused:'))
+
+    def test_a_placeholder_in_from_is_refused_as_malformed(self):
+        (result,) = run_send_pass([titem(1, template=dict(TEMPLATE, **{'from': '{{x}}@example.org'}), fields={'x': 'a', 'first_name': 'A', 'topic': 'b'})])
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('malformed', result['detail'])
+
+    def test_a_placeholder_in_the_item_to_is_refused_as_malformed(self):
+        (result,) = run_send_pass([titem(1, to='{{first_name}}@example.test')])
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('malformed', result['detail'])
+
+    def test_bad_fields_shapes_are_refused(self):
+        for fields in (None, [], 'x', {'Bad': 'v', 'first_name': 'A', 'topic': 'b'}, {'first_name': 1, 'topic': 'b'}):
+            with self.subTest(fields=fields):
+                (result,) = run_send_pass([dict(titem(1), fields=fields)])
+                self.assertEqual(result['status'], 'refused')
+
+    def test_fields_default_to_an_empty_object(self):
+        plain = dict(TEMPLATE, subject='Hello', body_text='No placeholders.', body_html='<p>None</p>')
+        no_fields = titem(1, template=plain)
+        del no_fields['fields']
+        (result,) = run_send_pass([no_fields])
+        self.assertEqual(result['status'], 'dry_run')
+
+    def test_approved_must_still_be_the_literal_true_for_a_template_item(self):
+        with FakeSmtpServer() as server:
+            (result,) = run_send_pass([titem(1, approved='true')], config(server), send=True)
+            self.assertEqual(server.sessions, [])
+        self.assertEqual(result['status'], 'refused')
+
+    def test_a_suppressed_recipient_of_a_template_item_is_refused(self):
+        (result,) = run_send_pass([titem(1, to='ann@example.test')], suppressed={'ann@example.test'})
+        self.assertEqual(result['status'], 'refused')
+
+    def test_a_spec_item_result_list_is_unchanged(self):
+        results = run_send_pass([item(1), item('b', to='b@example.net')])
+        self.assertEqual([sorted(r) for r in results], [['detail', 'id', 'message_id', 'status']] * 2)
+        self.assertEqual([(r['id'], r['status'], r['detail']) for r in results],
+                         [(1, 'dry_run', 'built, not sent'), ('b', 'dry_run', 'built, not sent')])
+
+    def test_on_sent_records_a_template_items_thread_and_message_id(self):
+        records = []
+        with FakeSmtpServer() as server:
+            results = run_send_pass(
+                [titem('t1', thread='lead-5'), titem('t2', to='bo@example.invalid')],
+                config(server),
+                send=True,
+                on_sent=records.append,
+            )
+        self.assertEqual(
+            records,
+            [
+                {'thread': 'lead-5', 'message_id': results[0]['message_id'], 'to': ['ann@example.test']},
+                {'thread': 't2', 'message_id': results[1]['message_id'], 'to': ['bo@example.invalid']},
+            ],
+        )
+
+
+class TemplateCliTest(unittest.TestCase):
+    EXAMPLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'examples', 'template-batch.json')
+
+    def run_cli(self, argv, stdin=''):
+        out, err = io.StringIO(), io.StringIO()
+        code = main(argv, stdin=io.StringIO(stdin), stdout=out, stderr=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_example_batch_is_a_clean_dry_run(self):
+        code, out, err = self.run_cli(['send', self.EXAMPLE])
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(statuses(json.loads(out)), ['dry_run', 'dry_run'])
+
+    def test_a_dry_run_refusal_prints_no_field_values(self):
+        with open(self.EXAMPLE, encoding='utf-8') as handle:
+            batch = json.load(handle)
+        batch[0]['fields'] = {'first_name': 'PRIVATE-NAME-77'}
+        code, out, err = self.run_cli(['send', '-'], stdin=json.dumps(batch))
+        self.assertEqual((code, err), (0, ''))
+        results = json.loads(out)
+        self.assertEqual(statuses(results), ['refused', 'dry_run'])
+        self.assertEqual(results[0]['detail'], 'template refused: missing field(s): topic')
+        self.assertNotIn('PRIVATE-NAME-77', out)
+
+    def test_sent_out_records_a_template_items_thread_and_message_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out_path = os.path.join(directory, 'sent.json')
+            with open(self.EXAMPLE, encoding='utf-8') as handle:
+                batch = json.load(handle)
+            batch[0]['thread'] = 'lead-ann'
+            with FakeSmtpServer() as server:
+                env = {'SCOUT_SMTP_HOST': '127.0.0.1', 'SCOUT_SMTP_PORT': str(server.port), 'SCOUT_SMTP_SECURITY': 'none'}
+                with mock.patch.dict(os.environ, env):
+                    code, out, err = self.run_cli(['send', '-', '--send', '--sent-out', out_path], stdin=json.dumps(batch))
+                ids = message_ids(server)
+            with open(out_path, encoding='utf-8') as handle:
+                records = json.load(handle)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual([r['thread'] for r in records], ['lead-ann', 't1-bo'])
+        self.assertEqual([r['message_id'] for r in records], ids)
+        self.assertEqual(records[1]['to'], ['bo@example.invalid'])
 
 
 if __name__ == '__main__':

@@ -1,0 +1,28 @@
+[
+  {
+    "id": "t1-ann",
+    "approved": true,
+    "template": {
+      "from": "Scout <scout@example.org>",
+      "subject": "A question about {{topic}}",
+      "body_text": "Hi {{first_name}},\n\nI read your note on {{topic}} and had a question.\n",
+      "body_html": "<p>Hi {{first_name}},</p><p>I read your note on {{topic}} and had a question.</p>",
+      "signature_text": "Scout\nexample.org"
+    },
+    "fields": {"first_name": "Ann", "topic": "approvals"},
+    "to": "ann@example.test"
+  },
+  {
+    "id": "t1-bo",
+    "approved": true,
+    "template": {
+      "from": "Scout <scout@example.org>",
+      "subject": "A question about {{topic}}",
+      "body_text": "Hi {{first_name}},\n\nI read your note on {{topic}} and had a question.\n",
+      "body_html": "<p>Hi {{first_name}},</p><p>I read your note on {{topic}} and had a question.</p>",
+      "signature_text": "Scout\nexample.org"
+    },
+    "fields": {"first_name": "Bo <b>", "topic": "queues"},
+    "to": ["bo@example.invalid"]
+  }
+]
