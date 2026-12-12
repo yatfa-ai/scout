@@ -535,6 +535,8 @@ about who is calling (identity is still a claim).
   registry and nothing is attributed to an add-on: bare `soc approved` is handed the queue whatever
   the registry says (a campaign's lifecycle and limits still apply, being facts about the rows), and
   a bare `soc sent` counts against no add-on's cap — though still against its campaign's.
+  `/queue/addons/` states, above the cards, how many sends and failures of the last 24 hours were
+  reported with no add-on named, and links the sends to the Interactions list filtered to them.
 - **No authentication.** Whoever can run `soc` can read the queue and report. The permission is the
   database connection (`DATABASE_URL`, which `lib/db.mjs#loadEnv` reads from the environment or
   from Scout's `.env`).

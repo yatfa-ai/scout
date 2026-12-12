@@ -10,6 +10,9 @@ The annotations are `sent_24h_total`, `last_sent_at`, `mins_since_last`,
 `failed_total`, `last_failed_at`, `last_fail_reason`, `replies_total` and
 `last_reply_ts`. `handout_now` reads them (and the registry row) and says what
 `soc approved --addon` would answer for the add-on right now.
+
+`unattributed_figures` is the page's one line about the reports no card can
+hold: the sends and failures filed with no `--addon`.
 """
 
 from collections import namedtuple
@@ -98,7 +101,9 @@ def annotate_figures(addons):
     every report filed before attribution existed or without the flag)
     belongs to no add-on: it enters none of these subqueries, so it
     appears in no figure and the pane's figures fall short of the fleet's
-    by exactly the unattributed reports.
+    by exactly the unattributed reports. `unattributed_figures` counts those
+    (sends and failures, 24h) and `/queue/addons/` states them in one line
+    above the cards.
 
     `Coalesce` on the three counts: a subquery over no rows answers NULL,
     and "nothing sent in the window" is a measurement — `0` — not a
@@ -192,6 +197,38 @@ def annotate_figures(addons):
             ),
         )
     )
+
+
+Unattributed = namedtuple('Unattributed', 'sent failed')
+
+
+def unattributed_figures():
+    """The sends and failures of the last 24 hours reported with no `--addon`.
+
+    Two integers, `Unattributed(sent, failed)`, cut on the DATABASE clock
+    (`Now()`), as the gate reads. `soc sent` / `soc failed` take `--addon`
+    optionally, and a report without it writes `interactions.addon` /
+    `drafts.fail_addon` NULL, so it counts against no add-on's daily cap or
+    minimum gap and enters no card's figure.
+
+      * `sent` counts OUT-direction interactions with `addon IS NULL`, joined
+        through their draft to `drafts.sent_at` exactly as `annotate_figures`
+        counts an add-on's sends (never `interactions.ts`, a text stamp). An
+        out row with no draft (an import) has no `sent_at` and never counts.
+      * `failed` counts DRAFTS with `fail_addon IS NULL` and `failed_at` in the
+        window: the same "last-attempt record per draft" meaning the card's
+        failed figure documents, not a history of failures.
+
+    Replies are deliberately NOT counted: `interactions.ts` is operator-supplied
+    text, not an instant the database can window on, and imports write NULL-addon
+    in-rows that are not reports of an add-on at all.
+    """
+    window = Now() - timedelta(hours=24)
+    sent = Interactions.objects.filter(
+        direction='out', addon__isnull=True, draft__sent_at__gt=window
+    ).count()
+    failed = Drafts.objects.filter(fail_addon__isnull=True, failed_at__gt=window).count()
+    return Unattributed(sent, failed)
 
 
 Handout = namedtuple('Handout', 'key sentence')

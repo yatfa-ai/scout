@@ -60,7 +60,7 @@ from django.urls import reverse
 from django.views.decorators.http import require_POST
 
 from . import queue
-from .addon_figures import annotate_figures, handout_now
+from .addon_figures import annotate_figures, handout_now, unattributed_figures
 from .links import web_href
 from .models import Addons, Drafts, Interactions, Templates
 
@@ -585,11 +585,18 @@ def addons_page(request):
     the last 24h, last sent, minutes since, failed drafts with the newest reason, replies) ride
     the same query as correlated subqueries, the very annotation the admin
     changelist uses. The card states them, plus one `handout_now` line: what the gate would answer.
+    Two more statements, whatever the registry's size, count the sends and failures reported with
+    no `--addon` (`unattributed_figures`); the page states them in one line above the cards.
     """
     addons = list(annotate_figures(Addons.objects.all()).order_by('name'))
     for addon in addons:
         addon.handout = handout_now(addon)
-    return render(request, 'social/addons.html', {'addons': addons})
+    unattributed = unattributed_figures()
+    return render(
+        request,
+        'social/addons.html',
+        {'addons': addons, 'unattributed': unattributed},
+    )
 
 
 def _addon_name(request):

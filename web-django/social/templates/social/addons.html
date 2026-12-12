@@ -18,6 +18,15 @@ reads, riding the one registry query): sent in the last 24 hours, last sent,
 failed drafts with the newest reason, and replies. They are stated, never judged:
 no at-cap colour, no stale flag, no health verdict.
 
+One line above the cards, only when it has something to say, states the reports
+no card can hold: sends and failures of the last 24 hours filed with no
+`--addon` (`social.addon_figures.unattributed_figures`). They count against no
+add-on's daily cap or minimum gap, so no card shows them. The sent figure links
+to the Interactions changelist filtered to the NULL-addon out rows, which is
+all-time, and the line says so. Stated, never judged: a report made by hand is
+legitimate, so no colour and no verdict. Replies are not counted (see the
+function's docstring).
+
 The one line under the meta row is the only thing judged, and what it judges is
 narrow: `social.addon_figures.handout_now` applies `commands.approved`'s own
 refusals in its own order (paused, daily cap, minimum gap) to those figures and
@@ -64,6 +73,7 @@ http(s) scheme.
   .limits label { color:var(--mute); font-size:13px; }
   .limits input[type=text] { min-width:0; width:6em; }
   .help { color:var(--mute); font-size:13px; margin:0 0 16px; }
+  .unattributed { font-size:13px; margin:0 0 16px; }
   nav { display:flex; gap:4px; padding:12px 24px 0; flex-wrap:wrap; border-bottom:1px solid var(--line); }
   nav a, nav span.on { padding:8px 14px; color:var(--mute); border-bottom:2px solid transparent; text-decoration:none; }
   nav span.on { color:var(--ink); border-color:var(--accent); font-weight:600; }
@@ -96,6 +106,9 @@ http(s) scheme.
 <main>
 <p class="help">«Pause» is the central stop for an add-on: a paused add-on is handed nothing by <code>soc approved --addon &lt;name&gt;</code>. It does not recall anything already handed out, and reports from a paused add-on (<code>soc sent</code>, <code>soc failed</code>, <code>soc inbound</code>) are still accepted. «Resume» clears the reason and lets it be handed work again. «Set limits» writes a card's daily cap and minimum gap together: blank means no limit, <code>0</code> hands out nothing (cap) or never waits (gap), and a cap withholds the whole <code>soc approved --addon</code> call while a gap refuses it. Registering a new add-on stays with <code>soc addon</code>.</p>
 <p class="help">The sent figures are the ones <code>soc pace --addon</code> and the daily-cap gate use: sends in the last 24 hours and the last send, counted from the draft's <code>sent_at</code>. The failed figures are last-attempt records, one per draft, overwritten by the next attempt and never cleared by a later send, so they are not a history of failures. Replies are the inbound reports the add-on filed; their last time is shown as it was reported.</p>
+{% if unattributed.sent or unattributed.failed %}
+<p class="unattributed" data-unattributed="1">Reported with no add-on named in the last 24 hours: {% if unattributed.sent %}<a href="{% url 'admin:social_interactions_changelist' %}?addon__isnull=True&amp;direction__exact=out">{{ unattributed.sent }} sent</a>{% else %}{{ unattributed.sent }} sent{% endif %}, {{ unattributed.failed }} failed. These count against no add-on's daily cap or minimum gap.{% if unattributed.sent %} (The linked list is all-time, not 24 hours.){% endif %}</p>
+{% endif %}
 {% for addon in addons %}
 <article class="card{% if not addon.enabled %} paused{% endif %}">
   <div class="head">
