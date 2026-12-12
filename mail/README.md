@@ -147,7 +147,7 @@ items do not count), 1 when any item failed, 2 for a usage error, 3 for a refuse
 file, not a JSON list, bad suppress file) or missing SMTP settings.
 
 Not here: reading addresses from the ledger, recording sends or replies in it, calling `append_sent`
-for you, ramp and working-hours rules, and a `sync` command.
+for you, and ramp and working-hours rules.
 
 ## Inbound fetch
 
@@ -162,13 +162,12 @@ returns a `FetchResult(uidvalidity, messages)`: `messages` is a list of `(uid, r
 the messages with a UID above `after_uid`, oldest first, at most `limit` of them. The raw bytes are
 what `classify` takes. The module neither stores nor interprets the cursor: the caller keeps the pair
 (`uidvalidity`, highest UID processed) and passes the UID back as `after_uid`. If `uidvalidity`
-differs from the stored one, the stored UIDs are meaningless and the caller must start over. To
+differs from the stored one, the stored UIDs are meaningless and the caller must start over; pass it as `expect_uidvalidity` and `fetch_new` raises `UidValidityChanged` (a `FetchError` carrying `.uidvalidity`) right after opening the mailbox, before any `UID SEARCH` or `UID FETCH`. To
 catch up on a large mailbox, call again with the highest UID returned until a call returns nothing.
 
 It is read-only by construction: the mailbox is opened with `EXAMINE`, messages are fetched with
 `BODY.PEEK[]` (so `\Seen` is never set), and no `STORE`, `EXPUNGE`, `DELETE` or `APPEND` is ever
-sent. Failures raise `FetchError` with the password (and its base64 forms) scrubbed. Like `deliver`,
-`fetch_new` is a library function with no command, and there is no IDLE or OAuth.
+sent. Failures raise `FetchError` with the password (and its base64 forms) scrubbed. `python3 -m scout_mail sync` is the command over it (see "Sync pass"); there is no IDLE or OAuth.
 
 ## Sent copy
 
@@ -194,6 +193,44 @@ refused login and a folder that does not exist (the server's text is in the mess
 not created for you). Appending to the mailbox `fetch_new` reads (`config.mailbox`) is refused before
 any connection, because the copy would come back as inbound mail. If SMTP delivery succeeded and the
 append failed, the message *was* sent: do not send it again, retry or report the append alone.
+
+## Sync pass
+
+```sh
+PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json                     # first pass, from UID 0
+PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json --after-uid 41 --uidvalidity 7 \
+    --limit 50 --suppress-file suppressed.txt
+```
+
+`scout_mail.run_sync_pass(config, sent, after_uid=0, uidvalidity=None, limit=100, *,
+fetch_fn=fetch_new, already_suppressed=())` runs `fetch_new`, then `classify` and `match_thread` on
+each message, and returns a plain report dict:
+
+    {"uidvalidity": 7, "after_uid": 44,
+     "messages": [{"uid", "kind", "reason", "message_id", "from_addr", "subject",
+                   "thread", "how", "candidates", "bounced", "permanent"}],
+     "suppress": ["bob@y.example"]}
+
+- `after_uid` is the highest UID actually returned, or the one you passed when nothing new came back.
+  `fetch_new` silently drops a message expunged between its search and fetch, so the cursor is never
+  inferred from the range asked for. Store it and pass it to the next call.
+- `thread`, `how` and `candidates` are `match_thread`'s verdict against `sent`, the caller's list of
+  `SentRecord`s (on the command line a JSON list of `{"thread", "message_id", "to": [...]}` in
+  `--sent`, `-` for stdin). An ambiguous address gives `thread: null` and the keys in `candidates`.
+- `bounced` and `permanent` are filled for a `bounce` only (`[]` and `null` otherwise).
+- `suppress` is the sorted list of addresses newly suppressed by this pass: permanent bounces only (a
+  delayed bounce adds nothing), minus `already_suppressed` (the `--suppress-file`, one address per
+  line, the file `send` reads). Add them to that file yourself; the command never writes it.
+- `uidvalidity` given and different from the server's: nothing is fetched (no `UID SEARCH`, no `UID
+  FETCH`) and `UidValidityMismatch` is raised with the new value in `.uidvalidity`.
+
+The pass is read-only like `fetch_new` (`EXAMINE`, `BODY.PEEK[]`, no `STORE`, `EXPUNGE` or `APPEND`),
+never calls `append_sent`, and needs no SMTP settings. The CLI writes no cursor or suppress file: the
+caller owns both. Exit 0 ok, 1 `FetchError` (password scrubbed), 2 usage, 3 refused (unreadable or
+badly shaped `--sent` or suppress file, UIDVALIDITY changed, missing `SCOUT_IMAP_*` settings).
+
+Not here: persisting messages, threads or suppressions in the ledger, calling `append_sent`, ramp and
+working-hours rules, and any admin action.
 
 ## Tests
 
