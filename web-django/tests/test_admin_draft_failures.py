@@ -69,7 +69,7 @@ VOLUME_BODY_PREFIX = 'zz-volume-draft-'
 # start at zero.
 DRAFTS_COLUMNS = [
     'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at', 'sent_at',
-    'last_failure',
+    'last_failure', 'rejection_reason',
 ]
 
 READ_DECLARATIONS = """

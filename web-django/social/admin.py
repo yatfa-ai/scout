@@ -437,7 +437,8 @@ def _figure_link(total, changelist, query):
     equivalent window, so a link would open a list larger than the number
     shown. On the campaigns pane it is `people contacted` and `needs a reply`
     (the People changelist's `campaign` and `turn` filters select exactly those
-    people); `people replied` is NOT, because "has an inbound message attributed to this
+    people) and `skipped` (the Drafts changelist's `campaign` and `status`
+    filters select exactly those drafts); `people replied` is NOT, because "has an inbound message attributed to this
     campaign" is not a filter People offers, and a link to a wider list would overstate it.
 
     Zero stays plain: a link to an empty list would promise rows that are not
@@ -947,7 +948,8 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     "which campaign is this draft part of?"; standing on a campaign, the
     reverse question is how much work it holds and how much of that waits on a
     person, and the figures beside `purpose` answer it — see `get_queryset`,
-    which pays one query for all of them.
+    which pays one query for all of them. `skipped` is how many drafts the
+    approver declined; it links to the Drafts list, which shows each reason.
 
     `FrozenPrimaryKeyAdmin` is deliberately *not* inherited: its discriminator
     is `pk.formfield() is None`, which is true of a `BigAutoField`, so on a
@@ -965,6 +967,7 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         'draft_count',
         'awaiting_decision_count',
         'sent_count',
+        'skipped_count',
         'people_contacted',
         'people_replied',
         'people_needing_reply',
@@ -983,8 +986,8 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
 
         Standing on a campaign, the questions are how much work it is, how
         much of it needs a person next, how much has gone out, how much of
-        that went out in the last day, and when the last of it left. Those five
-        are aggregates over the ONE reverse relation `drafts` (the query
+        that went out in the last day, and when the last of it left, and how
+        much was declined. Those six are aggregates over the ONE reverse relation `drafts` (the query
         name: `Drafts.campaign` declares no `related_name`), so Django reuses
         a single join and a campaign with three drafts reads 3 rather than 9.
 
@@ -1026,6 +1029,7 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
                 drafts_total=Count('drafts'),
                 waiting_total=Count('drafts', filter=Q(drafts__status='waiting')),
                 sent_total=Count('drafts', filter=Q(drafts__status='sent')),
+                skipped_total=Count('drafts', filter=Q(drafts__status='skipped')),
                 sent_24h_total=Count(
                     'drafts',
                     filter=Q(
@@ -1071,6 +1075,24 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         `_contacted_in`) and not here.
         """
         return obj.sent_total
+
+    @admin.display(description='skipped', ordering='skipped_total')
+    def skipped_count(self, obj):
+        """Drafts of this campaign the approver declined (`status = 'skipped'`).
+
+        Draft-based and by status, like `sent`: a skipped draft stays counted
+        in `drafts` (skipping moves the row, it deletes nothing), and an
+        imported contact has no draft, so it never counts here. A positive
+        figure links to the Drafts changelist filtered to this campaign and
+        `status = skipped`, whose row count is the figure; zero stays a plain
+        `0`. The reasons themselves are the Drafts list's `rejection reason`
+        column.
+        """
+        return _figure_link(
+            obj.skipped_total,
+            'admin:social_drafts_changelist',
+            {'campaign__id__exact': obj.pk, 'status__exact': 'skipped'},
+        )
 
     @admin.display(description='people contacted', ordering='contacted_total')
     def people_contacted(self, obj):
@@ -1447,13 +1469,13 @@ class DraftsAdmin(admin.ModelAdmin):
 
     list_display = (
         'id', 'network', 'kind', 'status', 'campaign', 'target_person', 'created_at', 'sent_at',
-        'last_failure',
+        'last_failure', 'rejection_reason',
     )
     # `fail_addon` and the "last attempt" filter last: "which add-on reported
     # this failure" is what makes `AddonsAdmin`'s "N failures" traceable to the
     # drafts behind it, the way `InteractionsAdmin` filters on `addon`.
     list_filter = ('status', 'network', 'kind', 'campaign', 'fail_addon', FailureOnRecordFilter)
-    search_fields = ('body', 'target_note', 'target_url')
+    search_fields = ('body', 'target_note', 'target_url', 'skip_reason')
     # `campaign` and `target_person` each render the related row's own label,
     # so load both with the draft: without this each column costs one query
     # per row that names one, and the cost grows with the page (100 rows by
@@ -1487,6 +1509,17 @@ class DraftsAdmin(admin.ModelAdmin):
         if obj.fail_addon_id is None:
             return f'{when} (no add-on)'
         return f'{when} by {obj.fail_addon_id}'
+
+    @admin.display(description='rejection reason', ordering='skip_reason')
+    def rejection_reason(self, obj):
+        """Why the approver declined this draft, as one truncated line.
+
+        `drafts.skip_reason` is free text the queue writes when a draft is
+        skipped (`queue.skip`), NULL when no reason was given or the draft was
+        never skipped; NULL renders the admin's empty marker (`_preview`),
+        which is "nothing stored". It is also searchable from this changelist.
+        """
+        return _preview(obj.skip_reason)
 
     def has_add_permission(self, request):
         return False
