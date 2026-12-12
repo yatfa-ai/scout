@@ -23,10 +23,10 @@ so the bounce rule must run before the auto-reply rule):
     reply        has In-Reply-To or References.
     unrelated    everything else.
 
-Classification is header-only. Whether a `reply` belongs to one of our threads is decided
-later, against the Message-IDs and addresses in the ledger (a later slice, which needs the email
-vocabulary from roadmap scout-95). A reply without threading headers therefore lands as
-`unrelated`: `unrelated` means "no signal in this message's headers", not "proven not ours".
+Classification is header-only. Whether a `reply` belongs to one of our threads is decided by
+`threads.match_thread`, against the Message-IDs and addresses of the messages the caller sent. A
+reply without threading headers therefore lands as `unrelated`: `unrelated` means "no signal in
+this message's headers", not "proven not ours" (`match_thread` may still place it by address).
 
 `message_id`, `in_reply_to` and each entry of `references` keep their angle brackets as written,
 so they compare equal to the Message-ID that `build_message` emits.

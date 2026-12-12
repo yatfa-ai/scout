@@ -1,6 +1,6 @@
 # scout_mail
 
-Slices 1 to 3 of the email channel. Python standard library only (smtplib, imaplib, email,
+Slices 1 to 5 of the email channel. Python standard library only (smtplib, imaplib, email,
 mimetypes, socketserver for the tests); needs Python 3.10 or newer. The Django app in `web-django/` never
 imports it, and nothing here touches the database.
 
@@ -57,11 +57,37 @@ header-less or garbage input is `unrelated`). Rules, first match wins:
 3. `reply`: has `In-Reply-To` or `References`.
 4. `unrelated`: everything else.
 
-Classification is header-only. Whether a `reply` belongs to one of our threads is decided later
-against ledger Message-IDs and addresses (a later slice, which needs the email vocabulary from
-roadmap scout-95). A reply without threading headers lands as `unrelated`, so `unrelated` means
-"no signal in this message's headers", not "proven not ours". Fetching mail is the next section; there is no
-thread matching, suppression list or CLI here.
+Classification is header-only. Which of our threads a message belongs to is decided by
+`match_thread` (next section). A reply without threading headers lands as `unrelated`, so
+`unrelated` means "no signal in this message's headers", not "proven not ours". Fetching mail is
+the section after next; there is no suppression list or CLI here.
+
+## Thread matching
+
+`scout_mail.match_thread(inbound, sent)` takes the `Inbound` from `classify` and the sent messages
+the caller knows, as `SentRecord(thread, message_id, to)`: `thread` is an opaque key the caller
+chooses, `message_id` is the Message-ID `build_message` emitted (angle brackets kept) and `to` the
+recipient addresses. It returns a frozen `ThreadMatch(thread, how, candidates)`. It is pure (no
+network, file or database) and never raises: empty `sent`, or an `Inbound` with missing fields, is
+`none`. Rules, first match wins:
+
+1. `in_reply_to`: `inbound.in_reply_to` equals a record's `message_id`.
+2. `references`: an entry of `inbound.references`, scanned from the last (nearest) to the first.
+3. `bounce_original`: for a `bounce`, `inbound.original_message_id`.
+4. `address`: only when no header matched. `reply`, `auto_reply` and `unrelated` use `from_addr`; a
+   `bounce` uses each address in `bounced` (not its MAILER-DAEMON sender). Records whose `to`
+   contains the address (case-insensitive) are candidates; exactly one distinct thread is `address`.
+5. `ambiguous`: several distinct threads fit (by address, or the same Message-ID recorded under
+   several threads): `thread` is None and `candidates` lists the keys, sorted. It never guesses.
+6. `none`.
+
+A header match wins even when the address points at another thread. Message-IDs compare after
+stripping surrounding whitespace and are otherwise exact (the local part is case-sensitive). An
+`unrelated` message with no header match is tried by `from_addr` like a reply.
+
+An address match is weaker than a header match: `address` and `ambiguous` are the caller's signal
+to hold the message for the operator instead of recording it against a thread. Persisting the
+match and the mail-side suppression list are later slices, and the package takes no database.
 
 ## Inbound fetch
 
