@@ -141,6 +141,7 @@ import django
 django.setup()
 from django.contrib import admin
 from django.contrib.admin.filters import SimpleListFilter
+from django.db.utils import OperationalError
 from social.models import People
 
 model_admin = admin.site._registry[People]
@@ -151,7 +152,14 @@ for entry in model_admin.list_filter:
     if not isinstance(entry, type):
         filters.append({'kind': 'field', 'name': entry})
         continue
-    spec = entry(None, {}, People, model_admin)
+    try:
+        spec = entry(None, {}, People, model_admin)
+    except OperationalError:
+        # A filter whose choices are rows (`CampaignFilter` offers the campaigns
+        # by name) cannot be instantiated with no database. Its class is still
+        # declared, which is all the ordering example reads of it.
+        filters.append({'kind': 'filter', 'class': entry.__name__, 'needs_database': True})
+        continue
     filters.append({
         'kind': 'filter',
         'class': entry.__name__,
@@ -475,14 +483,16 @@ class WhoseTurnDeclarationTest(unittest.TestCase):
 
     def test_the_whose_turn_filter_is_first_on_the_changelist_and_is_a_simple_list_filter(self):
         # Whole and in order: "who is waiting on me" is the question the ledger
-        # exists to answer, so it leads the three descriptive filters, and the
-        # three stay beside it — the sidebar is how an operator reaches them.
+        # exists to answer, so it leads, the per-campaign narrowing sits right
+        # after it (the two together are a campaign's reply worklist), and the
+        # three descriptive filters stay beside them — the sidebar is how an
+        # operator reaches them.
         self.assertEqual(
             [
                 entry['class'] if entry['kind'] == 'filter' else entry['name']
                 for entry in self.declared['filters']
             ],
-            ['WhoseTurnFilter', 'network', 'status', 'segment'],
+            ['WhoseTurnFilter', 'CampaignFilter', 'network', 'status', 'segment'],
         )
         spec = self.declared['filters'][0]
         self.assertTrue(spec['is_simple_list_filter'])

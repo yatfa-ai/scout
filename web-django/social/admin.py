@@ -421,6 +421,79 @@ class FrozenPrimaryKeyAdmin(admin.ModelAdmin):
         return readonly + (pk.name,)
 
 
+def _figure_link(total, changelist, query):
+    """`total` as an anchor to `changelist` filtered by `query`, or plain at zero.
+
+    A figure is linked only where the target changelist can select exactly the
+    rows the figure counts, so the list a click opens has as many rows as the
+    number shown. On the add-ons pane that is `failed` and `replies`; `sent_24h`
+    is deliberately NOT linked. It is a 24-hour window on `drafts.sent_at`,
+    while `interactions.ts` is text and the Interactions changelist has no
+    equivalent window, so a link would open a list larger than the number
+    shown. On the campaigns pane it is `people contacted` and `needs a reply`
+    (the People changelist's `campaign` and `turn` filters select exactly those
+    people); `people replied` is NOT, because "has any inbound message" is not
+    a filter People offers, and a link to a wider list would overstate it.
+
+    Zero stays plain: a link to an empty list would promise rows that are not
+    there. The query goes through `urlencode` and the anchor through
+    `format_html`, the module's convention.
+    """
+    if not total:
+        return total
+    return format_html('<a href="{}?{}">{}</a>', reverse(changelist), urlencode(query), total)
+
+
+def _last_direction():
+    """The direction of a person's latest message, as an annotation expression.
+
+    `interactions.person` carries no foreign key, so this is a correlated
+    subquery over the outer `People` row. `-ts` is the order every surface that
+    reads a person's messages already uses, and `-id` only breaks a tie between
+    two rows that carry the same free-text stamp. The limit on reading it as a
+    clock is `WhoseTurnFilter`'s docstring. NULL for a person nobody has
+    written to or heard from.
+
+    One definition: `PeopleAdmin.get_queryset` annotates it and
+    `_awaiting_reply_people` filters on it, so the People column, its `turn`
+    filter and the Campaigns `needs a reply` figure cannot disagree.
+    """
+    return Subquery(
+        Interactions.objects.filter(person=OuterRef('pk'))
+        .order_by('-ts', '-id')
+        .values('direction')[:1],
+        output_field=TextField(),
+    )
+
+
+def _has_open_draft():
+    """Whether an open draft is addressed to the outer `People` row.
+
+    "Open" is `queue.OPEN_STATUSES`, the queue's own definition, imported
+    rather than re-spelled; `WhoseTurnFilter`'s docstring carries why `draft`
+    is excluded.
+    """
+    return Exists(
+        Drafts.objects.filter(target_person=OuterRef('pk'), status__in=queue.OPEN_STATUSES)
+    )
+
+
+def _awaiting_reply_people():
+    """The primary keys of everyone whose turn it is with us: "needs a reply".
+
+    Their message is the latest and no open draft of ours is addressed to them
+    — the rows `WhoseTurnFilter`'s `me` choice selects, built from the same two
+    helpers `PeopleAdmin.get_queryset` annotates with, so "needs a reply" has
+    one definition. A subquery of keys rather than a list, so it stays inside
+    the one statement of whichever query embeds it.
+    """
+    return (
+        People.objects.annotate(last_direction=_last_direction(), has_open_draft=_has_open_draft())
+        .filter(last_direction='in', has_open_draft=False)
+        .values('pk')
+    )
+
+
 class WhoseTurnFilter(admin.SimpleListFilter):
     """Whose move it is with a person — the 'turn' column, as a sidebar filter.
 
@@ -495,6 +568,50 @@ class WhoseTurnFilter(admin.SimpleListFilter):
         return queryset
 
 
+class CampaignFilter(admin.SimpleListFilter):
+    """People a campaign has addressed — the campaign's sent targets, as a filter.
+
+    `?campaign=<id>` keeps the people addressed by a SENT draft of that
+    campaign (`Exists` over `drafts.target_person`), exactly the set
+    `CampaignsAdmin.people_contacted` counts, so the number on the Campaigns
+    pane and the rows this opens agree. A draft that has only been written or
+    approved addresses nobody yet, so a person with only a `waiting` draft in
+    the campaign is not in it. Combined with `turn=me` it is the campaign's
+    reply worklist: who in this campaign is waiting on us.
+
+    Attribution is by PERSON, like `people_replied`: a person contacted in two
+    campaigns appears under both.
+
+    An unknown value — a stale bookmark, `?campaign=notanumber`, an id out of
+    the key's range — narrows nothing and the changelist still renders with
+    every row. The parameter is claimed whatever its value, which keeps it out
+    of Django's `DisallowedModelAdminLookup` (a redirect, not a page), the same
+    rule as `WhoseTurnFilter`. Only plain ASCII digits that fit a `bigint` are
+    taken as an id, so a value Postgres would refuse never reaches it.
+    """
+
+    title = 'campaign'
+    parameter_name = 'campaign'
+
+    def lookups(self, request, model_admin):
+        return [
+            (str(pk), name)
+            for pk, name in Campaigns.objects.order_by('name', 'id').values_list('id', 'name')
+        ]
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value is None or not re.fullmatch(r'[0-9]{1,18}', value):
+            return queryset
+        return queryset.filter(
+            Exists(
+                Drafts.objects.filter(
+                    target_person=OuterRef('pk'), campaign_id=int(value), status='sent'
+                )
+            )
+        )
+
+
 @admin.register(People)
 class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     list_display = (
@@ -512,8 +629,10 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     )
     # 'whose turn' first: "who is waiting on me" is the question the outreach
     # ledger exists to answer, and one click on it is worth more than the three
-    # descriptive filters beside it. `WhoseTurnFilter` carries the states.
-    list_filter = (WhoseTurnFilter, 'network', 'status', 'segment')
+    # descriptive filters beside it. `WhoseTurnFilter` carries the states;
+    # `CampaignFilter` narrows to one campaign's sent targets, and the two
+    # together are a campaign's reply worklist.
+    list_filter = (WhoseTurnFilter, CampaignFilter, 'network', 'status', 'segment')
     # `profile` is here as well as in the listing: an operator who has the
     # LinkedIn URL and wants the person behind it had no way to search for it.
     search_fields = ('id', 'name', 'headline', 'relevance', 'profile')
@@ -648,11 +767,6 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
             .annotate(n=Count('*'))
             .values('n')
         )
-        latest = (
-            Interactions.objects.filter(person=OuterRef('pk'))
-            .order_by('-ts', '-id')
-            .values('direction')[:1]
-        )
         return (
             super()
             .get_queryset(request)
@@ -666,12 +780,8 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
                 # messages already uses, and `-id` only breaks a tie between
                 # two rows that carry the same free-text stamp. The limit on
                 # reading it as a clock is `WhoseTurnFilter`'s docstring.
-                last_direction=Subquery(latest, output_field=TextField()),
-                has_open_draft=Exists(
-                    Drafts.objects.filter(
-                        target_person=OuterRef('pk'), status__in=queue.OPEN_STATUSES
-                    )
-                ),
+                last_direction=_last_direction(),
+                has_open_draft=_has_open_draft(),
             )
         )
 
@@ -769,6 +879,7 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         'sent_count',
         'people_contacted',
         'people_replied',
+        'people_needing_reply',
         'daily_cap',
         'min_gap_min',
         'sent_24h',
@@ -788,6 +899,11 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         are aggregates over the ONE reverse relation `drafts` (the query
         name: `Drafts.campaign` declares no `related_name`), so Django reuses
         a single join and a campaign with three drafts reads 3 rather than 9.
+
+        `awaiting_reply_total` is the same distinct-person count as
+        `replied_total`, restricted to the people `_awaiting_reply_people`
+        selects (their message is the latest, no open draft of ours): an `IN`
+        over a subquery, so it stays inside the one statement.
 
         Annotated rather than read per row: per-row reads cost a query per
         figure per row, and the count then grows with the page — the
@@ -840,6 +956,14 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
                         ).values('person'),
                     ),
                 ),
+                awaiting_reply_total=Count(
+                    'drafts__target_person',
+                    distinct=True,
+                    filter=Q(
+                        drafts__status='sent',
+                        drafts__target_person__in=_awaiting_reply_people(),
+                    ),
+                ),
             )
         )
 
@@ -880,8 +1004,13 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         1. A person contacted in two campaigns counts in both, and a draft
         with no `target_person` counts for nobody. Zero reads `0`, not the
         empty marker.
+
+        A positive figure links to the People changelist filtered by this
+        campaign (`CampaignFilter`), which selects exactly those people.
         """
-        return obj.contacted_total
+        return _figure_link(
+            obj.contacted_total, 'admin:social_people_changelist', {'campaign': obj.pk}
+        )
 
     @admin.display(description='people replied', ordering='replied_total')
     def people_replied(self, obj):
@@ -895,8 +1024,34 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         counts, because `interactions.ts` is free text and is not compared.
         An inbound row with no person matches nobody. A person who is in two
         campaigns and replied once reads 1 in each.
+
+        ⚠️ Not a link, unlike `people_contacted` and `people_needing_reply`: the
+        People changelist has no "has any inbound message" filter, so a link
+        could only open a list wider than the number shown.
         """
         return obj.replied_total
+
+    @admin.display(description='needs a reply', ordering='awaiting_reply_total')
+    def people_needing_reply(self, obj):
+        """Contacted people (see `people_contacted`) who are waiting on us.
+
+        The campaign's reply worklist: people addressed by a SENT draft of this
+        campaign whose latest message is theirs and to whom no open draft of
+        ours is addressed — `_awaiting_reply_people`, the one definition behind
+        People's `needs a reply` turn state, so this figure is the row count of
+        the list it links to (`?campaign=<id>&turn=me`).
+
+        ⚠️ Attributed by PERSON, exactly like `people_replied`: a message cannot
+        be tied to a campaign's draft, so a person contacted in two campaigns
+        who wrote once needs a reply in both. "Latest" is the free-text `ts`
+        display order documented on `WhoseTurnFilter`, not a clock. Zero reads
+        a plain `0`; a positive figure links to the People changelist.
+        """
+        return _figure_link(
+            obj.awaiting_reply_total,
+            'admin:social_people_changelist',
+            {'campaign': obj.pk, 'turn': 'me'},
+        )
 
     @admin.display(description='sent, last 24h', ordering='sent_24h_total')
     def sent_24h(self, obj):
@@ -1204,23 +1359,6 @@ class AddonsAdmin(admin.ModelAdmin):
         """
         return obj.last_sent_at
 
-    @staticmethod
-    def _figure_link(total, changelist, query):
-        """`total` as an anchor to `changelist` filtered by `query`, or plain at zero.
-
-        ⚠️ Only the two figures whose rows the target changelist can select
-        exactly are linked: `failed` and `replies`. `sent_24h` is deliberately
-        NOT. It is a 24-hour window on `drafts.sent_at`, while
-        `interactions.ts` is text and the Interactions changelist has no
-        equivalent window, so a link would open a list larger than the number
-        shown.
-        """
-        if not total:
-            return total
-        return format_html(
-            '<a href="{}?{}">{}</a>', reverse(changelist), urlencode(query), total
-        )
-
     @admin.display(description='failed, last attempt', ordering='failed_total')
     def failed(self, obj):
         """Drafts whose LAST send attempt this add-on reported as failed.
@@ -1241,7 +1379,7 @@ class AddonsAdmin(admin.ModelAdmin):
         through `urlencode`, so one with a space or an `&` survives the query
         string, and the anchor through `format_html`, the module's convention.
         """
-        return self._figure_link(
+        return _figure_link(
             obj.failed_total,
             'admin:social_drafts_changelist',
             {'fail_addon__name__exact': obj.name},
@@ -1260,7 +1398,7 @@ class AddonsAdmin(admin.ModelAdmin):
         add-on and `direction=in`, which selects the same rows the count does
         (`Interactions.filter(addon=..., direction='in')`). Zero stays plain.
         """
-        return self._figure_link(
+        return _figure_link(
             obj.replies_total,
             'admin:social_interactions_changelist',
             {'addon__name__exact': obj.name, 'direction__exact': 'in'},
