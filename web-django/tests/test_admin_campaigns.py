@@ -47,8 +47,8 @@ Ten claims, each the behaviour rather than a configuration tuple:
      aggregate;
   8. each row states how many distinct PEOPLE were contacted in it (a SENT draft
      or an outbound message naming it) and how many of them have an inbound
-     interaction — replies attributed by person, because an inbound row names
-     no draft — counted once per person however many drafts, messages and
+     interaction that names the campaign or none (`_replied_in`; a reply naming
+     another campaign does not count) — counted once per person however many drafts, messages and
      replies there are, never for a draft that has not gone out,
      and at a cost that does not grow with the page;
   9. a `needs a reply` column states, per campaign, how many of those people are
@@ -1227,8 +1227,10 @@ class CampaignReplyFiguresTest(ReplySeedingTestCase):
     A reply is not tied to a campaign through `interactions.draft_id` or
     `in_reply_to` (`soc inbound` writes `direction='in'` rows without either),
     so the reply figure goes by person: `interactions.person` of an inbound
-    row, among the people contacted in the campaign (here through a SENT
-    draft's `target_person`; the message half is `CampaignImportedContactsTest`). The cost guard
+    row that names the campaign or none (`_replied_in`; the campaign-naming
+    shapes are in `CampaignImportedContactsTest`), among the people contacted in
+    the campaign (here through a SENT draft's `target_person`; the message half
+    is `CampaignImportedContactsTest`). The cost guard
     cannot see which people a figure counts, so these examples seed the
     shapes that separate the right rule from its near neighbours: several
     sent drafts to one person, a draft that has not gone out, an inbound row
@@ -1622,6 +1624,43 @@ class CampaignImportedContactsTest(ReplySeedingTestCase):
         self.assertEqual(self.figures('Import Alpha'), ('2', '1', '1'))
         self.assertEqual(self.people(f'?campaign={alpha}&turn=me'), [ann])
         self.assertEqual(self.people(f'?campaign={alpha}'), sorted([ann, bob]))
+
+    def test_a_reply_naming_one_campaign_counts_as_a_reply_in_that_campaign_only(self):
+        # Slice 25: Ann is contacted in both and answers Beta's message.
+        alpha, beta = self.campaign('Import Alpha'), self.campaign('Import Beta')
+        ann = self.person('ann')
+        self.outbound(ann, '2026-01-01 09:00', campaign_id=alpha)
+        self.outbound(ann, '2026-01-01 09:00', campaign_id=beta)
+        self.inbound(ann, '2026-01-02 09:00', campaign_id=beta)
+        self.assertEqual(self.figures('Import Alpha')[:2], ('1', '0'))
+        self.assertEqual(self.figures('Import Beta')[:2], ('1', '1'))
+
+    def test_a_reply_naming_no_campaign_counts_in_every_campaign_its_sender_was_contacted_in(self):
+        alpha, beta = self.campaign('Import Alpha'), self.campaign('Import Beta')
+        ann = self.person('ann')
+        self.outbound(ann, '2026-01-01 09:00', campaign_id=alpha)
+        self.outbound(ann, '2026-01-01 09:00', campaign_id=beta)
+        self.inbound(ann, '2026-01-02 09:00')
+        self.assertEqual(self.figures('Import Alpha')[:2], ('1', '1'))
+        self.assertEqual(self.figures('Import Beta')[:2], ('1', '1'))
+
+    def test_a_reply_naming_a_campaign_its_sender_was_not_contacted_in_counts_nowhere(self):
+        alpha, beta = self.campaign('Import Alpha'), self.campaign('Import Beta')
+        ann = self.person('ann')
+        self.outbound(ann, '2026-01-01 09:00', campaign_id=beta)
+        self.inbound(ann, '2026-01-02 09:00', campaign_id=alpha)
+        self.assertEqual(self.figures('Import Alpha')[:2], ('0', '0'))
+        self.assertEqual(self.figures('Import Beta')[:2], ('1', '0'))
+
+    def test_one_person_with_a_reply_per_campaign_counts_once_in_each(self):
+        alpha, beta = self.campaign('Import Alpha'), self.campaign('Import Beta')
+        ann = self.person('ann')
+        self.outbound(ann, '2026-01-01 09:00', campaign_id=alpha)
+        self.outbound(ann, '2026-01-01 09:00', campaign_id=beta)
+        self.inbound(ann, '2026-01-02 09:00', campaign_id=alpha)
+        self.inbound(ann, '2026-01-03 09:00', campaign_id=beta)
+        self.assertEqual(self.figures('Import Alpha')[:2], ('1', '1'))
+        self.assertEqual(self.figures('Import Beta')[:2], ('1', '1'))
 
     def test_each_linked_figure_equals_the_row_count_of_the_list_it_opens(self):
         alpha, beta = self.campaign('Import Alpha'), self.campaign('Import Beta')
