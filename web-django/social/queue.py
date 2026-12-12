@@ -219,3 +219,23 @@ def set_addon_limits(name, daily_cap, min_gap_min):
     """
     changed = Addons.objects.filter(pk=name).update(daily_cap=daily_cap, min_gap_min=min_gap_min)
     return Addons.objects.filter(pk=name).first() if changed else None
+
+
+def set_addon_note(name, note):
+    """Set the one-line `note` of the add-on `name`; `None` clears it to NULL.
+
+    The web twin of `soc addon --name <name> --note "<text>"`, with the one
+    thing the CLI cannot do: clear the note (`note = coalesce($3, addons.note)`
+    keeps the old text when no value is given). The caller has already stripped
+    and validated the text (one line, at most `views.ADDON_NOTE_MAX` characters)
+    and passes `None` for a blank; this function writes it as given.
+
+    ONE guarded UPDATE keyed on the primary key, touching `note` only: never
+    `enabled` (so it works on a paused add-on without resuming it), the pause
+    pair, `daily_cap`, `min_gap_min`, `created_at` or another row. An unknown
+    name changes nothing and registers nothing, since an UPDATE cannot insert.
+    Returns the row, or None when no such add-on exists (the caller answers
+    `NO_CHANGE`).
+    """
+    changed = Addons.objects.filter(pk=name).update(note=note)
+    return Addons.objects.filter(pk=name).first() if changed else None

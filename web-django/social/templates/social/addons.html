@@ -9,7 +9,8 @@ hands a paused add-on nothing. The page says what that does NOT do (recall,
 and refusing reports) because an operator who presses Pause on the strength of
 a guess about it is the failure this copy exists to prevent. The limits
 (daily cap, minimum gap) are edited here too, one form per card writing both
-together; registering stays with `soc addon`. The table's read-only detail page
+together, and a second form per card rewrites the one-line note (blank clears it); registering
+stays with `soc addon`. The table's read-only detail page
 is the admin's, linked from the heading and from each card.
 
 Each card's meta row also states the figures the limits are compared with, from
@@ -104,7 +105,7 @@ http(s) scheme.
 {% endif %}
 
 <main>
-<p class="help">«Pause» is the central stop for an add-on: a paused add-on is handed nothing by <code>soc approved --addon &lt;name&gt;</code>. It does not recall anything already handed out, and reports from a paused add-on (<code>soc sent</code>, <code>soc failed</code>, <code>soc inbound</code>) are still accepted. «Resume» clears the reason and lets it be handed work again. «Set limits» writes a card's daily cap and minimum gap together: blank means no limit, <code>0</code> hands out nothing (cap) or never waits (gap), and a cap withholds the whole <code>soc approved --addon</code> call while a gap refuses it. Registering a new add-on stays with <code>soc addon</code>.</p>
+<p class="help">«Pause» is the central stop for an add-on: a paused add-on is handed nothing by <code>soc approved --addon &lt;name&gt;</code>. It does not recall anything already handed out, and reports from a paused add-on (<code>soc sent</code>, <code>soc failed</code>, <code>soc inbound</code>) are still accepted. «Resume» clears the reason and lets it be handed work again. «Set limits» writes a card's daily cap and minimum gap together: blank means no limit, <code>0</code> hands out nothing (cap) or never waits (gap), and a cap withholds the whole <code>soc approved --addon</code> call while a gap refuses it. «Save note» rewrites only the one-line note (blank clears it) and touches nothing else. Registering a new add-on stays with <code>soc addon</code>.</p>
 <p class="help">The sent figures are the ones <code>soc pace --addon</code> and the daily-cap gate use: sends in the last 24 hours and the last send, counted from the draft's <code>sent_at</code>. The failed figures are last-attempt records, one per draft, overwritten by the next attempt and never cleared by a later send, so they are not a history of failures. Replies are the inbound reports the add-on filed; their last time is shown as it was reported.</p>
 {% if unattributed.sent or unattributed.failed %}
 <p class="unattributed" data-unattributed="1">Reported with no add-on named in the last 24 hours: {% if unattributed.sent %}<a href="{% url 'admin:social_interactions_changelist' %}?addon__isnull=True&amp;direction__exact=out">{{ unattributed.sent }} sent</a>{% else %}{{ unattributed.sent }} sent{% endif %}, {{ unattributed.failed }} failed. These count against no add-on's daily cap or minimum gap.{% if unattributed.sent %} (The linked list is all-time, not 24 hours.){% endif %}</p>
@@ -132,6 +133,12 @@ http(s) scheme.
     <label>daily cap <input type="text" name="daily_cap" value="{% if addon.daily_cap is not None %}{{ addon.daily_cap }}{% endif %}" placeholder="none" inputmode="numeric" aria-label="Daily cap for {{ addon.name }} (blank = none)"></label>
     <label>minimum gap (min) <input type="text" name="min_gap_min" value="{% if addon.min_gap_min is not None %}{{ addon.min_gap_min }}{% endif %}" placeholder="none" inputmode="numeric" aria-label="Minimum gap in minutes for {{ addon.name }} (blank = none)"></label>
     <button class="btn" type="submit">Set limits</button>
+  </form>
+  <form class="limits" method="post" action="{% url 'queue_addons_note' %}">
+    {% csrf_token %}
+    <input type="hidden" name="name" value="{{ addon.name }}">
+    <input type="text" name="note" value="{{ addon.note|default_if_none:'' }}" maxlength="500" placeholder="what this add-on does" aria-label="Note for {{ addon.name }} (blank clears it)">
+    <button class="btn" type="submit">Save note</button>
   </form>
   {% if not addon.enabled %}
   <div class="reason">Paused{% if addon.disabled_at %} since {{ addon.disabled_at|date:"Y-m-d H:i" }}{% endif %}{% if addon.disabled_reason %}: {{ addon.disabled_reason }}{% else %} — no reason recorded{% endif %}</div>

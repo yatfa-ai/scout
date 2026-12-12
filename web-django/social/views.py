@@ -571,9 +571,9 @@ def _apply_template(request, transition):
 # page and template rather than a section of `queue_page`, whose statement
 # counts are pinned by tests. The page is a roster of the registry with a
 # Pause / Resume lever and a "Set limits" form per row; it registers nothing
-# (registering stays with `soc addon`) and edits no `note`.
-# `social.queue.pause_addon` / `resume_addon` / `set_addon_limits` carry the
-# write rules.
+# (registering stays with `soc addon`), and a "Save note" form rewrites the one-line `note`.
+# `social.queue.pause_addon` / `resume_addon` / `set_addon_limits` / `set_addon_note`
+# carry the write rules.
 
 
 @staff_member_required
@@ -683,4 +683,33 @@ def set_addon_limits(request):
             )
         return redirect('queue_addons')
     row = queue.set_addon_limits(_addon_name(request), parsed['daily_cap'], parsed['min_gap_min'])
+    return _back_to_addons(request, row)
+
+
+ADDON_NOTE_MAX = 500
+
+
+@require_POST
+@staff_member_required
+def set_addon_note(request):
+    """`POST /queue/addons/note/`: rewrite the one-line note, or write nothing.
+
+    The posted text is stripped; blank stores NULL (the way to clear a note,
+    which `soc addon --note` cannot do). A value containing CR, LF or NUL, or
+    longer than `ADDON_NOTE_MAX` characters, is refused with a message naming
+    the field and nothing is written: it is never truncated.
+    """
+    note = request.POST.get('note', '').strip()
+    if any(char in note for char in ('\r', '\n', '\x00')):
+        messages.error(
+            request, 'note: must be a single line without line breaks or NUL — nothing was changed'
+        )
+        return redirect('queue_addons')
+    if len(note) > ADDON_NOTE_MAX:
+        messages.error(
+            request,
+            f'note: at most {ADDON_NOTE_MAX} characters ({len(note)} given) — nothing was changed',
+        )
+        return redirect('queue_addons')
+    row = queue.set_addon_note(_addon_name(request), note or None)
     return _back_to_addons(request, row)

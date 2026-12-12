@@ -1,4 +1,4 @@
-"""The add-on levers: `queue.pause_addon` / `resume_addon` / `set_addon_limits` and `/queue/addons/`.
+"""The add-on levers: `queue.pause_addon` / `resume_addon` / `set_addon_limits` / `set_addon_note` and `/queue/addons/`.
 
 `bin/soc.mjs#commands.addon` was the only writer of `addons.enabled`, which made
 the operator's central stop for a misbehaving add-on a shell-only gesture. This
@@ -19,6 +19,9 @@ to leave there:
      to a write route, a CSRF token required, anonymous requests refused;
   5. parity with the CLI — a row paused through the web equals one paused with
      `soc addon --enabled false --reason` on the columns the CLI test pins;
+  7. the note form — see `NoteTest`: only `note` is written (a paused add-on stays
+     paused, limits stay), blank stores NULL, a multi-line, NUL-bearing or over-long
+     value is refused with nothing written, an unknown name registers nothing;
   6. the limits form — both limits written together and only those two columns
      (a paused add-on stays paused), blank or `none` is NULL, `0` a measured
      zero, anything else refused with NOTHING written for either field, an
@@ -177,10 +180,26 @@ if out['location']:
 print(json.dumps(out))
 """
 
+POST_NOTE = HTTP_PRELUDE + """
+payload = {'name': os.environ['PROBE_NAME']}
+if 'PROBE_NOTE_JSON' in os.environ:
+    payload['note'] = json.loads(os.environ['PROBE_NOTE_JSON'])
+if os.environ.get('PROBE_ANONYMOUS') == '1':
+    client = Client()
+else:
+    client = operator_client()
+
+response = client.post(reverse('queue_addons_note'), payload)
+out = {'status': response.status_code, 'location': response.headers.get('Location')}
+if out['location']:
+    out['html'] = client.get(out['location']).content.decode('utf-8')
+print(json.dumps(out))
+"""
+
 GET_AND_ANONYMOUS = HTTP_PRELUDE + """
 staff = operator_client()
 anonymous = Client()
-routes = ('queue_addons_pause', 'queue_addons_resume', 'queue_addons_limits')
+routes = ('queue_addons_pause', 'queue_addons_resume', 'queue_addons_limits', 'queue_addons_note')
 out = {'staff_get': {name: staff.get(reverse(name)).status_code for name in routes}}
 out['anonymous_get'] = {name: anonymous.get(reverse(name)).status_code for name in routes}
 response = anonymous.get(reverse('queue_addons'))
@@ -278,6 +297,12 @@ class AddonLeverTestCase(unittest.TestCase):
         if min_gap_min is not None:
             overrides['PROBE_MIN_GAP_MIN'] = min_gap_min
         return self.probe(POST_LIMITS, PROBE_NAME=name, **overrides)
+
+    def note(self, name, note=None, **overrides):
+        """POST the note form; `note=None` is a form with no `note` field at all."""
+        if note is not None:
+            overrides['PROBE_NOTE_JSON'] = json.dumps(note)
+        return self.probe(POST_NOTE, PROBE_NAME=name, **overrides)
 
     def others_unchanged(self, name):
         """Every row except `name` equals its seeded state: the positive control."""
@@ -539,7 +564,10 @@ class RoutesTest(AddonLeverTestCase):
     def test_a_get_to_a_write_route_is_405_and_an_anonymous_visitor_is_sent_to_login(self):
         out = self.probe(GET_AND_ANONYMOUS)
 
-        routes = {'queue_addons_pause': 405, 'queue_addons_resume': 405, 'queue_addons_limits': 405}
+        routes = {
+            'queue_addons_pause': 405, 'queue_addons_resume': 405,
+            'queue_addons_limits': 405, 'queue_addons_note': 405,
+        }
         self.assertEqual(out['staff_get'], routes)
         self.assertEqual(
             out['anonymous_get'], routes,
@@ -760,6 +788,189 @@ print(json.dumps([q['sql'] for q in captured.captured_queries if q['sql'].starts
             HTTP_PRELUDE + """
 response = operator_client(csrf=True).post(
     reverse('queue_addons_limits'), {'name': 'alpha', 'daily_cap': '1', 'min_gap_min': '1'})
+print(json.dumps({'status': response.status_code}))
+"""
+        )
+        self.assertEqual(out['status'], 403)
+        self.assertEqual(_registry(), baseline)
+
+
+class NoteTest(AddonLeverTestCase):
+    def assert_only_note_changed(self, name, note):
+        was = next(r for r in baseline if r['name'] == name)
+        row = self.row(name)
+        self.assertEqual(row['note'], note)
+        for column in COLUMNS.split(', '):
+            if column == 'note':
+                continue
+            with self.subTest(column=column):
+                self.assertEqual(row[column], was[column])
+        self.others_unchanged(name)
+
+    def card(self, name):
+        html = self.probe(RENDER_PAGE)['html']
+        chunks = re.findall(r'<article class="card[^"]*">.*?</article>', html, re.S)
+        return next(c for c in chunks if f'<h2>{name}</h2>' in c)
+
+    def test_a_note_saved_on_an_active_add_on_changes_only_the_note(self):
+        out = self.note('alpha', 'now sends the monthly digest')
+
+        self.assertEqual((out['status'], out['location']), (302, '/queue/addons/'))
+        self.assert_only_note_changed('alpha', 'now sends the monthly digest')
+        self.assertTrue(self.row('alpha')['enabled'])
+        self.assertNotIn('nothing was changed', out['html'])
+        self.assertIn('now sends the monthly digest', self.card('alpha'))
+
+    def test_a_note_saved_on_a_paused_add_on_does_not_resume_it_or_touch_its_limits_or_reason(self):
+        self.note('gamma', 'paused, but described better')
+
+        self.assert_only_note_changed('gamma', 'paused, but described better')
+        row = self.row('gamma')
+        self.assertFalse(row['enabled'])
+        self.assertEqual(row['disabled_reason'], 'paused earlier by the operator')
+        self.assertIsNotNone(row['disabled_at'])
+        self.assertEqual((row['daily_cap'], row['min_gap_min']), (3, 60))
+
+    def test_a_blank_note_stores_null_and_the_card_shows_no_note_line(self):
+        self.assertIn('class="note"', self.card('alpha'))
+        for index, blank in enumerate(('', '   ')):
+            with self.subTest(blank=blank):
+                database.sql("update addons set note = 'something' where name = 'alpha'")
+                self.note('alpha', blank)
+                self.assertIsNone(self.row('alpha')['note'], 'blank must be NULL, not the empty string')
+                self.assert_only_note_changed('alpha', None)
+                self.assertNotIn('class="note"', self.card('alpha'))
+        self.assertEqual(
+            database.sql("select count(*) as n from addons where note = ''")[0]['n'], 0
+        )
+
+    def test_a_form_with_no_note_field_clears_like_a_blank_one(self):
+        self.note('alpha')
+        self.assert_only_note_changed('alpha', None)
+
+    def test_surrounding_whitespace_is_stripped_and_inner_spacing_kept(self):
+        self.note('alpha', '  \t keeps  inner   spacing \t ')
+        self.assert_only_note_changed('alpha', 'keeps  inner   spacing')
+
+    def test_the_longest_allowed_note_is_accepted(self):
+        text = 'x' * 500
+        self.note('alpha', text)
+        self.assert_only_note_changed('alpha', text)
+
+    def test_a_note_with_a_line_break_or_nul_is_refused_with_nothing_written(self):
+        cases = {'LF': 'one\ntwo', 'CR': 'one\rtwo', 'CRLF': 'one\r\ntwo', 'NUL': 'one\x00two'}
+        for label, text in cases.items():
+            with self.subTest(case=label):
+                out = self.note('alpha', text)
+                self.assertEqual((out['status'], out['location']), (302, '/queue/addons/'))
+                self.assertIn('note: must be a single line', out['html'])
+                self.assertIn('nothing was changed', out['html'])
+                self.assertEqual(_registry(), baseline)
+
+    def test_a_note_of_501_characters_is_refused_not_truncated(self):
+        out = self.note('alpha', 'x' * 501)
+
+        self.assertIn('note: at most 500 characters (501 given)', out['html'])
+        self.assertIn('nothing was changed', out['html'])
+        self.assertEqual(_registry(), baseline)
+
+    def test_an_unknown_name_changes_nothing_registers_nothing_and_says_so(self):
+        out = self.note('no-such-addon', 'ghost')
+
+        self.assertEqual(_registry(), baseline)
+        self.assertEqual(
+            database.sql("select count(*) as n from addons where name = 'no-such-addon'")[0]['n'], 0
+        )
+        self.assertIn(self.lever('pause', 'gamma')['no_change'], out['html'])
+
+    def test_a_missing_name_changes_nothing(self):
+        out = self.note('', 'ghost')
+        self.assertEqual(out['status'], 302)
+        self.assertEqual(_registry(), baseline)
+
+    def test_html_in_a_note_is_escaped_on_the_card(self):
+        self.note('alpha', '<script>alert(1)</script> & <b>bold</b>')
+
+        card = self.card('alpha')
+        self.assertNotIn('<script>', card)
+        self.assertNotIn('<b>bold</b>', card)
+        self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt; &amp; &lt;b&gt;bold&lt;/b&gt;', card)
+
+    def test_every_card_has_a_save_note_form_prefilled_with_its_note(self):
+        html = self.probe(RENDER_PAGE)['html']
+        chunks = re.findall(r'<article class="card[^"]*">.*?</article>', html, re.S)
+        self.assertEqual(len(chunks), 4)
+        prefilled = {}
+        for chunk in chunks:
+            name = re.search(r'<h2>(.*?)</h2>', chunk).group(1)
+            with self.subTest(addon=name):
+                self.assertIn('action="/queue/addons/note/"', chunk)
+                self.assertIn('Save note', chunk)
+                self.assertIn('placeholder="what this add-on does"', chunk)
+                self.assertIn('csrfmiddlewaretoken', chunk)
+                form = re.search(r'<form[^>]*action="/queue/addons/note/".*?</form>', chunk, re.S).group(0)
+                self.assertIn(f'name="name" value="{name}"', form)
+                prefilled[name] = re.search(r'name="note" value="([^"]*)"', form).group(1)
+        self.assertEqual(
+            prefilled,
+            {'alpha': 'sends the weekly digest', 'beta': 'the sibling add-on',
+             'gamma': 'already paused one', 'delta': ''},
+        )
+
+    def test_the_page_help_says_what_save_note_does(self):
+        html = self.probe(RENDER_PAGE)['html']
+        self.assertIn('«Save note» rewrites only the one-line note', html)
+        self.assertIn('blank clears it', html)
+
+    def test_it_is_one_update_on_the_primary_key_touching_only_the_note(self):
+        out = self.probe(
+            PRELUDE_QUERIES + """
+with CaptureQueriesContext(connection) as captured:
+    queue.set_addon_note('alpha', 'fresh')
+print(json.dumps([q['sql'] for q in captured.captured_queries if q['sql'].startswith('UPDATE')]))
+"""
+        )
+        self.assertEqual(len(out), 1, out)
+        sql = out[0]
+        self.assertRegex(sql, r"^UPDATE \"addons\" SET \"note\" = 'fresh' WHERE \"addons\".\"name\" = 'alpha'$")
+        for column in ('enabled', 'disabled_reason', 'disabled_at', 'daily_cap', 'min_gap_min',
+                       'created_at'):
+            self.assertNotIn(f'"{column}" =', sql)
+
+    def test_the_page_statement_count_does_not_grow_with_the_registry(self):
+        few = self.probe(RENDER_PAGE)['statements']
+        for index in range(30):
+            database.sql(
+                "insert into addons (name, note) values (%s, 'bulk')", (f'bulk-note-{index:02d}',)
+            )
+        self.assertEqual(self.probe(RENDER_PAGE)['statements'], few)
+
+    def test_an_anonymous_post_is_redirected_to_login_and_writes_nothing(self):
+        out = self.note('alpha', 'nope', PROBE_ANONYMOUS='1')
+        self.assertEqual(out['status'], 302)
+        self.assertTrue(out['location'].startswith('/admin/login/'), out['location'])
+        self.assertEqual(_registry(), baseline)
+
+    def test_a_non_staff_post_is_refused_and_writes_nothing(self):
+        out = self.probe(
+            HTTP_PRELUDE + """
+user, _ = User.objects.get_or_create(
+    username='queue-addons-tests-nonstaff', defaults={'is_staff': False, 'is_active': True})
+client = Client()
+client.force_login(user)
+response = client.post(reverse('queue_addons_note'), {'name': 'alpha', 'note': 'nope'})
+print(json.dumps({'status': response.status_code, 'location': response.headers.get('Location')}))
+"""
+        )
+        self.assertEqual(out['status'], 302)
+        self.assertTrue(out['location'].startswith('/admin/login/'), out['location'])
+        self.assertEqual(_registry(), baseline)
+
+    def test_a_post_without_a_csrf_token_is_refused_and_writes_nothing(self):
+        out = self.probe(
+            HTTP_PRELUDE + """
+response = operator_client(csrf=True).post(
+    reverse('queue_addons_note'), {'name': 'alpha', 'note': 'nope'})
 print(json.dumps({'status': response.status_code}))
 """
         )
