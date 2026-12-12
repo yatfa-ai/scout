@@ -552,6 +552,7 @@ about who is calling (identity is still a claim).
   `soc pace --campaign <id>` for its `sent_24h` and `mins_since_last`: `sent_24h` at or above
   `daily_cap` is the cap, `mins_since_last` below `min_gap_min` is the gap. `soc show <id>` reads a
   draft, not its campaign.
+  For the add-on's own gate (paused, daily cap, minimum gap) the "hand-out now" line on each `/queue/addons/` card says which of the three would refuse a call now, with the minutes left on a gap; "open" there means the gate would not refuse, not that rows will come.
 - **Only `soc inbound` is retry-safe,** the batch form included. A retried `soc sent` or `soc failed` exits 3.
 - **An unknown id is not an error** on `soc sent` and `soc failed`: exit 0, `no such draft`.
 - **The hand-out is not a lease.** Nothing is reserved between two calls.

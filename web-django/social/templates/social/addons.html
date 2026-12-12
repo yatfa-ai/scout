@@ -16,7 +16,15 @@ Each card's meta row also states the figures the limits are compared with, from
 `social.addon_figures.annotate_figures` (the same annotation the admin changelist
 reads, riding the one registry query): sent in the last 24 hours, last sent,
 failed drafts with the newest reason, and replies. They are stated, never judged:
-no verdict, no at-cap colour, no stale flag.
+no at-cap colour, no stale flag, no health verdict.
+
+The one line under the meta row is the only thing judged, and what it judges is
+narrow: `social.addon_figures.handout_now` applies `commands.approved`'s own
+refusals in its own order (paused, daily cap, minimum gap) to those figures and
+says what the GATE would answer now. "Open" means the gate would not refuse a
+call; it does not say rows will come, because an empty queue and each campaign's
+own paused / cap / gap rules still decide what an unrefused call returns. It is
+a fact in plain text, never a colour.
 
 Every href here is an in-app path minted by `{% url %}`: the page-wide rule in
 `tests/test_queue_target_url_link.py` is that an anchor starts with `/` or an
@@ -45,7 +53,7 @@ http(s) scheme.
   .state.off { color:var(--warn); border-color:var(--warn); font-weight:600; }
   .meta { display:flex; gap:10px; flex-wrap:wrap; margin:8px 0; }
   .tag { border:1px solid var(--line); border-radius:6px; padding:0 8px; }
-  .reason { margin:8px 0; }
+  .reason, .handout { margin:8px 0; }
   .actions { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; align-items:flex-start; }
   .actions form { display:flex; gap:6px; align-items:flex-start; margin:0; flex-wrap:wrap; }
   .btn { border:1px solid var(--line); background:var(--card); color:var(--ink); border-radius:8px; padding:8px 14px; font:inherit; cursor:pointer; }
@@ -104,6 +112,7 @@ http(s) scheme.
     <span class="tag">replies: {{ addon.replies_total }}{% if addon.replies_total %} · last: {{ addon.last_reply_ts }}{% endif %}</span>
     <a href="{% url 'admin:social_addons_change' addon.pk|admin_urlquote %}">details</a>
   </div>
+  <div class="handout" data-handout="{{ addon.handout.key }}">Hand-out now: {{ addon.handout.sentence }}{% if addon.handout.key == 'open' %} (This is the gate only: an empty queue or a campaign's own pause, cap or gap can still hand out nothing.){% endif %}</div>
   <form class="limits" method="post" action="{% url 'queue_addons_limits' %}">
     {% csrf_token %}
     <input type="hidden" name="name" value="{{ addon.name }}">
