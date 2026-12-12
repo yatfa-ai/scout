@@ -109,6 +109,13 @@ test('commands are the contract:commands table, and each one\'s flags equal what
   }
 });
 
+test('soc contract lists --draft (and --reply-to) among the inbound flags', () => {
+  const { json } = contractOutput();
+  assert.ok(json.commands.inbound.includes('--draft'), `inbound flags: ${json.commands.inbound.join(' ')}`);
+  assert.ok(json.commands.inbound.includes('--reply-to'));
+  assert.equal(json.contract_version, 1, 'the addition is additive: the contract version stays 1');
+});
+
 test('exit_codes names 0, 1, 2 and 3, each with a one-line meaning', () => {
   const { json } = contractOutput();
   assert.deepEqual(Object.keys(json.exit_codes), ['0', '1', '2', '3']);

@@ -363,7 +363,7 @@ An unknown id: exit 0, `no such draft`.
 Not retry-safe. A second `soc failed` for the same draft exits 3, because the draft is now
 `waiting`.
 
-### `soc inbound --network <network> --text "..." [--id <key>] [--person <id>] [--url <url>] [--reply-to <interaction id>] [--kind <kind>] [--ts "<YYYY-MM-DD HH:MM>"] [--note "..."] [--addon <name>]`
+### `soc inbound --network <network> --text "..." [--id <key>] [--person <id>] [--url <url>] [--reply-to <interaction id> | --draft <draft id>] [--kind <kind>] [--ts "<YYYY-MM-DD HH:MM>"] [--note "..."] [--addon <name>]`
 
 A reply — or any other inbound message — arrived. It needs no draft.
 
@@ -378,7 +378,7 @@ UTC minute. One in-interaction (`direction` `in`) is written. The receipt:
 ```
 
 Retry-safe, the only one of the three. The id of the new row is `--id` when given, and otherwise
-derived from the report's own content: network, `ts`, kind, person, url, reply-to and text. A report
+derived from the report's own content: network, `ts`, kind, person, url, reply-to (a `--draft` counts as the interaction it resolves to) and text. A report
 whose id already exists stores nothing and answers `"inserted": false`, at exit 0 — never an
 error, never a second row.
 
@@ -387,6 +387,17 @@ one a minute later is a new message. Pass your own `--id` to make a retry safe f
 
 `--addon` is not part of that derived id: who reports a reply does not make it a different reply. A
 retry that names another add-on, or none, is still the same row and keeps its first attribution.
+
+**`--draft <id>` says which draft the reply answers.** An add-on holds the draft id from the
+hand-out, but not the date `soc sent` stamped into the out-interaction's id
+(`<network>-<YYYYMMDD>-d<draft id>`), so it cannot spell `--reply-to` for a message it sent. Pass
+`--draft <the id it was handed>` and Scout looks the out-interaction up and stores its id as
+`in_reply_to`: the reply is then threaded to the message. In the id derivation above, the reply-to
+that goes in is that resolved interaction id, so `--draft 7` and `--reply-to <the `interaction`
+of that draft's `soc sent` receipt>` are the same report: one row, and the second answers `"inserted": false`. The inbound
+row itself carries no draft id of its own. `--draft` together with `--reply-to` is exit 2, as is a
+`--draft` that is not a number. A draft that does not exist, or that was never reported sent (it
+has no out-interaction), is exit 3 with one line on stderr and nothing written.
 
 Two values the database refuses end in exit 1: a `--network` other than `linkedin`, `x` or
 `reddit`, and a `--reply-to` that names no existing interaction.
@@ -400,7 +411,8 @@ stored prefix behind when it dies halfway.
 
 Each line is a JSON object using the flag names without the dashes, with `--reply-to` spelled
 `reply_to`: `network` and `text` (required, non-empty), and optionally `id`, `person`, `url`,
-`reply_to`, `kind`, `ts`, `note`. Every value is a string. The defaults are the flag form's: `kind` is
+`reply_to`, `draft`, `kind`, `ts`, `note`. Every value is a string. `draft` is the flag form's
+`--draft`: the id of the draft this reply answers (a line carrying both `draft` and `reply_to` is exit 2). The defaults are the flag form's: `kind` is
 `reply`, and `ts` is the current UTC minute, read once per run so every line without a `ts` shares it.
 
 ```
@@ -414,9 +426,11 @@ are skipped.
 
 **The file is checked whole before the first write.** A line that is not a JSON object, a key
 outside the list above, a value that is not a string, a missing or empty `network` or `text`, or an
-empty `id` is exit 2: one line on stderr naming the 1-based line (an unknown key also names the
-accepted keys), nothing on stdout, nothing written. An unregistered `--addon` is exit 3, also before
-any write. An empty file is exit 0 with `"count": 0`.
+empty `id`, a line carrying both `draft` and `reply_to`, or a `draft` that is not a number is exit 2:
+one line on stderr naming the 1-based line (an unknown key also names the accepted keys), nothing on
+stdout, nothing written. An unregistered `--addon` is exit 3, also before any write, and so is a
+`draft` that names no draft or one never reported sent (the line is named; every distinct draft of the
+file is looked up in one query before the first write, so the file stays all or nothing). An empty file is exit 0 with `"count": 0`.
 
 **One transaction.** If the database refuses a line (a `network` other than `linkedin`, `x` or
 `reddit`, a `reply_to` that names no interaction) the whole file is rolled back and the call is exit 1

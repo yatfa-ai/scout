@@ -193,7 +193,7 @@ test('an unknown key on line 2 is exit 2, stderr names line 2 and the accepted k
     const r = await soc(['inbound', '--file', file]);
     assert.equal(r.code, 2, r.output);
     assert.equal(r.stdout, '');
-    assert.match(r.stderr, /line 2: unknown key "colour"; accepted: network text id person url reply_to kind ts note/);
+    assert.match(r.stderr, /line 2: unknown key "colour"; accepted: network text id person url reply_to draft kind ts note/);
     assert.equal((await rowsFor(post)).length, 0, 'validation precedes the first write: line 1 is not stored');
   });
 
