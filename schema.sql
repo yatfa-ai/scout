@@ -294,6 +294,19 @@ UPDATE questions SET status = 'watching' WHERE status = U&'\043d\0430\0431\043b\
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS daily_cap   int CHECK (daily_cap >= 0);
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS min_gap_min int CHECK (min_gap_min >= 0);
 
+-- The campaign's RAMP: how many 24-hour steps `daily_cap` takes to be reached from the campaign's
+-- first send, so a new campaign is not allowed its full quota in its first hour. Nullable with no
+-- default: NULL is no ramp (what every campaign created before this reads as), and a ramp only
+-- LOWERS the cap -- it does nothing while `daily_cap` is NULL. 0 is refused (a ramp has at least
+-- one day); there is no measured-zero state here.
+--
+-- The rule is enforced at bin/soc.mjs#commands.approved, on the DATABASE clock and without any
+-- timezone: first_sent_at is the earliest `sent_at` among the campaign's drafts with status 'sent';
+-- ramp_day = greatest(1, floor(seconds since first_sent_at / 86400) + 1), and a campaign that has
+-- never sent is on day 1; effective_cap = ceil(daily_cap * least(ramp_day, ramp_days) / ramp_days)
+-- in integer arithmetic (a cap of 30 over 5 days is 6, 12, 18, 24, 30). `daily_cap = 0` stays 0.
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS ramp_days int CHECK (ramp_days >= 1);
+
 -- Templates: a place to STORE the text of an outreach message that is written once for a
 -- campaign and meant for many targets. Nothing reads this table to build a draft and nothing
 -- substitutes a placeholder. A human approves a template's TEXT, once, on the web page

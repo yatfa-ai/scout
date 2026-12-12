@@ -50,6 +50,11 @@
 //   * the database's own refusal. A hand-written `-1` is refused by the CHECK, so a nonsense limit
 //     cannot be stored even where no form validates it.
 //
+// The ramp (`campaigns.ramp_days`, scout-227) is pinned in the block at the end of this file: the
+// schema, the 6/12/18/24/30 steps, day 1 for a never-sent campaign, rounding up, NULL cap and zero
+// cap, a NULL ramp unchanged, sent_24h still subtracted, interleaved ramps, and the gap and
+// lifecycle clauses still winning.
+//
 // Not pinned here: the add-on gate itself (test/soc-addon-registry.test.mjs), the lifecycle clause
 // and the row's eight-key contract (test/soc-campaign-lifecycle.test.mjs), and the export/import
 // round trip (test/import-ledger.test.mjs, whose campaigns example carries both limits).
@@ -468,4 +473,190 @@ test('a registered, unpaused, unlimited add-on is handed the same trimmed rows t
     assert.deepEqual(ids(bare), [flowing], 'premise: the bare call is trimmed by the campaign cap');
     assert.deepEqual(gated, bare, 'the add-on gate must hand out the same rows, keys and order');
     assert.ok(!ids(gated).includes(held), 'and must not release what the campaign cap withheld');
+  });
+
+// ---- the ramp (`campaigns.ramp_days`) ----------------------------------------------------------
+//
+// The cap in the trim is `effective_cap = ceil(daily_cap * least(ramp_day, ramp_days) / ramp_days)`,
+// where ramp_day counts 24-hour steps of the DATABASE clock from the campaign's first send (the
+// earliest `sent_at` among its drafts with status 'sent') plus one, and a campaign that has never
+// sent is on day 1. `sent_24h` is still subtracted from that cap.
+
+const setRamp = (campaignId, rampDays) => sql(
+  `update campaigns set ramp_days = $2 where id = $1`, [campaignId, rampDays]);
+
+// Bulk approved drafts, written with SQL: the ramp examples queue far more than a cap's worth of
+// drafts and one `soc add` process per draft would make them crawl. `approved_at` runs oldest
+// first in insertion order, so ids come back in the order the hand-out hands them out.
+async function approvedBulk(campaignId, count, tag = 'ramp') {
+  return (await sql(
+    `insert into drafts (network, kind, body, target_note, status, approved_at, campaign_id)
+     select 'linkedin', 'comment', $3 || ' ' || g, $3 || ' ' || g, 'approved',
+            now() - make_interval(secs => $2 - g), $1
+       from generate_series(1, $2::int) g
+     returning id`, [campaignId, count, tag])).map(r => Number(r.id)).sort((a, b) => a - b);
+}
+
+// Backdated SENT drafts for a campaign, straight into the table: `n` sends, all stamped
+// `hoursAgo` hours ago (so inside the 24-hour window when `hoursAgo` is under 24).
+async function sentAt(campaignId, hoursAgo, n = 1) {
+  await sql(
+    `insert into drafts (network, kind, body, target_note, status, approved_at, sent_at, campaign_id)
+     select 'linkedin', 'comment', 'sent ' || g, 'sent ' || g, 'sent',
+            now() - make_interval(hours => $2::int, mins => 5), now() - make_interval(hours => $2::int), $1
+       from generate_series(1, $3::int) g`, [campaignId, hoursAgo, n]);
+}
+
+test('the ramp column is added once, nullable, with no default and a CHECK that refuses 0 and -1 and accepts 1',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    await reset();
+    const id = await campaign('Ramp schema', 'active', 30);
+    await setRamp(id, 4);
+    const before = await sql('select * from campaigns order by id');
+    const again = await soc(['migrate']);
+    assert.equal(again.code, 0, `the second soc migrate failed:\n${again.output}`);
+    assert.deepEqual(await sql('select * from campaigns order by id'), before,
+      'a repeated migrate must leave every campaign exactly as it was, ramp included');
+
+    assert.deepEqual(await sql(`select column_name, is_nullable, data_type, column_default
+                                  from information_schema.columns
+                                 where table_name = 'campaigns' and column_name = 'ramp_days'`),
+      [{ column_name: 'ramp_days', is_nullable: 'YES', data_type: 'integer', column_default: null }],
+      'ramp_days must be a nullable integer with no default');
+    const checks = (await sql(`select conname from pg_constraint
+                                where conrelid = 'campaigns'::regclass and contype = 'c'`)).map(r => r.conname);
+    assert.deepEqual(checks.filter(n => n.includes('ramp_days')), ['campaigns_ramp_days_check'],
+      'the ramp must carry exactly one CHECK after two migrates');
+    await assert.rejects(() => setRamp(id, 0), /campaigns_ramp_days_check/, '0 must be refused by the database');
+    await assert.rejects(() => setRamp(id, -1), /campaigns_ramp_days_check/, '-1 must be refused by the database');
+    await setRamp(id, 1);
+    assert.equal((await sql('select ramp_days from campaigns where id = $1', [id]))[0].ramp_days, 1, '1 must be accepted');
+  });
+
+test('a cap of 30 over 5 days hands out 6, 12, 18, 24 and 30 as the first send ages 0, 25, 49, 73 and 97 hours (200 stays at 30)',
+  { timeout: 120_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    // The day boundaries are 24-hour steps from the FIRST send, on the database clock. The first
+    // send at 0 hours is itself inside the 24-hour window, so it spends one of the day-1 six; every
+    // other age is outside the window and the whole effective cap is the balance.
+    const cases = [[0, 6 - 1], [25, 12], [49, 18], [73, 24], [97, 30], [200, 30]];
+    for (const [hours, expected] of cases) {
+      await reset();
+      const id = await campaign(`Ramp ${hours}h`, 'active', 30);
+      await setRamp(id, 5);
+      await sentAt(id, hours);
+      const queued = await approvedBulk(id, 40);
+      const out = ids(await handedOut());
+      assert.deepEqual(out, queued.slice(0, expected),
+        `first send ${hours}h ago: expected the ${expected} oldest of 40 approved drafts, got ${out.length}`);
+    }
+  });
+
+test('a campaign that has never sent is on day 1 of its ramp, and a ramp of 1 day is no ramp',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    await reset();
+    const fresh = await campaign('Never sent, ramped', 'active', 30);
+    const flat = await campaign('One-day ramp', 'active', 30);
+    await setRamp(fresh, 5);
+    await setRamp(flat, 1);
+    const freshQueue = await approvedBulk(fresh, 40, 'fresh');
+    const flatQueue = await approvedBulk(flat, 40, 'flat');
+    const out = ids(await handedOut());
+    assert.deepEqual(out.filter(i => freshQueue.includes(i)), freshQueue.slice(0, 6),
+      'a never-sent campaign hands out day 1: ceil(30 * 1 / 5) = 6');
+    assert.deepEqual(out.filter(i => flatQueue.includes(i)), flatQueue.slice(0, 30),
+      'ramp_days = 1 is the full cap from the first hour');
+  });
+
+test('the ramp rounds UP: a cap of 7 over 3 days is 3, 5 and 7',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    for (const [hours, expected] of [[null, 3], [30, 5], [60, 7]]) {
+      await reset();
+      const id = await campaign(`Ceil ${hours}`, 'active', 7);
+      await setRamp(id, 3);
+      if (hours !== null) await sentAt(id, hours);
+      const queued = await approvedBulk(id, 20);
+      assert.deepEqual(ids(await handedOut()), queued.slice(0, expected),
+        `ceil(7 * day / 3) with the first send ${hours}h ago must hand out ${expected}`);
+    }
+  });
+
+test('a ramp with daily_cap NULL hands out the whole queue, and daily_cap 0 with a ramp hands out nothing',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    await reset();
+    const open = await campaign('Ramp, no cap', 'active', null);
+    const zero = await campaign('Ramp, cap zero', 'active', 0);
+    await setRamp(open, 5);
+    await setRamp(zero, 5);
+    await sentAt(zero, 100);
+    const openQueue = await approvedBulk(open, 12, 'open');
+    await approvedBulk(zero, 5, 'zero');
+    assert.deepEqual(ids(await handedOut()), openQueue,
+      'a ramp only lowers a cap: with no cap the whole queue is handed out, and the capped-at-zero campaign hands out nothing');
+  });
+
+test('a NULL ramp is byte-identical to today, and sent_24h is still subtracted from the ramped cap',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    await reset();
+    const plain = await campaign('No ramp', 'active', 8);
+    const queued = await approvedBulk(plain, 12);
+    await sentAt(plain, 1, 3);
+    const unramped = await handedOut();
+    assert.deepEqual(ids(unramped), queued.slice(0, 5), 'no ramp: cap 8 minus 3 sent in 24 hours = 5');
+
+    // The same campaign with a ramp that has finished (first send 1h ago is day 1, so use an old
+    // first send) hands out the same rows, keys and order.
+    await sentAt(plain, 150);
+    await setRamp(plain, 5);
+    assert.deepEqual(await handedOut(), unramped,
+      'a completed ramp (day 7 of 5) hands out exactly what an unramped campaign does');
+
+    // And mid-ramp the 3 recent sends are still subtracted: day 2 of 5 is ceil(8*2/5) = 4, minus 3.
+    await sql(`delete from drafts where campaign_id = $1 and status = 'sent' and sent_at < now() - interval '100 hours'`, [plain]);
+    await sentAt(plain, 30);
+    assert.deepEqual(ids(await handedOut()), queued.slice(0, 1),
+      'ceil(8 * 2 / 5) = 4 on day 2, minus the 3 sends of the last 24 hours = 1');
+  });
+
+test('two campaigns on different ramps are each trimmed against their OWN effective cap in an interleaved approval order',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    // Catches a dropped `partition by` for the ramp: alpha is on day 1 of 3 (cap 3 of 9) and beta is
+    // finished (cap 2), approved alternately so a global numbering would starve one of them.
+    await reset();
+    const alpha = await campaign('Alpha ramp', 'active', 9);
+    const beta = await campaign('Beta done ramp', 'active', 2);
+    await setRamp(alpha, 3);
+    await setRamp(beta, 3);
+    await sentAt(beta, 100);
+    const drafts = [];
+    for (let n = 0; n < 5; n++) {
+      drafts.push(['a', await approvedDraft(`alpha ${n}`, alpha, 100 - n * 10)]);
+      drafts.push(['b', await approvedDraft(`beta ${n}`, beta, 95 - n * 10)]);
+    }
+    const out = ids(await handedOut());
+    const of = k => drafts.filter(d => d[0] === k).map(d => d[1]).slice(0, k === 'a' ? 3 : 2);
+    assert.deepEqual(out, drafts.map(d => d[1]).filter(i => of('a').includes(i) || of('b').includes(i)),
+      'alpha hands out its day-1 three, beta its two, each oldest first, in global approved order');
+  });
+
+test('the minimum gap and the lifecycle clause still win over a ramped cap',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    await reset();
+    const gapped = await campaign('Ramp and gap', 'active', 30, 600);
+    const paused = await campaign('Ramp and pause', 'paused', 30);
+    await setRamp(gapped, 5);
+    await setRamp(paused, 5);
+    await sentAt(gapped, 30);
+    await sql(`update drafts set sent_at = now() - interval '5 minutes' where campaign_id = $1`, [gapped]);
+    await approvedBulk(gapped, 5, 'gapped');
+    await approvedBulk(paused, 5, 'paused');
+    assert.deepEqual(await handedOut(), [],
+      'a send inside the gap and a paused campaign withhold everything whatever the ramped cap would allow');
   });

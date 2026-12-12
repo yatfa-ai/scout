@@ -154,6 +154,14 @@ class Campaigns(models.Model):
     sends"), and `n` is the ceiling. `MinValueValidator(0)` is the form's half
     of the database's CHECK: it answers a negative as a FORM error instead of
     letting it reach the CHECK as an `IntegrityError` page.
+
+    `ramp_days` is the third sending-policy column and the one with no
+    measured-zero state: NULL is "no ramp" and `n >= 1` is the number of
+    24-hour steps, counted from the campaign's first send, over which
+    `daily_cap` is reached (`bin/soc.mjs#commands.approved` computes the
+    effective cap; it does nothing while `daily_cap` is NULL).
+    `MinValueValidator(1)` is the form's half of the CHECK `ramp_days >= 1`,
+    so 0 is a form error, not an `IntegrityError` page.
     """
 
     id = models.BigAutoField(primary_key=True)
@@ -170,6 +178,9 @@ class Campaigns(models.Model):
         blank=True,
         validators=[MinValueValidator(0)],
         verbose_name='minimum gap (minutes)',
+    )
+    ramp_days = models.IntegerField(
+        null=True, blank=True, validators=[MinValueValidator(1)], verbose_name='ramp (days)'
     )
     created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
 

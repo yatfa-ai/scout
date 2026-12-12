@@ -125,7 +125,9 @@ hand-out with `--addon` (next section). Each has three states:
 value (`--daily-cap` as the last token) is a usage refusal too: both exit 2 and write nothing.
 
 A campaign carries the same two limits under the same names — `campaigns.daily_cap` and
-`campaigns.min_gap_min` — with the same three states. `soc campaign` sets them and `soc campaigns`
+`campaigns.min_gap_min` — with the same three states, and a third column, `campaigns.ramp_days`
+(`soc campaign --ramp-days <n>|none`), that raises the cap over its first days; it has no `0` (a
+ramp is at least one day, and `0` is a usage refusal). `soc campaign` sets them and `soc campaigns`
 reads them, on the same terms as the add-on's: an omitted flag leaves the stored value alone, `none`
 clears a limit, and a flag given without its value is a usage refusal. The hand-out enforces them
 too, with one difference in shape from the add-on's:
@@ -205,6 +207,16 @@ campaign it names:
   queue: it hands out the campaign's **balance**, its oldest approved drafts first. At a cap of one
   with no send in the window, three approved drafts come out as the oldest one; with one send in the
   window, none does.
+- **Ramp** (`campaigns.ramp_days`). A campaign's quota can rise over its first days instead of being
+  allowed in full from the first hour. With `ramp_days` set and a `daily_cap`, the cap in force is
+  `ceil(daily_cap * least(day, ramp_days) / ramp_days)`, where `day` is 1 plus the whole 24-hour
+  steps since the campaign's first send (the earliest `sent_at` among its sent drafts), counted on
+  the database's clock with no timezone, and a campaign that has never sent is on day 1. A cap of 30
+  over 5 days is 6, 12, 18, 24 and 30. The ramped cap replaces `daily_cap` in the balance above, so
+  the sends of the last 24 hours are still subtracted from it. A ramp only lowers the cap: with no
+  `daily_cap` it does nothing, a `daily_cap` of `0` stays `0`, and `null` is no ramp. An add-on that
+  works out `daily_cap - sent_24h` for itself therefore just receives fewer rows than it computed;
+  `soc pace --campaign` does not report the effective cap yet.
 - **Minimum gap** (`campaigns.min_gap_min`). That many whole minutes must pass between two of the
   campaign's sends. Inside the gap none of its approved drafts is handed out. A campaign that has
   never sent is not held by a gap.

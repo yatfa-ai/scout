@@ -27,7 +27,7 @@
 //     approved drafts at the hand-out — the same gate test/soc-campaign-lifecycle.test.mjs pins —
 //     and an unknown status is a usage refusal (exit 2) with the row unchanged, never the raw SQL
 //     error and exit 1 the CHECK constraint would otherwise answer with.
-//   * the listing. `soc campaigns` is ordered by id, carries the seven columns the operator needs,
+//   * the listing. `soc campaigns` is ordered by id, carries the eight columns the operator needs,
 //     and the id it prints is the one `soc add --campaign` takes.
 //   * the help. Both verbs are listed, with the status and limit flags named, because the help is
 //     the only place an operator discovers the console.
@@ -112,11 +112,11 @@ const sql = async (text, params = []) => {
 // The row `soc campaigns` prints and `soc campaign` returns, read straight from the table so a
 // test compares what the console STORED and not only what it printed.
 const campaignRow = async name => (await sql(
-  `select id, name, purpose, status, daily_cap, min_gap_min, created_at
+  `select id, name, purpose, status, daily_cap, min_gap_min, ramp_days, created_at
      from campaigns where name = $1`, [name]))[0] ?? null;
 
-// The seven keys every campaign row carries, in the order both verbs print them.
-const CAMPAIGN_KEYS = ['id', 'name', 'purpose', 'status', 'daily_cap', 'min_gap_min', 'created_at'];
+// The eight keys every campaign row carries, in the order both verbs print them.
+const CAMPAIGN_KEYS = ['id', 'name', 'purpose', 'status', 'daily_cap', 'min_gap_min', 'ramp_days', 'created_at'];
 
 async function socOk(args) {
   const r = await soc(args);
@@ -180,6 +180,7 @@ test('a new campaign is created active and unlimited, and the same name updates 
     assert.equal(row.status, 'active', 'a new campaign starts active');
     assert.equal(row.daily_cap, null, 'a new campaign has no cap: no limit of that kind');
     assert.equal(row.min_gap_min, null, 'a new campaign has no gap either');
+    assert.equal(row.ramp_days, null, 'a new campaign has no ramp either');
     assert.match(String(row.id), /^\d+$/, `the id is what soc add --campaign takes, got ${row.id}`);
     assert.ok(row.created_at, 'the row carries its creation stamp');
 
@@ -316,7 +317,7 @@ test('--status paused and --status done each withhold the campaign\'s approved d
       'resuming the campaign must hand its approved draft out again');
   });
 
-test('soc campaigns is ordered by id, carries the seven columns, and soc add --campaign takes the id it prints',
+test('soc campaigns is ordered by id, carries the eight columns, and soc add --campaign takes the id it prints',
   { timeout: 60_000 }, async t => {
     if (!dbUrl) return t.skip(dbNeeded);
     // `soc add --campaign` was the only place a campaign id appeared before this pair, and it
@@ -354,6 +355,36 @@ test('soc campaigns is ordered by id, carries the seven columns, and soc add --c
       'soc add --campaign must take the id soc campaigns prints');
   });
 
+test('--ramp-days 5 stores the ramp, omitting it leaves it alone, none clears it, and 0 or a trailing flag exit 2 with the row unchanged',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const made = JSON.parse((await socOk(['campaign', '--name', 'ramped', '--daily-cap', '30', '--ramp-days', '5'])).stdout);
+    assert.equal(made.ramp_days, 5, '--ramp-days 5 must store 5 and print it');
+    assert.equal(made.daily_cap, 30);
+    assert.equal((await campaignRow('ramped')).ramp_days, 5);
+
+    const edited = JSON.parse((await socOk(['campaign', '--name', 'ramped', '--purpose', 'a purpose-only edit'])).stdout);
+    assert.equal(edited.ramp_days, 5, 'omitting --ramp-days must leave the ramp alone');
+    const listed = JSON.parse((await socOk(['campaigns'])).stdout).find(x => x.name === 'ramped');
+    assert.equal(listed.ramp_days, 5, 'soc campaigns must print the ramp');
+
+    const before = await campaignRow('ramped');
+    const zero = await soc(['campaign', '--name', 'ramped', '--ramp-days', '0']);
+    assert.equal(zero.code, 2, `--ramp-days 0 must exit 2, got ${zero.code}:\n${zero.output}`);
+    assert.equal(zero.stdout, '', 'a refusal prints nothing on stdout');
+    assert.match(zero.stderr, /--ramp-days "0"/);
+    assert.deepEqual(await campaignRow('ramped'), before, 'a refused upsert must change nothing');
+
+    const trailing = await soc(['campaign', '--name', 'ramped', '--ramp-days']);
+    assert.equal(trailing.code, 2, `a trailing --ramp-days must exit 2, got ${trailing.code}:\n${trailing.output}`);
+    assert.equal(trailing.stderr, 'required: --ramp-days <n> or none\n');
+    assert.deepEqual(await campaignRow('ramped'), before, 'a refused upsert must change nothing');
+
+    const cleared = JSON.parse((await socOk(['campaign', '--name', 'ramped', '--ramp-days', 'none'])).stdout);
+    assert.equal(cleared.ramp_days, null, '--ramp-days none must clear the ramp');
+    assert.equal(cleared.daily_cap, 30, 'and must leave the cap standing');
+  });
+
 test('soc help lists campaigns and campaign with the status and the two limit flags', async () => {
   // The only place an operator discovers the console. Before this pair the help carried no
   // "campaign" line at all, so neither the campaign list nor the lever was discoverable from here.
@@ -365,7 +396,7 @@ test('soc help lists campaigns and campaign with the status and the two limit fl
 
   const campaign = lines.find(l => l.trim().startsWith('campaign '));
   assert.ok(campaign, `the help must carry a "campaign" line:\n${r.stdout}`);
-  for (const f of ['--name', '--purpose', '--status', '--daily-cap', '--min-gap-min']) {
+  for (const f of ['--name', '--purpose', '--status', '--daily-cap', '--min-gap-min', '--ramp-days']) {
     assert.ok(campaign.includes(f), `the campaign line must name ${f}:\n${campaign}`);
   }
   assert.ok(campaign.includes('none'), `the campaign line must say how a limit is cleared:\n${campaign}`);

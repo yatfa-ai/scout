@@ -2104,7 +2104,8 @@ class CampaignSendingLimitsTest(CampaignChangelistTestCase):
     def tearDown(self):
         if database is not None:
             database.sql(
-                'update campaigns set daily_cap = null, min_gap_min = null where id = %s',
+                'update campaigns set daily_cap = null, min_gap_min = null, ramp_days = null'
+                ' where id = %s',
                 (live_id,),
             )
 
@@ -2158,6 +2159,38 @@ class CampaignSendingLimitsTest(CampaignChangelistTestCase):
         self.assertIsNone(row['daily_cap'], 'a blank daily_cap must store NULL, not 0')
         self.assertIsNone(row['min_gap_min'], 'a blank min_gap_min must store NULL, not 0')
 
+
+
+    def test_a_ramp_of_zero_or_text_is_a_form_error_and_blank_stores_null(self):
+        # `ramp_days` has no measured-zero state: the database's CHECK is `>= 1`, so 0 must be
+        # refused by the FORM (`MinValueValidator(1)`) and never reach it as an IntegrityError page.
+        database.sql('update campaigns set ramp_days = 5 where id = %s', (live_id,))
+        before = _campaign(live_id)
+
+        for bad, message in (('0', 'greater than or equal to 1'), ('abc', 'whole number')):
+            result = self.probe(
+                RENDER_AND_POST_ERRORS,
+                PROBE_ROUTE='admin:social_campaigns_change',
+                PROBE_ARGS=json.dumps([str(live_id)]),
+                PROBE_OVERRIDES=json.dumps({'ramp_days': bad}),
+            )
+            self.assertIn('ramp_days', result['rendered_fields'], result['rendered_fields'])
+            self.assertEqual(result['status'], 200, f'ramp_days {bad!r} must re-render the form')
+            self.assertIn(message, ' | '.join(result['errors']), result['errors'])
+            self.assertEqual(
+                _campaign(live_id), before, f'a refused ramp_days {bad!r} must store nothing'
+            )
+
+        result = self.probe(
+            RENDER_AND_POST_ERRORS,
+            PROBE_ROUTE='admin:social_campaigns_change',
+            PROBE_ARGS=json.dumps([str(live_id)]),
+            PROBE_OVERRIDES=json.dumps({'ramp_days': ''}),
+        )
+        self.assertEqual(
+            result['status'], 302, f'the save must redirect, not re-render: {result["errors"]}'
+        )
+        self.assertIsNone(_campaign(live_id)['ramp_days'], 'a blank ramp_days must store NULL, not 0')
 
 
 if __name__ == '__main__':
