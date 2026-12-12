@@ -48,7 +48,10 @@ class _Handler(socketserver.StreamRequestHandler):
                     self.send('%s OK logged in\r\n' % tag)
                 elif server.echo_password:
                     # A hostile server: echo the secret it was given back in the refusal.
-                    self.send('%s NO [AUTHENTICATIONFAILED] rejected %s\r\n' % (tag, password))
+                    # echo_password='line' echoes the whole LOGIN line, so the password comes back
+                    # in its quoted, backslash-escaped form.
+                    echoed = 'LOGIN %s' % args if server.echo_password == 'line' else password
+                    self.send('%s NO [AUTHENTICATIONFAILED] rejected %s\r\n' % (tag, echoed))
                 else:
                     self.send('%s NO [AUTHENTICATIONFAILED] invalid credentials\r\n' % tag)
             elif verb in ('SELECT', 'EXAMINE'):

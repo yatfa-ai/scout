@@ -225,6 +225,19 @@ class FetchTest(unittest.TestCase):
         self.assertNotIn(PASSWORD, str(caught.exception))
         self.assertIn('***', str(caught.exception))
 
+    def test_a_password_with_quote_and_backslash_stays_out_when_the_server_echoes_the_login_line(self):
+        for password in ('has"quote', 'back\\slash', 'p@ss"w\\d', 'mixed\\"tail', "it's"):
+            with self.subTest(password=password):
+                server = self.serve(echo_password='line')
+                with self.assertRaises(FetchError) as caught:
+                    fetch_new(config_for(server, password=password))
+                text = str(caught.exception)
+                self.assertIn('rejected', text)
+                self.assertIn('***', text)
+                quoted = '"%s"' % password.replace('\\', '\\\\').replace('"', '\\"')
+                for leaked in (password, quoted, quoted.replace('\\', '\\\\')):
+                    self.assertNotIn(leaked, text)
+
     def test_a_refused_login_without_an_echo_is_a_fetch_error(self):
         server = self.serve()
         with self.assertRaisesRegex(FetchError, 'AUTHENTICATIONFAILED') as caught:

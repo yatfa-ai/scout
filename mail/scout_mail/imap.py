@@ -103,6 +103,31 @@ def _quote(text):
     return '"%s"' % text.replace('\\', '\\\\').replace('"', '\\"')
 
 
+def _imap_scrubber(config):
+    """The transport scrubber plus the forms a server's echo can give the password.
+
+    A server that echoes the LOGIN line sends back the IMAP-quoted password (`"` and `\\` escaped),
+    and `imaplib` shows server text through a bytes `repr`, which escapes backslashes again. Every
+    form is scrubbed, longest first, before the base64 forms the transport scrubber covers.
+    """
+    base = _scrubber(config)
+    forms = set()
+    if config.password:
+        for form in (config.password, _quote(config.password)):
+            forms.add(form)
+            for shown in (repr(form.encode('utf-8'))[2:-1], repr(form)[1:-1]):
+                forms.add(shown)
+                forms.add(shown.replace("\\'", "'"))
+    ordered = sorted(forms, key=len, reverse=True)
+
+    def scrub(text):
+        for form in ordered:
+            text = text.replace(form, '***')
+        return base(text)
+
+    return scrub
+
+
 def _connect(config, timeout):
     if config.security == 'ssl':
         return imaplib.IMAP4_SSL(
@@ -141,7 +166,7 @@ def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT)
         raise ValueError('after_uid must be a non-negative integer')
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         raise ValueError('limit must be a positive integer')
-    scrub = _scrubber(config)
+    scrub = _imap_scrubber(config)
     connection = None
     try:
         connection = _connect(config, timeout)
