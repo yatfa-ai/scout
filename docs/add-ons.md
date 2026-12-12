@@ -419,6 +419,12 @@ row itself carries no draft id of its own. `--draft` together with `--reply-to` 
 `--draft` that is not a number. A draft that does not exist, or that was never reported sent (it
 has no out-interaction), is exit 3 with one line on stderr and nothing written.
 
+**A reply inherits its parent's campaign.** When the reply is linked (`--reply-to`, `--draft`, or a
+file line's `reply_to` / `draft`), the in-interaction is stored under the same campaign as the
+out-interaction it answers; a reply that links nothing, or whose parent names no campaign, has none.
+There is no campaign flag: the campaign is never reported, only inherited, and the contract stays at
+version 1.
+
 Two values the database refuses end in exit 1: a `--network` other than `linkedin`, `x` or
 `reddit`, and a `--reply-to` that names no existing interaction.
 

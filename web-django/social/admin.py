@@ -108,23 +108,27 @@ PREVIEW_LIMIT = 90
 HISTORY_LIMIT = 50
 
 
-def _campaign_name(draft):
-    """The name of the campaign `draft` belongs to, or None when it names none.
+def _campaign_name(row):
+    """The name of the campaign `row` belongs to, or None when it names none.
 
-    Two hops when there is a draft to stand on: `interactions.draft` →
-    `drafts.campaign`. None is the honest answer for the two rows that name no
-    campaign — no draft at all (every reply, `direction = 'in'`) or a draft
-    written before campaigns existed — and the caller decides what that reads
-    as on its own surface (`InteractionsAdmin.campaign_name` leaves it to the
-    admin's empty marker; the person's history renders `-`).
+    `row` is anything with a `campaign` foreign key: a draft (`drafts.campaign`)
+    or an interaction (`interactions.campaign`, the message's own column, which
+    every writer fills, so a reply and an imported past contact name their
+    campaign without a draft to stand on). One hop either way, and one
+    `select_related('campaign')` keeps it off the per-row path. None is the
+    honest answer for a row that names no campaign — a draft written before
+    campaigns existed, an unlinked reply, a history row imported with no
+    `campaign` — and the caller decides what that reads as on its own surface
+    (`InteractionsAdmin.campaign_name` leaves it to the admin's empty marker;
+    the person's history renders `-`).
 
     One helper for both surfaces on purpose: the changelist column and the
-    person's history answer the same "which campaign?" about the same draft,
-    and two copies of the rule is how they drift apart.
+    person's history answer the same "which campaign?", and two copies of the
+    rule is how they drift apart.
     """
-    if draft is None or draft.campaign is None:
+    if row is None or row.campaign is None:
         return None
-    return draft.campaign.name
+    return row.campaign.name
 
 
 def _history_table(title, headings, rows, hidden=0):
@@ -675,7 +679,8 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
             before campaigns existed), type, status and the sent-or-created
             stamp, newest first, exactly as `DraftsAdmin` orders them.
           * **Messages** with them — when, direction, campaign (through the
-            message's draft, the same rule as `InteractionsAdmin.campaign_name`)
+            message's own `campaign` column, the same rule as
+            `InteractionsAdmin.campaign_name`)
             and a one-line preview of the text, newest first.
 
         `interactions.person` carries no foreign key in `schema.sql` (plain
@@ -710,7 +715,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
 
         messages = (
             Interactions.objects.filter(person=obj.pk)
-            .select_related('draft', 'draft__campaign')
+            .select_related('campaign')
             .order_by('-ts')
         )
         message_total = messages.count()
@@ -718,7 +723,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
             (
                 _preview(message.ts) or self.get_empty_value_display(),
                 message.get_direction_display(),
-                _campaign_name(message.draft) or self.get_empty_value_display(),
+                _campaign_name(message) or self.get_empty_value_display(),
                 _preview(message.text) or self.get_empty_value_display(),
             )
             for message in messages[:HISTORY_LIMIT]
@@ -1564,25 +1569,29 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     # `direction` first: 'Replies to us' is `direction = 'in'`, so the pane the
     # Node screen gives its own tab is one click away here.
     #
-    # `draft__campaign`, mirroring `DraftsAdmin`'s own campaign filter: this
-    # changelist is the record of what actually went out, so "which campaign
-    # did we send this under" is a question asked of it, and on a changelist
-    # that is a filter rather than a column.
+    # `campaign`, the message's OWN column (not `draft__campaign`: a reply and
+    # an imported past contact have no draft, and are exactly the rows that
+    # answer "what came back, in which campaign"), mirroring `DraftsAdmin`'s own
+    # campaign filter: this changelist is the record of what went out and what
+    # came back, so "which campaign was this under" is a question asked of it,
+    # and on a changelist that is a filter rather than a column. The filter and
+    # the `campaign_name` column read the same column, so they select the rows
+    # the column names.
     #
     # `addon` last: "which add-on filed this report" is what makes
     # `AddonsAdmin`'s figures traceable, and it is a question about these rows
     # — the figures count reports, and the reports are here. It is a filter
     # because the column beside it answers one row at a time; `direction`
     # stays first, because one click to the replies is the older question.
-    list_filter = ('direction', 'network', 'kind', 'draft__campaign', 'addon')
+    list_filter = ('direction', 'network', 'kind', 'campaign', 'addon')
     search_fields = ('id', 'person', 'text', 'post_url')
     # `draft` renders the related draft's own label and `campaign_name` reads
-    # that draft's campaign, so load BOTH hops with the interaction. The
-    # second one is not covered by the first: `('draft',)` alone loads the
-    # draft, and `obj.draft.campaign` is then a further fetch Django resolves
-    # per instance — dropping the second hop takes a full page of rows from 8
-    # queries to 107 (`NoQueryPerRowTest`, which measures exactly that).
-    list_select_related = ('draft', 'draft__campaign')
+    # the row's own `campaign`, so load BOTH foreign keys with the interaction:
+    # each is a separate join and neither covers the other. Dropping `campaign`
+    # leaves `obj.campaign` a fetch Django resolves per instance, taking a full
+    # page of rows from 8 queries to 107 (`NoQueryPerRowTest`, which measures
+    # exactly that).
+    list_select_related = ('draft', 'campaign')
     ordering = ('-ts',)
 
     def get_queryset(self, request):
@@ -1626,31 +1635,30 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         """
         return _link(obj.post_url, 'link')
 
-    @admin.display(description='campaign', ordering='draft__campaign__name')
+    @admin.display(description='campaign', ordering='campaign__name')
     def campaign_name(self, obj):
-        """Which campaign the message went out under, two hops away.
+        """Which campaign the message belongs to, read from its own column.
 
         The `draft` column beside this one renders `Drafts.__str__` ("#9
         linkedin/comment [sent]"), which names the draft and not its campaign,
-        so the record of what actually went out could not say which campaign
-        it belonged to — the question the campaign spine exists to answer.
+        so the record could not say which campaign a message belonged to — the
+        question the campaign spine exists to answer. It is read from
+        `interactions.campaign`, which every writer fills (`soc sent` from the
+        draft, `soc inbound` from the out-row a reply answers, the import from
+        the row's `campaign`), so a reply and an imported past contact name
+        theirs too; the sidebar filter is on the same column, so the cell and
+        the filter always agree.
 
-        Returns None, so the admin renders its own empty marker, for the two
-        rows that honestly name no campaign: an interaction with no draft at
-        all (every reply, `direction = 'in'`) and one whose draft was written
-        before campaigns existed. Neither is an error, and the 14 interactions
-        in this project's own backup that predate campaigns could not name one
-        under any design.
+        Returns None, so the admin renders its own empty marker, for a message
+        that honestly names no campaign: a reply that links nothing, a row from
+        before campaigns existed, an imported history row with no `campaign`.
+        `list_select_related` carries the foreign key, so the cell costs no
+        query per row.
 
-        It cannot be called `campaign`: that is not a field on `Interactions`,
-        and the campaign is reached through the draft. `list_select_related`
-        carries both hops, so the cell costs no query per row; a reply's own
-        campaign, reachable through `in_reply_to` → our out-interaction →
-        draft, is deliberately not shown here, because the sidebar filter is
-        on the row's OWN draft and a cell showing a campaign the filter then
-        excludes would make the column and the filter disagree.
+        It cannot be called `campaign`: that is the model field, which the
+        admin would render as the related row's `__str__`.
         """
-        return _campaign_name(obj.draft)
+        return _campaign_name(obj)
 
     @admin.display(description='add-on', ordering='addon')
     def addon_name(self, obj):

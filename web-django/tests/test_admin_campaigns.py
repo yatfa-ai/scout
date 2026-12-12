@@ -1653,6 +1653,70 @@ class DeletingAReferencedCampaignIsRefusedTest(CampaignChangelistTestCase):
             database.sql('delete from campaigns where id = %s', (spare_id,))
 
 
+class DeletingACampaignNamedByAMessageIsRefusedTest(CampaignChangelistTestCase):
+    """Claim 3, the interactions case: a campaign only a MESSAGE names is protected too.
+
+    `interactions.campaign_id` points at `campaigns(id)` like `drafts.campaign_id`,
+    and a reply or an imported past contact has no draft, so the campaign here
+    has NO draft naming it: the only thing in the way is the interaction. Read
+    structurally on the `protected` list for the reason the class above gives.
+    """
+
+    MESSAGE_ID = 'campaign-delete-test-message'
+
+    def setUp(self):
+        super().setUp()
+        self.spare_id = database.sql(
+            "insert into campaigns (name) values ('A campaign only a message names') returning id"
+        )[0]['id']
+        database.sql(
+            """insert into interactions (id, ts, network, direction, kind, text, campaign_id)
+               values (%s, '2026-11-22 10:00', 'linkedin', 'in', 'reply', 'a reply', %s)""",
+            (self.MESSAGE_ID, self.spare_id),
+        )
+        self.addCleanup(self._remove)
+
+    def _remove(self):
+        database.sql('delete from interactions where id = %s', (self.MESSAGE_ID,))
+        database.sql('delete from campaigns where id = %s', (self.spare_id,))
+
+    def test_the_delete_page_refuses_and_names_the_message_in_the_way(self):
+        result = self.probe(
+            ADMIN_REQUEST,
+            PROBE_ROUTE='admin:social_campaigns_delete',
+            PROBE_ARGS=json.dumps([str(self.spare_id)]),
+        )
+        self.assertEqual(result['status'], 200, result['exception'])
+        self.assertFalse(
+            result['confirm_button'],
+            'the page must not promise a delete the database will refuse',
+        )
+        self.assertEqual(
+            len(result['protected']),
+            1,
+            f'the one message naming the campaign must be named: {result["protected"]}',
+        )
+
+    def test_the_posted_delete_writes_nothing_and_does_not_crash(self):
+        result = self.probe(
+            ADMIN_REQUEST,
+            PROBE_ROUTE='admin:social_campaigns_delete',
+            PROBE_ARGS=json.dumps([str(self.spare_id)]),
+            PROBE_PAYLOAD=json.dumps({'post': 'yes'}),
+        )
+        self.assertEqual(result['status'], 200, result['exception'])
+        self.assertEqual(
+            len(database.sql('select id from campaigns where id = %s', (self.spare_id,))),
+            1,
+            'the campaign must survive',
+        )
+        self.assertEqual(
+            len(database.sql('select id from interactions where id = %s', (self.MESSAGE_ID,))),
+            1,
+            'and so must the message that names it',
+        )
+
+
 class AnEmptiedPurposeStoresNothingTest(CampaignChangelistTestCase):
     """Claim 4: the nullable column's "no value" state stays NULL."""
 

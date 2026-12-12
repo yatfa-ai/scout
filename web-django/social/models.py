@@ -444,6 +444,24 @@ class Interactions(models.Model):
         verbose_name='add-on',
     )
 
+    # The message's OWN campaign, written by every writer (`soc sent` copies the
+    # draft's, `soc inbound` the parent out-row's, `bin/import.mjs` carries it or
+    # takes a name): so a reply and an imported past contact, which have no draft,
+    # still name theirs. NULL when the message names none. `editable=False`
+    # because the changelist is view-only and this is a record, not a field to
+    # type; `PROTECT` for the reason `Drafts.campaign` is — the database refuses
+    # to delete a campaign a message still points at, and the admin must say so
+    # with the rows named rather than offer a button over an `IntegrityError`.
+    campaign = models.ForeignKey(
+        Campaigns,
+        models.PROTECT,
+        db_column='campaign_id',
+        blank=True,
+        null=True,
+        editable=False,
+        verbose_name='campaign',
+    )
+
     class Meta:
         managed = False
         db_table = 'interactions'

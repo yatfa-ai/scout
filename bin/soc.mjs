@@ -158,8 +158,14 @@ function unknownFlagMessage(name) {
 const currentMinute = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
 
 // The one INSERT of a reply (the caller appends `returning id`), shared by both doors.
-const INBOUND_INSERT = `insert into interactions (id, ts, network, direction, kind, person, post_url, in_reply_to, text, note, addon)
-             values ($1,$2,$3,'in',$4,$5,$6,$7,$8,$9,$10) on conflict (id) do nothing`;
+//
+// `campaign_id` is the parent's, read in the same statement: a reply that names what it answers
+// (in_reply_to $7, however it was named -- --reply-to, --draft or a file's keys) lands in that
+// out-interaction's campaign, and one that names nothing, or a parent with no campaign, writes
+// NULL. No new flag: the campaign is never typed on a report, only inherited.
+const INBOUND_INSERT = `insert into interactions (id, ts, network, direction, kind, person, post_url, in_reply_to, text, note, addon, campaign_id)
+             values ($1,$2,$3,'in',$4,$5,$6,$7,$8,$9,$10,(select p.campaign_id from interactions p where p.id = $7::text))
+             on conflict (id) do nothing`;
 
 // A line of an inbound --file uses the per-report flag names without dashes, `reply-to` spelled
 // `reply_to`. `addon` is not one of them: one call, one reporter, and that is the --addon flag.
@@ -1004,9 +1010,12 @@ const commands = {
       await cli.query(`insert into ledger (at, network, topic, url, outcome, addon) values ($1,$2,$3,$4,$5,$6)`,
         [stamp, d.network, (d.target_note || d.body).slice(0, 140), url, flag('outcome'), addon]);
       const iid = `${d.network.slice(0, 2)}-${stamp.slice(0, 10).replaceAll('-', '')}-d${id}`;
-      await cli.query(`insert into interactions (id, ts, network, direction, kind, person, post_url, parent_url, text, draft_id, addon)
-               values ($1,$2,$3,'out',$4,$5,$6,$7,$8,$9,$10) on conflict (id) do nothing`,
-        [iid, stamp, d.network, d.kind, d.target_person, url, d.target_url, d.body, id, addon]);
+      // `campaign_id` is the draft's own (`d` is the locked row read above), written in this statement
+      // so the out row names its campaign without a join through `draft_id`; NULL for a draft filed
+      // before campaigns existed.
+      await cli.query(`insert into interactions (id, ts, network, direction, kind, person, post_url, parent_url, text, draft_id, addon, campaign_id)
+               values ($1,$2,$3,'out',$4,$5,$6,$7,$8,$9,$10,$11) on conflict (id) do nothing`,
+        [iid, stamp, d.network, d.kind, d.target_person, url, d.target_url, d.body, id, addon, d.campaign_id ?? null]);
       await cli.query('commit');
       out({ id: Number(id), status: 'sent', interaction: iid });
     } catch (e) {

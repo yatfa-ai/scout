@@ -13,8 +13,10 @@ Eight claims, each the behaviour rather than a configuration tuple:
   1. the change page names **both campaigns** and **both directions** for the
      person, and none of another person's rows — Ann reads Alpha (a sent
      direct message) and Beta (a waiting comment) in `Drafts`, Alpha and Beta
-     in `Messages` with one `from us` and one `to us`, while Bob's draft and
-     Bob's message appear nowhere on her page;
+     in `Messages` with both directions, while Bob's draft and Bob's message
+     appear nowhere on her page; a reply that names no draft but inherits its
+     parent's campaign, and an imported past contact, read their campaign off
+     the message's own `campaign_id`;
   2. the stamp column is **sent-or-created**: a sent draft shows when it went
      out, an unsent one shows when it was written;
   3. a draft written before campaigns existed renders the admin's empty marker
@@ -24,9 +26,9 @@ Eight claims, each the behaviour rather than a configuration tuple:
   5. each table is capped at `HISTORY_LIMIT` rows and says how many more there
      are, so a truncated table never reads as a complete one;
   6. the page costs the **same queries** at three rows and at sixty: the two
-     `select_related` hops are what keep the campaign columns off the per-row
-     path, and a page of rows naming a campaign at every depth is what makes
-     their absence measurable;
+     `select_related('campaign')` on each queryset is what keeps the campaign
+     columns off the per-row path, and a page of rows that all name a campaign
+     is what makes its absence measurable;
   7. the **add form** carries no history row — there is no person yet to
      describe, and without the guard Django renders the field over an unsaved
      instance (two empty tables above the key the operator is still typing);
@@ -60,8 +62,8 @@ afterwards):
     `test_the_add_form_still_asks_for_the_key` fails with it (for `People`),
     because that pin is the exact regression the guard prevents;
   * **`select_related` removed** from either queryset: claim 6 fails
-    (`13 != 154` — one query per draft that names a campaign, two per message
-    that names a draft with one), and claims 1–5 still pass, which is why a
+    (one query per draft and per message that names a campaign), and claims
+    1–5 still pass, which is why a
     cost claim needs its own example;
   * **escape removed** (the tables built by hand instead of through
     `format_html_join`): claim 4 fails — the `<em>` reaches the page as
@@ -106,6 +108,11 @@ I_OUT_TEXT = 'hello from us about the launch'
 I_IN_TEXT = 'a reply from ann about the comment'
 # Carries markup, so the escaping claim has something to lose.
 I_MARKUP_TEXT = 'markup <em>scout-137</em> marker'
+# A reply that names no draft but answers our Alpha message, and an imported
+# past contact filed under Beta: both name a campaign through the message's own
+# `campaign_id`, which no draft is needed to carry.
+I_REPLY_TEXT = 'a reply that inherits its parent campaign'
+I_IMPORTED_TEXT = 'an imported past contact, filed under a campaign'
 
 # Bob's rows. Deliberately not words that appear anywhere in Ann's page: the
 # absence claim is a substring test against the whole rendered block, and a
@@ -431,16 +438,35 @@ def _reseed():
     )
 
     database.sql(
-        """insert into interactions (id, ts, network, direction, kind, person, draft_id, text)
-           values ('i-anna-out', '2026-11-20 10:05', 'linkedin', 'out', 'dm', %s, %s, %s)""",
-        (ANNA, alpha_draft_id, I_OUT_TEXT),
+        """insert into interactions (id, ts, network, direction, kind, person, draft_id,
+                                     campaign_id, text)
+           values ('i-anna-out', '2026-11-20 10:05', 'linkedin', 'out', 'dm', %s, %s, %s, %s)""",
+        (ANNA, alpha_draft_id, alpha_id, I_OUT_TEXT),
     )
     database.sql(
-        """insert into interactions (id, ts, network, direction, kind, person, draft_id, text)
-           values ('i-anna-in', '2026-11-21 09:00', 'linkedin', 'in', 'reply', %s, %s, %s)""",
-        (ANNA, beta_draft_id, I_IN_TEXT),
+        """insert into interactions (id, ts, network, direction, kind, person, draft_id,
+                                     campaign_id, text)
+           values ('i-anna-in', '2026-11-21 09:00', 'linkedin', 'in', 'reply', %s, %s, %s, %s)""",
+        (ANNA, beta_draft_id, beta_id, I_IN_TEXT),
     )
-    # No draft: an inbound reply is the shape that honestly names no campaign.
+    # The two rows that have NO draft and still name a campaign, the point of
+    # `interactions.campaign_id`: a reply that answers our Alpha message (it
+    # inherits Alpha, as `soc inbound --reply-to` writes it) and an imported
+    # past contact filed under Beta (`campaign` in interactions.jsonl).
+    database.sql(
+        """insert into interactions (id, ts, network, direction, kind, person, in_reply_to,
+                                     campaign_id, text)
+           values ('i-anna-reply', '2026-11-23 09:00', 'linkedin', 'in', 'reply', %s,
+                   'i-anna-out', %s, %s)""",
+        (ANNA, alpha_id, I_REPLY_TEXT),
+    )
+    database.sql(
+        """insert into interactions (id, ts, network, direction, kind, person, campaign_id, text)
+           values ('i-anna-imported', '2026-10-01 09:00', 'linkedin', 'out', 'comment', %s, %s, %s)""",
+        (ANNA, beta_id, I_IMPORTED_TEXT),
+    )
+    # No draft and no parent: an unlinked inbound reply is the shape that
+    # honestly names no campaign.
     database.sql(
         """insert into interactions (id, ts, network, direction, kind, person, text)
            values ('i-anna-markup', '2026-11-22 09:00', 'linkedin', 'in', 'reply', %s, %s)""",
@@ -475,11 +501,12 @@ def _add_volume_rows(volume):
         (ANNA, alpha_id, VOLUME_DRAFT_PREFIX, volume),
     )
     database.sql(
-        """insert into interactions (id, ts, network, direction, kind, person, text, draft_id)
+        """insert into interactions (id, ts, network, direction, kind, person, text, draft_id,
+                                     campaign_id)
            select %s || g, '2026-09-01 10:00', 'linkedin', 'out', 'dm', %s,
-                  %s || g, %s
+                  %s || g, %s, %s
            from generate_series(1, %s) g""",
-        (VOLUME_MESSAGE_PREFIX, ANNA, VOLUME_MESSAGE_PREFIX, alpha_draft_id, volume),
+        (VOLUME_MESSAGE_PREFIX, ANNA, VOLUME_MESSAGE_PREFIX, alpha_draft_id, alpha_id, volume),
     )
 
 
@@ -588,9 +615,11 @@ class PersonHistoryTest(HistoryTestCase):
         self.assertEqual(
             messages['rows'],
             [
+                ['2026-11-23 09:00', 'to us', 'Alpha', I_REPLY_TEXT],
                 ['2026-11-22 09:00', 'to us', '-', I_MARKUP_TEXT],
                 ['2026-11-21 09:00', 'to us', 'Beta', I_IN_TEXT],
                 ['2026-11-20 10:05', 'from us', 'Alpha', I_OUT_TEXT],
+                ['2026-10-01 09:00', 'from us', 'Beta', I_IMPORTED_TEXT],
             ],
         )
 
@@ -653,7 +682,11 @@ class PersonHistoryTest(HistoryTestCase):
         self.assertEqual(len(drafts['rows']), 50)
         self.assertEqual(drafts['more'], '10 more')
         self.assertEqual(len(messages['rows']), 50)
-        self.assertEqual(messages['more'], '10 more')
+        # Ann has five fixture messages (a send, a reply carrying a draft, an
+        # unlinked reply, a reply that inherited its parent's campaign and an
+        # imported past contact), against three drafts, so the messages cut is
+        # 5 + VOLUME - 50 while the drafts cut stays 10.
+        self.assertEqual(messages['more'], f'{5 + VOLUME - 50} more')
 
     def test_the_page_costs_the_same_queries_at_three_rows_and_at_sixty(self):
         before = self.probe(QUERY_COUNT, PROBE_PERSON=ANNA)

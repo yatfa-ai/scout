@@ -112,9 +112,10 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   log (*Sent*), leads, market questions, the replies to us (`direction = in`) and people. Its
   changelists carry the content the Node screen puts in front of the operator, so each pane is
   readable without opening a detail page. The interactions changelist — the record of what
-  actually went out — also names the campaign each message was sent under, reached through its
-  draft, and its sidebar filters by one; a reply, and anything written before campaigns
-  existed, names none and says so. It names the add-on each report was filed by as well, and
+  actually went out — also names the campaign each message belongs to, read from the message's own
+  `campaign_id`, and its sidebar filters by one; a reply names its parent's campaign, an imported
+  past contact the `campaign` it was written with, and a message with none (an unlinked reply,
+  anything written before campaigns existed) names none and says so. It names the add-on each report was filed by as well, and
   its sidebar filters by one, so the figures the `addons` pane shows can be traced to the rows
   behind them; a report filed with no `--addon` names none and says so. The people changelist says
   whose turn it is with each person — *needs a reply*, *reply being written* (an open draft
@@ -212,6 +213,11 @@ node bin/soc.mjs export         # addons, people, campaigns, templates, interact
 node bin/import.mjs             # load them all back, campaigns before the templates and drafts naming them (safe to re-run)
 ```
 
+Each interaction carries its own `campaign_id`: `soc sent` copies its draft's campaign onto the
+out row, and a reply (`soc inbound`) inherits its parent's campaign when it links one. A restore keeps which campaign every message
+belongs to; a dump written before that column existed restores it from the message's draft, or from
+the parent a reply answers, wherever that one names a campaign.
+
 `data/` is git-ignored: it contains real contacts and message text, so it does not belong in
 this repository. Keep backups somewhere private.
 
@@ -229,7 +235,7 @@ record rolls back everything and exits 1.
 | `campaigns.jsonl` | `name` | `id` — carry it only for a dump's own campaign. Without it the campaign is keyed by its name, and a re-run keeps the one already in the database. `purpose`, `daily_cap`, `min_gap_min` → NULL; `status` → `active`; `created_at` → now |
 | `templates.jsonl` | `campaign` (the campaign **name**), `name`, `network`, `kind`, `body` | `id` — carry it only for a dump's own template. `status` → `waiting` (only `draft` or `waiting` without an `id`). `campaign_id` may ride beside `campaign` and must agree with it. `approved_at` → NULL; `created_at` → now |
 | `drafts.jsonl` | `network`, `kind`, `body` | `id` — see below. `campaign` — the campaign **name**, resolved to `campaign_id`: the campaigns file is read first, so the name may be one you import in the same run or one already in the database. `status` → `waiting`; `created_at` → now; every other column → NULL |
-| `interactions.jsonl` | `network` (`linkedin`, `x` or `reddit`), `direction` (`in` or `out`), `kind`, `ts` | `id` — carry it only for a dump's own row. `person` (must already be in `people`), `post_url`, `parent_url`, `text`, `note` → NULL |
+| `interactions.jsonl` | `network` (`linkedin`, `x` or `reddit`), `direction` (`in` or `out`), `kind`, `ts` | `id` — carry it only for a dump's own row. `person` (must already be in `people`), `post_url`, `parent_url`, `text`, `note` → NULL. `campaign` — the campaign **name**, resolved to `campaign_id` exactly as for drafts, so the past contact shows under that campaign; absent → NULL |
 
 A draft you write yourself has no `id`: it is inserted as a new row unless a draft with the same
 `network`, `kind`, `target_person`, `body` and `campaign_id` already exists (NULL matches NULL), in
@@ -239,7 +245,8 @@ or `sent` draft, because approval is one click on one draft in the queue (`soc a
 only what a person approved). A draft that carries an `id` is a restore and keeps its status and its
 timestamps exactly as written.
 
-An unknown `campaign` name, or a `campaign` and a `campaign_id` that disagree, rolls the whole
+An unknown `campaign` name, or a `campaign` and a `campaign_id` that disagree (on a draft or an
+interaction), rolls the whole
 import back with a message naming the line and the name — never a silently empty `campaign_id`.
 
 A template you write yourself has no `id` either, and names its campaign by `campaign` the same
@@ -255,7 +262,9 @@ An interaction you write yourself — past contact history — has no `id` eithe
 from the row's content, `<net2>-<in|out>-<ts digits>-<digest>`. `ts` is kept as written, so an
 approximate stamp (`~2026-03`) is fine. It is checked before it is written (`network`, `direction`,
 the required keys, and that a `person` exists), so a bad row rolls the whole import back naming the
-`interactions.jsonl` line. `draft_id`, `in_reply_to`, `addon` and `stats` are refused on such a row.
+`interactions.jsonl` line. `draft_id`, `in_reply_to`, `addon` and `stats` are refused on such a row,
+and so is a `campaign` name that is not in `campaigns.jsonl` or the database (or one that disagrees
+with a `campaign_id` beside it).
 An `in` row gets exactly the id `soc inbound` would give the same reply, so a later report of it is a
 no-op and not a duplicate. Re-running the same file inserts nothing and the skipped count is reported;
 a row that carries an `id` is a restore, exactly as before.
@@ -270,7 +279,7 @@ a row that carries an `id` is a restore, exactly as before.
 # drafts.jsonl
 {"network":"linkedin","kind":"comment","target_person":"ann","body":"Hello Ann — …","campaign":"Alpha"}
 # interactions.jsonl
-{"network":"linkedin","direction":"out","kind":"comment","ts":"2026-03-02 09:30","person":"ann","text":"Nice post, Ann."}
+{"network":"linkedin","direction":"out","kind":"comment","ts":"2026-03-02 09:30","person":"ann","text":"Nice post, Ann.","campaign":"Alpha"}
 ```
 
 `node bin/import.mjs` prints `imported:` with the row counts per table, then the number of skipped

@@ -21,7 +21,7 @@ Two halves, the convention of the sibling modules:
 
   1. metadata, no database — a census of every foreign key on the nine models,
      with the set pinned *whole*: a future `inspectdb` re-run that re-introduces
-     a `DO_NOTHING` key, or drops one of these ten, fails here. ⚠️
+     a `DO_NOTHING` key, or drops one of these eleven, fails here. ⚠️
      `Leads.person` is a `OneToOneField`, so a census filtering with
      `type(field) is models.ForeignKey` would silently miss it — and it is the
      one of the two keys whose column is `NOT NULL` (`person text NOT NULL REFERENCES
@@ -86,7 +86,7 @@ OPERATOR = 'delete-tests-operator'
 # is refused before `PROTECT` is ever consulted.)
 # `Leads.person` is the `OneToOneField` (schema.sql carries the unique index
 # `leads_person_uniq` over `leads(person)`), and with `Templates.campaign` one of
-# the two `NOT NULL` columns of the ten.
+# the two `NOT NULL` columns of the eleven.
 FOREIGN_KEYS = {
     'Drafts.target_person': {'target': 'People', 'class': 'ForeignKey', 'null': True},
     # `drafts.campaign_id bigint REFERENCES campaigns(id)`, nullable and with
@@ -100,6 +100,10 @@ FOREIGN_KEYS = {
     'Interactions.draft': {'target': 'Drafts', 'class': 'ForeignKey', 'null': True},
     # `interactions.addon text REFERENCES addons(name)`: who filed the report.
     'Interactions.addon': {'target': 'Addons', 'class': 'ForeignKey', 'null': True},
+    # `interactions.campaign_id bigint REFERENCES campaigns(id)`: the message's
+    # own campaign. Deleting a campaign a message names must be refused with the
+    # interactions listed, like the drafts and templates that name one.
+    'Interactions.campaign': {'target': 'Campaigns', 'class': 'ForeignKey', 'null': True},
     'Questions.asker': {'target': 'People', 'class': 'ForeignKey', 'null': True},
     'Questions.source': {'target': 'Interactions', 'class': 'ForeignKey', 'null': True},
     'Leads.person': {'target': 'People', 'class': 'OneToOneField', 'null': False},
@@ -385,6 +389,7 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
                 'Interactions.in_reply_to': 'in_reply_to',
                 'Interactions.draft': 'draft_id',
                 'Interactions.addon': 'addon',
+                'Interactions.campaign': 'campaign_id',
                 'Questions.asker': 'asker',
                 'Questions.source': 'source',
                 'Leads.person': 'person',

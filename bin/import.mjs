@@ -234,7 +234,8 @@ try {
   // history the operator wrote (README: "Importing your own records"): `network` (linkedin|x|reddit),
   // `direction` (in|out), `kind` and `ts` (kept as text, approximate stamps allowed) are required;
   // `person`, `post_url`, `parent_url`, `text` and `note` are optional, and a `person` must already
-  // exist (the people leg above has run in this transaction). `draft_id`, `in_reply_to`, `addon` and
+  // exist (the people leg above has run in this transaction). `campaign` (a campaign NAME) is optional: it
+  // files the row under that campaign. `draft_id`, `in_reply_to`, `addon` and
   // `stats` are refused: they point at other rows or at an add-on's own reporting, and a hand-written
   // history row has none of them. Every check runs BEFORE the row is written and names the line, so a
   // bad row is a readable rollback and never a raw CHECK or NOT NULL error. The id is derived from the
@@ -250,11 +251,11 @@ try {
     if (r.id != null) {                // insert without in_reply_to first, so row order does not matter
       inter.push(r);
       await cli.query(
-        `insert into interactions (id,ts,network,direction,kind,person,post_url,parent_url,text,draft_id,draft_ref,stats,note,addon)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) on conflict (id) do nothing`,
+        `insert into interactions (id,ts,network,direction,kind,person,post_url,parent_url,text,draft_id,draft_ref,stats,note,addon,campaign_id)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) on conflict (id) do nothing`,
         [r.id, r.ts, r.network, r.direction, r.kind, r.person, r.post_url, r.parent_url ?? null, r.text,
          r.draft_id ?? null, r.draft_ref ?? r.draft ?? null, r.stats ? JSON.stringify(r.stats) : null, r.note ?? null,
-         r.addon ?? null]);
+         r.addon ?? null, r.campaign_id ?? null]);
       continue;
     }
     const where = `interactions.jsonl line ${line}`;
@@ -269,21 +270,44 @@ try {
     for (const k of interactionText) {
       if (r[k] != null && typeof r[k] !== 'string') throw new Error(`${where}: "${k}" must be a string`);
     }
+    // `campaign` is the campaign's NAME, resolved exactly as the drafts leg resolves it (the campaigns
+    // leg has run, so a name from campaigns.jsonl or already in this database resolves); `campaign_id`
+    // may ride beside it and must agree. An unknown name rolls the whole import back naming the line,
+    // never a silent NULL.
+    let campaignId = r.campaign_id ?? null;
+    if (r.campaign != null) {
+      const found = (await cli.query(`select id from campaigns where name = $1`, [r.campaign])).rows[0];
+      if (!found) throw new Error(`${where}: campaign "${r.campaign}" is not in campaigns.jsonl and not in this database`);
+      if (campaignId != null && String(campaignId) !== String(found.id)) {
+        throw new Error(`${where}: campaign "${r.campaign}" is campaign ${found.id}, but campaign_id ${campaignId} names another`);
+      }
+      campaignId = found.id;
+    }
     if (r.person != null && !(await cli.query(`select 1 from people where id = $1`, [r.person])).rows.length) {
       throw new Error(`${where}: person "${r.person}" is not in people.jsonl and not in this database`);
     }
     const id = interactionId({ direction: r.direction, network: r.network, ts: r.ts, kind: r.kind,
       person: r.person ?? null, url: r.post_url ?? null, replyTo: null, text: r.text ?? null });
     const inserted = await cli.query(
-      `insert into interactions (id,ts,network,direction,kind,person,post_url,parent_url,text,note)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict (id) do nothing returning id`,
+      `insert into interactions (id,ts,network,direction,kind,person,post_url,parent_url,text,note,campaign_id)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) on conflict (id) do nothing returning id`,
       [id, r.ts, r.network, r.direction, r.kind, r.person ?? null, r.post_url ?? null, r.parent_url ?? null,
-       r.text ?? null, r.note ?? null]);
+       r.text ?? null, r.note ?? null, campaignId]);
     if (!inserted.rows.length) skippedInteractions++;
   }
   for (const r of inter.filter(x => x.in_reply_to)) {
     await cli.query(`update interactions set in_reply_to = $2 where id = $1`, [r.id, r.in_reply_to]);
   }
+  // A dump written before `interactions.campaign_id` existed restores every message with NULL there, so
+  // the two idempotent steps schema.sql runs at migrate run here too: out rows from their draft, then
+  // replies from their parent (in_reply_to is set just above). They touch only rows still NULL, so a
+  // campaign the dump or the operator's row named is never overwritten, and a re-run changes nothing.
+  await cli.query(
+    `update interactions i set campaign_id = d.campaign_id from drafts d
+      where i.campaign_id is null and i.direction = 'out' and i.draft_id = d.id and d.campaign_id is not null`);
+  await cli.query(
+    `update interactions i set campaign_id = p.campaign_id from interactions p
+      where i.campaign_id is null and i.direction = 'in' and i.in_reply_to = p.id and p.campaign_id is not null`);
 
   for (const r of read('questions')) {
     await cli.query(
