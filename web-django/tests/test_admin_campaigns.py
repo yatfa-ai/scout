@@ -45,10 +45,11 @@ Ten claims, each the behaviour rather than a configuration tuple:
      the whole set costs no query per campaign — the same one-join claim as
      the progress figures, re-measured because these two ride a filtered
      aggregate;
-  8. each row states how many distinct PEOPLE its sent drafts addressed and how
-     many of them have an inbound interaction — attributed by person, because
-     an inbound row names no draft — counted once per person however many
-     drafts and replies there are, never for a draft that has not gone out,
+  8. each row states how many distinct PEOPLE were contacted in it (a SENT draft
+     or an outbound message naming it) and how many of them have an inbound
+     interaction — replies attributed by person, because an inbound row names
+     no draft — counted once per person however many drafts, messages and
+     replies there are, never for a draft that has not gone out,
      and at a cost that does not grow with the page;
   9. a `needs a reply` column states, per campaign, how many of those people are
      waiting on us (their message is the latest and no open draft of ours is
@@ -56,7 +57,9 @@ Ten claims, each the behaviour rather than a configuration tuple:
      `?campaign=<id>&turn=me`, whose row count equals it; `people contacted`
      links to `?campaign=<id>` the same way and `people replied` stays plain;
  10. the People changelist's `campaign` filter keeps exactly the people addressed
-     by a SENT draft of that campaign, and an unknown value narrows nothing.
+     by a SENT draft of that campaign or an outbound message that names it,
+     and an unknown value narrows nothing (slice 24 adds the message half; see
+     `CampaignImportedContactsTest`).
 
 Claim 4 is asserted here on the rendered form, and `campaigns.purpose` is also
 in the whole-set census of `tests/test_admin_empty_text_is_null.py`, which is
@@ -1202,29 +1205,30 @@ class ReplySeedingTestCase(CampaignChangelistTestCase):
             (status, campaign_id, person_id, f'a {status} dm'),
         )
 
-    def message(self, person_id, direction, ts='2026-01-01 00:00'):
+    def message(self, person_id, direction, ts='2026-01-01 00:00', campaign_id=None):
         interaction_id = f'reply-test-{direction}-{len(self.interaction_ids)}-{os.getpid()}'
         database.sql(
-            """insert into interactions (id, ts, network, direction, kind, person)
-               values (%s, %s, 'linkedin', %s, 'dm', %s)""",
-            (interaction_id, ts, direction, person_id),
+            """insert into interactions (id, ts, network, direction, kind, person, campaign_id)
+               values (%s, %s, 'linkedin', %s, 'dm', %s, %s)""",
+            (interaction_id, ts, direction, person_id, campaign_id),
         )
         self.interaction_ids.append(interaction_id)
 
-    def inbound(self, person_id, ts='2026-01-01 00:00'):
-        self.message(person_id, 'in', ts)
+    def inbound(self, person_id, ts='2026-01-01 00:00', campaign_id=None):
+        self.message(person_id, 'in', ts, campaign_id)
 
-    def outbound(self, person_id, ts='2026-01-01 00:00'):
-        self.message(person_id, 'out', ts)
+    def outbound(self, person_id, ts='2026-01-01 00:00', campaign_id=None):
+        self.message(person_id, 'out', ts, campaign_id)
 
 
 class CampaignReplyFiguresTest(ReplySeedingTestCase):
     """Claim 8: how many PEOPLE a campaign reached, and how many of them answered.
 
-    A reply cannot be tied to a campaign through `interactions.draft_id` or
+    A reply is not tied to a campaign through `interactions.draft_id` or
     `in_reply_to` (`soc inbound` writes `direction='in'` rows without either),
-    so both figures go by person: `drafts.target_person` of a SENT draft of
-    the campaign, and `interactions.person` of an inbound row. The cost guard
+    so the reply figure goes by person: `interactions.person` of an inbound
+    row, among the people contacted in the campaign (here through a SENT
+    draft's `target_person`; the message half is `CampaignImportedContactsTest`). The cost guard
     cannot see which people a figure counts, so these examples seed the
     shapes that separate the right rule from its near neighbours: several
     sent drafts to one person, a draft that has not gone out, an inbound row
@@ -1540,6 +1544,133 @@ class CampaignReplyWorklistTest(ReplySeedingTestCase):
         self.assertGreater(thirty['rows'], three['rows'])
         self.assertEqual(thirty['queries'], three['queries'])
         self.assertEqual(thirty['queries'], 5)
+
+
+class CampaignImportedContactsTest(ReplySeedingTestCase):
+    """Slice 24: an imported past contact — an outbound message naming the campaign,
+    no draft — is contacted in that campaign, once, and the People filter agrees.
+
+    "Contacted in campaign C" is `_contacted_in`: a SENT draft of C addressed to
+    the person OR an outbound `interactions` row with `campaign_id = C` for the
+    person. Each example seeds one near miss of that definition; the last two
+    pin that a figure equals the rows its link opens and that the widened set
+    still costs a constant number of statements.
+    """
+
+    def row(self, name):
+        return next(r for r in self.campaign_rows() if self.campaign_cell(r, 'name') == name)
+
+    def figures(self, name):
+        """(contacted, replied, needs a reply) cells of the campaign called `name`."""
+        row = self.row(name)
+        return tuple(
+            self.campaign_cell(row, column)
+            for column in ('people_contacted', 'people_replied', 'people_needing_reply')
+        )
+
+    def people(self, query=''):
+        rows = self.changelist('people', query, width=len(PEOPLE_COLUMNS) + ACTION_CHECKBOX)
+        return sorted(row[PEOPLE_COLUMNS.index('id') + ACTION_CHECKBOX] for row in rows)
+
+    def test_an_imported_outbound_message_with_the_campaign_and_no_draft_is_contacted(self):
+        alpha = self.campaign('Import Alpha')
+        ann = self.person('ann')
+        self.outbound(ann, campaign_id=alpha)
+        self.assertEqual(self.figures('Import Alpha'), ('1', '0', '0'))
+        self.assertEqual(self.people(f'?campaign={alpha}'), [ann])
+
+    def test_a_person_with_a_sent_draft_and_an_outbound_message_in_the_campaign_counts_once(self):
+        # What `soc sent` writes: the draft and an out-interaction carrying its campaign.
+        alpha = self.campaign('Import Alpha')
+        ann = self.person('ann')
+        self.draft(alpha, ann)
+        self.outbound(ann, campaign_id=alpha)
+        self.outbound(ann, campaign_id=alpha)
+        self.assertEqual(self.figures('Import Alpha'), ('1', '0', '0'))
+        self.assertEqual(self.people(f'?campaign={alpha}'), [ann])
+
+    def test_an_inbound_message_naming_the_campaign_contacts_nobody(self):
+        alpha = self.campaign('Import Alpha')
+        ann = self.person('ann')
+        self.inbound(ann, campaign_id=alpha)
+        self.assertEqual(self.figures('Import Alpha'), ('0', '0', '0'))
+        self.assertEqual(self.people(f'?campaign={alpha}'), [])
+
+    def test_an_outbound_message_naming_another_campaign_or_none_is_not_counted(self):
+        alpha, beta = self.campaign('Import Alpha'), self.campaign('Import Beta')
+        ann, bob = self.person('ann'), self.person('bob')
+        self.outbound(ann, campaign_id=beta)
+        self.outbound(bob)
+        self.assertEqual(self.figures('Import Alpha'), ('0', '0', '0'))
+        self.assertEqual(self.figures('Import Beta'), ('1', '0', '0'))
+        self.assertEqual(self.people(f'?campaign={alpha}'), [])
+        self.assertEqual(self.people(f'?campaign={beta}'), [ann])
+
+    def test_an_outbound_message_whose_person_is_not_a_people_row_is_not_counted(self):
+        alpha = self.campaign('Import Alpha')
+        self.outbound(f'reply-test:nobody-{os.getpid()}', campaign_id=alpha)
+        self.outbound(None, campaign_id=alpha)
+        self.assertEqual(self.figures('Import Alpha'), ('0', '0', '0'))
+        self.assertEqual(self.people(f'?campaign={alpha}'), [])
+
+    def test_an_imported_contact_who_later_wrote_has_replied_and_needs_a_reply(self):
+        alpha = self.campaign('Import Alpha')
+        ann, bob = self.person('ann'), self.person('bob')
+        self.outbound(ann, '2026-01-01 09:00', campaign_id=alpha)
+        self.inbound(ann, '2026-01-02 09:00')  # a legacy reply naming no campaign
+        self.outbound(bob, '2026-01-01 09:00', campaign_id=alpha)  # contacted, silent
+        self.assertEqual(self.figures('Import Alpha'), ('2', '1', '1'))
+        self.assertEqual(self.people(f'?campaign={alpha}&turn=me'), [ann])
+        self.assertEqual(self.people(f'?campaign={alpha}'), sorted([ann, bob]))
+
+    def test_each_linked_figure_equals_the_row_count_of_the_list_it_opens(self):
+        alpha, beta = self.campaign('Import Alpha'), self.campaign('Import Beta')
+        ann, bob, cy, dee = (self.person(name) for name in ('ann', 'bob', 'cy', 'dee'))
+        self.outbound(ann, '2026-01-01 09:00', campaign_id=alpha)  # imported, replied
+        self.inbound(ann, '2026-01-02 09:00')
+        self.draft(alpha, bob)  # sent draft, replied and answered
+        self.inbound(bob, '2026-01-02 09:00')
+        self.outbound(bob, '2026-01-03 09:00', campaign_id=alpha)
+        self.outbound(cy, campaign_id=alpha)  # imported, silent
+        self.outbound(dee, campaign_id=beta)  # another campaign
+        for name, campaign_id in (('Import Alpha', alpha), ('Import Beta', beta)):
+            contacted, _, needs = self.figures(name)
+            links = self.probe(FIGURE_LINKS)[name]
+            with self.subTest(campaign=name):
+                for column, figure, query in (
+                    ('people_contacted', contacted, f'?campaign={campaign_id}'),
+                    ('people_needing_reply', needs, f'?campaign={campaign_id}&turn=me'),
+                ):
+                    self.assertEqual(
+                        len(self.people(query)),
+                        int(figure),
+                        f'{column}: the figure and the list it links to must agree',
+                    )
+                    self.assertEqual(bool(links[column]), figure != '0')
+        self.assertEqual(self.figures('Import Alpha'), ('3', '2', '1'))
+
+    def test_the_widened_figures_cost_the_same_statements_at_three_and_at_thirty_campaigns(self):
+        def seed(count):
+            for _ in range(count):
+                campaign_id = self.campaign(f'Import Volume {len(self.campaign_ids)}')
+                person_id = self.person(f'vol{len(self.person_ids)}')
+                self.outbound(person_id, campaign_id=campaign_id)
+                self.inbound(person_id)
+
+        seed(3)
+        three = self.probe(QUERY_COUNT)
+        self.assertEqual(three['status'], 200)
+        seed(27)
+        thirty = self.probe(QUERY_COUNT)
+        self.assertEqual(thirty['status'], 200)
+        self.assertGreater(thirty['rows'], three['rows'])
+        self.assertEqual(
+            thirty['queries'],
+            three['queries'],
+            f'contacted-by-message must stay in the one statement: {three["queries"]} → '
+            f'{thirty["queries"]} statements',
+        )
+        self.assertEqual(three['queries'], 5)
 
 
 class DraftsNameTheirCampaignTest(CampaignChangelistTestCase):
