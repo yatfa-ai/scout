@@ -775,17 +775,8 @@ const commands = {
     const enabled = given === null ? null : given === 'true';
     const cap = limitFlag('daily-cap');
     const gap = limitFlag('min-gap-min');
-    // `--ramp-days`: unlike the two limits above, 0 is NOT a measured zero -- a ramp of zero days
-    // has no meaning (the column's CHECK is `>= 1`), so it is a usage refusal here (exit 2) rather
-    // than a raw constraint error at exit 1. `none` clears the ramp, omitted leaves it alone.
-    const ramp = limitFlag('ramp-days');
-    if (ramp === 0) {
-      console.error('--ramp-days "0": expected a whole number of days, 1 or more, or none');
-      process.exit(2);
-    }
     const capGiven = cap !== undefined;
     const gapGiven = gap !== undefined;
-    const rampGiven = ramp !== undefined;
     const row = await one(
       `insert into addons (name, enabled, note, disabled_reason, disabled_at, daily_cap, min_gap_min)
        values ($1, coalesce($2::boolean, true), $3,
