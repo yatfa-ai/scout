@@ -19,6 +19,7 @@ from scout_mail import (
 from scout_mail.__main__ import main
 
 from .fake_imap import FakeImapServer
+from .fake_smtp import FakeSmtpServer
 from .test_inbound import crlf, dsn
 
 PASSWORD = 'sync-pass-secret-77'
@@ -270,6 +271,161 @@ class SyncCliTest(unittest.TestCase):
             code = main(argv, stdin=io.StringIO(stdin), stdout=out, stderr=err)
         return code, out.getvalue(), err.getvalue()
 
+    def read(self, name):
+        with open(os.path.join(self.dir.name, name), encoding='utf-8', newline='') as handle:
+            return handle.read()
+
+    def sync_out(self, *extra, name='new.txt', messages=MAILBOX, **env_extra):
+        with FakeImapServer(messages=messages) as server:
+            code, out, err = self.run_cli(
+                ['sync', '--sent', self.sent, '--suppress-out', os.path.join(self.dir.name, name), *extra],
+                environ=self.env(server, **env_extra),
+            )
+            sessions = len(server.sessions)
+        return code, out, err, sessions
+
+    def test_suppress_out_creates_a_missing_file_with_the_bounced_address(self):
+        code, out, err, _ = self.sync_out()
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(json.loads(out)['suppress'], ['bob@y.example'])
+        self.assertEqual(self.read('new.txt'), 'bob@y.example\n')
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ['empty.env', 'new.txt', 'sent.json'])
+
+    def test_suppress_out_on_the_suppress_file_keeps_existing_lines_and_a_second_run_changes_nothing(self):
+        original = '# bounced before\nCAROL@y.example\n'
+        path = self.path('s.txt', original)
+        argv = ['sync', '--sent', self.sent, '--suppress-file', path, '--suppress-out', path]
+        with FakeImapServer(messages=MAILBOX) as server:
+            code, out, _ = self.run_cli(argv, environ=self.env(server))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['suppress'], ['bob@y.example'])
+        self.assertEqual(self.read('s.txt'), original + 'bob@y.example\n')
+        with FakeImapServer(messages=MAILBOX) as server:
+            code, out, _ = self.run_cli(argv, environ=self.env(server))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['suppress'], [])
+        self.assertEqual(self.read('s.txt'), original + 'bob@y.example\n')
+
+    def test_suppress_out_separates_from_a_last_line_without_a_newline_and_keeps_crlf(self):
+        self.path('s.txt', '# c\r\ncarol@y.example')
+        code, _, _, _ = self.sync_out(name='s.txt')
+        self.assertEqual(code, 0)
+        self.assertEqual(self.read('s.txt'), '# c\r\ncarol@y.example\nbob@y.example\n')
+
+    def test_suppress_out_does_not_duplicate_an_address_present_in_another_case(self):
+        for existing in ('BOB@y.example\n', '  Bob@Y.Example  \n'):
+            with self.subTest(existing=existing):
+                self.path('s.txt', existing)
+                code, out, _, _ = self.sync_out(name='s.txt')
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out)['suppress'], ['bob@y.example'])
+                self.assertEqual(self.read('s.txt'), existing)
+
+    def test_suppress_out_writes_nothing_and_creates_nothing_when_no_address_is_new(self):
+        before = sorted(os.listdir(self.dir.name))
+        code, out, _, _ = self.sync_out(messages={1: REPLY, 4: DELAYED})
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['suppress'], [])
+        self.assertEqual(sorted(os.listdir(self.dir.name)), before)
+        self.path('s.txt', '# only a comment')
+        self.sync_out(name='s.txt', messages={1: REPLY})
+        self.assertEqual(self.read('s.txt'), '# only a comment')
+
+    def test_a_delayed_bounce_adds_no_line(self):
+        self.path('s.txt', 'carol@y.example\n')
+        code, _, _, _ = self.sync_out(name='s.txt', messages={4: DELAYED})
+        self.assertEqual(code, 0)
+        self.assertEqual(self.read('s.txt'), 'carol@y.example\n')
+
+    def test_suppress_out_lists_several_addresses_sorted_and_lowercase(self):
+        with mock.patch('scout_mail.__main__.run_sync_pass') as run:
+            run.return_value = {'suppress': ['zed@y.example', 'amy@y.example', 'Bob@Y.example']}
+            with FakeImapServer(messages={}) as server:
+                code, _, _ = self.run_cli(
+                    ['sync', '--sent', self.sent, '--suppress-out', os.path.join(self.dir.name, 'n.txt')],
+                    environ=self.env(server),
+                )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.read('n.txt'), 'amy@y.example\nbob@y.example\nzed@y.example\n')
+
+    def test_a_suppress_out_that_cannot_be_used_exits_three_before_any_connection(self):
+        non_utf8 = os.path.join(self.dir.name, 'bin.txt')
+        with open(non_utf8, 'wb') as handle:
+            handle.write(b'\xff\xfe bob@y.example\n')
+        for target in (self.dir.name, os.path.join(self.dir.name, 'missing-dir', 's.txt'), non_utf8):
+            with self.subTest(target=target):
+                with FakeImapServer(messages=MAILBOX) as server:
+                    code, out, err = self.run_cli(
+                        ['sync', '--sent', self.sent, '--suppress-out', target], environ=self.env(server)
+                    )
+                    sessions = len(server.sessions)
+                self.assertEqual((code, out, sessions), (3, '', 0))
+                self.assertIn('sync refused', err)
+        with open(non_utf8, 'rb') as handle:
+            self.assertEqual(handle.read(), b'\xff\xfe bob@y.example\n')
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write anywhere')
+    def test_a_read_only_directory_exits_three_before_any_connection(self):
+        locked = os.path.join(self.dir.name, 'locked')
+        os.mkdir(locked)
+        os.chmod(locked, 0o500)
+        self.addCleanup(os.chmod, locked, 0o700)
+        with FakeImapServer(messages=MAILBOX) as server:
+            code, _, _ = self.run_cli(
+                ['sync', '--sent', self.sent, '--suppress-out', os.path.join(locked, 's.txt')],
+                environ=self.env(server),
+            )
+            sessions = len(server.sessions)
+        self.assertEqual((code, sessions), (3, 0))
+
+    def test_a_write_failure_after_the_fetch_exits_four_with_the_full_report_and_the_missed_address(self):
+        with mock.patch('scout_mail.__main__._write_text_atomically', side_effect=OSError('disk full')):
+            code, out, err, _ = self.sync_out()
+        self.assertEqual(code, 4)
+        self.assertEqual(json.loads(out)['suppress'], ['bob@y.example'])
+        self.assertEqual(len(json.loads(out)['messages']), 6)
+        self.assertIn('bob@y.example', err)
+        self.assertNotIn('secret', out + err)
+        self.assertNotIn('new.txt', os.listdir(self.dir.name))
+
+    def test_a_failed_fetch_exits_one_and_writes_nothing(self):
+        before = sorted(os.listdir(self.dir.name))
+        with FakeImapServer(messages=MAILBOX, echo_password=True) as server:
+            code, out, err = self.run_cli(
+                ['sync', '--sent', self.sent, '--suppress-out', os.path.join(self.dir.name, 'n.txt')],
+                environ=self.env(server, SCOUT_IMAP_PASSWORD=PASSWORD),
+            )
+        self.assertEqual((code, out), (1, ''))
+        self.assertNotIn(PASSWORD, err)
+        self.assertEqual(sorted(os.listdir(self.dir.name)), before)
+
+    def test_a_bounce_found_by_sync_is_refused_by_the_next_send(self):
+        code, _, _, _ = self.sync_out(name='s.txt')
+        self.assertEqual(code, 0)
+        batch = self.path(
+            'batch.json',
+            json.dumps([{
+                'id': 1, 'approved': True,
+                'spec': {'from': 'Scout <scout@example.org>', 'to': 'Bob@Y.example', 'subject': 'Hi', 'body_text': 'x'},
+            }]),
+        )
+        with FakeSmtpServer() as smtp:
+            env = {
+                'SCOUT_ENV_FILE': self.empty_env,
+                'SCOUT_SMTP_HOST': '127.0.0.1',
+                'SCOUT_SMTP_PORT': str(smtp.port),
+                'SCOUT_SMTP_SECURITY': 'none',
+            }
+            code, out, _ = self.run_cli(
+                ['send', batch, '--suppress-file', os.path.join(self.dir.name, 's.txt'), '--send'], environ=env
+            )
+            delivered = sum(len(s['messages']) for s in smtp.sessions)
+        self.assertEqual(code, 0)
+        (result,) = json.loads(out)
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('bob@y.example', result['detail'])
+        self.assertEqual(delivered, 0)
+
     def test_sync_prints_the_json_report_and_exits_zero_without_smtp_settings(self):
         with FakeImapServer(messages=MAILBOX) as server:
             code, out, err = self.run_cli(['sync', '--sent', self.sent], environ=self.env(server))
@@ -372,6 +528,7 @@ class SyncCliTest(unittest.TestCase):
             ['sync', '--sent', 'a', '--uidvalidity', '1.5'],
             ['sync', '--sent', 'a', '--bogus', '1'],
             ['sync', '--sent', 'a', 'extra'],
+            ['sync', '--sent', 'a', '--suppress-out'],
         ):
             with self.subTest(argv=argv):
                 code, out, err = self.run_cli(argv, environ={})
@@ -382,6 +539,7 @@ class SyncCliTest(unittest.TestCase):
         code, _, err = self.run_cli([], environ={})
         self.assertEqual(code, 2)
         self.assertIn('scout_mail sync', err)
+        self.assertIn('--suppress-out', err)
 
 
 if __name__ == '__main__':

@@ -2,11 +2,14 @@
 
 `render` is the dry run of one message. `send` runs a send pass over a batch of approved items and
 is a dry run too unless `--send` is given (slices 1 to 7); `--append-sent` files a Sent copy of each
-real send by IMAP APPEND (slice 11). `sync` reads the mailbox read-only and prints a report (slice 8).
+real send by IMAP APPEND (slice 11). `sync` reads the mailbox read-only and prints a report (slice 8);
+`sync --suppress-out PATH` appends the newly bounced addresses to the file `send --suppress-file` reads
+(slice 12). That is the only file `sync` writes: the UID cursor stays with the caller.
 """
 
 import json
 import os
+import stat
 import sys
 import tempfile
 
@@ -39,13 +42,18 @@ USAGE = (
     '  Exit: 0 no item failed, 1 an item failed, 2 usage, 3 refused batch, config or --sent-out file,\n'
     '  4 no item failed but a Sent copy failed (the message WAS sent; 1 wins when both happen).\n'
     '       python3 -m scout_mail sync --sent FILE|- [--after-uid N] [--uidvalidity V] [--limit N]\n'
-    '                  [--suppress-file PATH]\n'
+    '                  [--suppress-file PATH] [--suppress-out PATH]\n'
     '  Reads the mailbox read-only (SCOUT_IMAP_* settings; no SMTP settings) and prints a JSON report:\n'
     '  each new message classified and matched to a thread of --sent (a JSON list of\n'
     '  {"thread", "message_id", "to": [...]}), the new cursor (after_uid) and the newly suppressed\n'
-    '  addresses. It writes no cursor or suppress file: the caller keeps both.\n'
-    '  Exit: 0 ok, 1 fetch failed, 2 usage, 3 refused (bad --sent or suppress file, UIDVALIDITY\n'
-    '  changed, missing IMAP settings).\n'
+    '  addresses. It writes no cursor file: the caller keeps the cursor. --suppress-out PATH appends the\n'
+    '  newly suppressed addresses to PATH (one lowercase address per line, sorted, none already there in\n'
+    '  any case; existing lines kept as they are; created if missing, and only when there is something to\n'
+    '  add). PATH may be the --suppress-file; it must be a UTF-8 file in a writable directory, else exit 3\n'
+    '  before any connection. One writer at a time.\n'
+    '  Exit: 0 ok, 1 fetch failed, 2 usage, 3 refused (bad --sent, suppress file or --suppress-out file,\n'
+    '  UIDVALIDITY changed, missing IMAP settings), 4 the report was printed but --suppress-out could not\n'
+    '  be written (stderr names the addresses not recorded; add them to the file yourself).\n'
 )
 
 
@@ -96,13 +104,14 @@ def _read_address_file(path):
 
 def _parse_sync_args(args):
     """Return (options, None) or (None, error text)."""
-    options = {'sent': None, 'after_uid': 0, 'uidvalidity': None, 'limit': 100, 'suppress_file': None}
+    options = {'sent': None, 'after_uid': 0, 'uidvalidity': None, 'limit': 100, 'suppress_file': None, 'suppress_out': None}
     names = {
         '--sent': 'sent',
         '--after-uid': 'after_uid',
         '--uidvalidity': 'uidvalidity',
         '--limit': 'limit',
         '--suppress-file': 'suppress_file',
+        '--suppress-out': 'suppress_out',
     }
     position = 0
     while position < len(args):
@@ -116,7 +125,7 @@ def _parse_sync_args(args):
             return None, '%s needs a value' % arg
         value = args[position]
         key = names[arg]
-        if key in ('sent', 'suppress_file'):
+        if key in ('sent', 'suppress_file', 'suppress_out'):
             options[key] = value
         else:
             try:
@@ -146,6 +155,8 @@ def _sync(args, stdin, stdout, stderr):
                 raw = handle.read()
         sent = parse_sent(json.loads(raw))
         suppressed = _read_address_file(options['suppress_file']) if options['suppress_file'] else ()
+        if options['suppress_out']:
+            _check_suppress_out(options['suppress_out'])
         config = load_imap_config()
     except (OSError, ValueError) as error:
         # json.JSONDecodeError and ConfigError are ValueErrors too.
@@ -167,19 +178,67 @@ def _sync(args, stdin, stdout, stderr):
         stderr.write('scout_mail sync failed: %s\n' % error)
         return 1
     stdout.write(json.dumps(report, indent=2) + '\n')
+    if options['suppress_out'] and report['suppress']:
+        try:
+            _record_suppressed(options['suppress_out'], report['suppress'])
+        except (OSError, ValueError) as error:
+            stderr.write(
+                'scout_mail sync: the report above was produced but %s was NOT updated (%s); '
+                'not recorded: %s\n' % (options['suppress_out'], error, ', '.join(report['suppress']))
+            )
+            return 4
     return 0
+
+
+def _check_suppress_out(path):
+    """Refuse (OSError or ValueError) a --suppress-out PATH that cannot be read and replaced.
+
+    Nothing is created: an existing file is read as UTF-8, and the directory must be writable.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(directory):
+        raise ValueError('--suppress-out directory %s does not exist' % directory)
+    if not os.access(directory, os.W_OK | os.X_OK):
+        raise ValueError('--suppress-out directory %s is not writable' % directory)
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as handle:
+            handle.read()
+
+
+def _record_suppressed(path, addresses):
+    """Append the `addresses` that `path` lacks (compared stripped and lowercase) and replace it atomically.
+
+    The existing text is kept as it is; new lines are lowercase, sorted, one per line.
+    """
+    text = ''
+    if os.path.exists(path):
+        with open(path, encoding='utf-8', newline='') as handle:
+            text = handle.read()
+    known = {line.strip().lower() for line in text.splitlines()}
+    new = sorted({address.strip().lower() for address in addresses} - known)
+    if not new:
+        return
+    if text and not text.endswith('\n'):
+        text += '\n'
+    _write_text_atomically(path, text + ''.join('%s\n' % address for address in new))
 
 
 def _write_json_atomically(path, data):
     """Replace `path` with `data` as JSON: temp file in the same directory, then os.replace."""
+    _write_text_atomically(path, json.dumps(data, indent=2, ensure_ascii=False) + '\n', prefix='.sent-out-')
+
+
+def _write_text_atomically(path, text, prefix='.suppress-out-'):
+    """Replace `path` with `text`: temp file in the same directory, flush, fsync, then os.replace."""
     directory = os.path.dirname(os.path.abspath(path))
-    handle, temp = tempfile.mkstemp(prefix='.sent-out-', suffix='.tmp', dir=directory)
+    handle, temp = tempfile.mkstemp(prefix=prefix, suffix='.tmp', dir=directory)
     try:
-        with os.fdopen(handle, 'w', encoding='utf-8') as out:
-            json.dump(data, out, indent=2, ensure_ascii=False)
-            out.write('\n')
+        with os.fdopen(handle, 'w', encoding='utf-8', newline='') as out:
+            out.write(text)
             out.flush()
             os.fsync(out.fileno())
+        if os.path.exists(path):
+            os.chmod(temp, stat.S_IMODE(os.stat(path).st_mode))
         os.replace(temp, path)
     except BaseException:
         try:
