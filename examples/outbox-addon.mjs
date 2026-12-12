@@ -45,10 +45,19 @@ if (scoutVersion !== CONTRACT_VERSION) {
 const rows = soc(['approved', '--addon', ADDON_NAME]);
 if (rows === null) process.exit(0);
 
+// 1b. Bound the batch. The registry checks the cap and the gap once, when it hands rows out, so the
+//     hand-out can be longer than what the operator allows. Take what the add-on's own limits leave:
+//     no daily cap -> no bound; else the cap less the sends already in the last 24 hours. A gap
+//     cannot be honoured between two sends of one loop, so when one is set the run takes one row and
+//     the next run takes the next. Rows not taken stay `approved` and nothing is reported for them.
+const limits = soc(['addons']).find(a => a.name === ADDON_NAME);
+const pace = soc(['pace', '--addon', ADDON_NAME]);
+let bound = limits.daily_cap === null ? Infinity : Math.max(0, limits.daily_cap - pace.sent_24h);
+if (limits.min_gap_min > 0) bound = Math.min(bound, 1);
+
 // 2. Act, then report, one draft at a time. The hand-out is a read, not a lease: nothing is
 //    reserved, so read the draft again right before acting and skip one no longer `approved`.
-//    It sends every row it is handed — the cap never trims a hand-out — so bound your batch (guide, step 7).
-for (const row of rows) {
+for (const row of rows.slice(0, bound)) {
   if (soc(['show', row.id])?.status !== 'approved') continue;
   const file = path.join(OUTBOX_DIR, `${row.id}.txt`);
   try {

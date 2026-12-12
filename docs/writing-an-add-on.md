@@ -127,18 +127,27 @@ good (docs/add-ons.md has the line format).
 stops a message being sent twice is `soc sent` refusing a draft that is no longer `approved` — and
 that refusal is noticed after the second send has already happened.
 
-**7. Bound your own batch.** The add-on's cap withholds the **whole call**, not a balance: it is
-checked once per call, before the rows are handed out. Measured: with a cap of two and nothing sent,
+**7. Bound your own batch.** The add-on's cap and gap withhold the **whole call**, not a balance: they
+are checked once per call, before the rows are handed out. Measured: with a cap of two and nothing sent,
 three approved drafts all come out at exit 0, and all three can be sent before the next call is
-refused with exit 3. A program that loops over the hand-out must therefore do the arithmetic itself —
-`soc pace --addon <name>` for `sent_24h`, `soc addons` for the cap — and take at most the difference. A hand-out shorter than that
-difference is a campaign's own cap or gap at work: `soc pace --campaign <id>` shows which.
-The example leaves that arithmetic out, to stay one small file: it sends every row it is handed, and
-the comment at its loop says so.
+refused with exit 3; and a gap of 60 minutes is checked against the last send before the call, so a
+loop's second send is already inside it. A program that loops over the hand-out must therefore do the
+arithmetic itself, from two reads: `soc addons` for the add-on's `daily_cap` and `min_gap_min`, and
+`soc pace --addon <name>` for `sent_24h`. The rule:
+
+- **Cap:** no `daily_cap` (null) means no bound; otherwise take at most `daily_cap − sent_24h`, and
+  never less than none.
+- **Gap:** a `min_gap_min` above 0 means **one send per run**. A loop cannot honour a gap between its
+  own sends, so it takes the first row and the next run takes the next one. A gap of 0 withholds
+  nothing, and null is no gap.
+- Take the smaller of the two. Rows you do not take stay `approved`: report nothing for them.
+
+A hand-out shorter than that bound is a campaign's own cap or gap at work: `soc pace --campaign <id>`
+shows which. The example does this arithmetic (step 1b below); campaign-level arithmetic stays with you.
 
 ## The example, line by line
 
-`examples/outbox-addon.mjs` is one file of about sixty lines, and the only things it imports are node
+`examples/outbox-addon.mjs` is one file of about eighty-five lines, and the only things it imports are node
 built-ins. Its channel is `OUTBOX_DIR`: one file per approved text, named after the draft, so the
 whole cycle runs with no network, no browser and no credential.
 
@@ -172,6 +181,14 @@ then sent all 700. Raise the number if your own queue can outgrow it.
 **Step 1, the hand-out**: `soc(['approved', '--addon', ADDON_NAME])`. A `null` answer ends the run at
 exit 0 with nothing written, which is the paused case: the operator's pause is not a crash, and the
 program that treats it as one will page somebody at 3 a.m. for a flag they set themselves.
+
+**Step 1b, the bound.** Between the hand-out and the loop, the example reads `soc addons` (the row
+for `ADDON_NAME`) and `soc pace --addon ADDON_NAME`, and computes the number of rows it may take: the
+cap less `sent_24h` (floored at 0) when `daily_cap` is set, no bound when it is null, and at most 1
+when `min_gap_min` is above 0. The loop then runs over `rows.slice(0, bound)`. The rest of the
+hand-out is simply not touched — those drafts stay `approved` for the next run, and nothing is
+reported for them. Reading the limits after the hand-out is safe: a hand-out that got this far means
+the add-on is registered, so neither read can answer exit 3.
 
 **Step 2, act and report, one draft at a time.** `soc(['show', row.id])?.status` is the re-check: a
 draft that is no longer `approved` — or no longer exists, which prints `null` — is skipped with
