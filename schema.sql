@@ -102,6 +102,31 @@ CREATE TABLE IF NOT EXISTS interactions (
   note         text
 );
 
+-- The campaign a message belongs to, on the message itself. Until this column a message reached a
+-- campaign only through `draft_id` -> `drafts.campaign_id`, and the two kinds of row that answer
+-- "what came back, in which campaign" have no draft: a reply (`direction = 'in'`, `soc inbound`)
+-- and a hand-written past-contact row (bin/import.mjs). Written by every writer in the same
+-- statement as the row: `soc sent` copies the draft's campaign onto the out row, `soc inbound`
+-- copies its parent out-row's campaign onto a reply it links (--reply-to / --draft / a file's
+-- keys) and leaves NULL for one it does not, and bin/import.mjs carries it on the restore leg and
+-- takes an optional `campaign` NAME on the id-less operator leg. Nullable with no default: NULL is
+-- the honest reading of a message that names no campaign (a drafted-before-campaigns row, an
+-- unlinked reply, a history row with no `campaign`). No ON DELETE, like every other REFERENCES in
+-- this file: deleting a campaign a message points at is refused by the database.
+ALTER TABLE interactions ADD COLUMN IF NOT EXISTS campaign_id bigint REFERENCES campaigns(id);
+CREATE INDEX IF NOT EXISTS interactions_campaign_idx ON interactions(campaign_id);
+
+-- Backfill for the rows written before the column existed. Idempotent: it touches only rows still
+-- NULL, and only where there is a campaign to copy, so a re-run changes nothing and never
+-- overwrites a campaign a writer set. Order matters: out rows first (from the draft they were
+-- reported for), then replies from the parent out-row the first statement just filled.
+UPDATE interactions i SET campaign_id = d.campaign_id
+  FROM drafts d
+ WHERE i.campaign_id IS NULL AND i.direction = 'out' AND i.draft_id = d.id AND d.campaign_id IS NOT NULL;
+UPDATE interactions i SET campaign_id = p.campaign_id
+  FROM interactions p
+ WHERE i.campaign_id IS NULL AND i.direction = 'in' AND i.in_reply_to = p.id AND p.campaign_id IS NOT NULL;
+
 -- Direct questions from the market: raw material for positioning.
 CREATE TABLE IF NOT EXISTS questions (
   id            text PRIMARY KEY,

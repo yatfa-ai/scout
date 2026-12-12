@@ -56,8 +56,8 @@ rather than content: a changelist must not grow a query with its page. It
 covers seven of the nine changelists this admin owns — the five that resolve
 something per row, through the two annotated values (the interaction's
 resolved person name, the person's message count) and the six
-`list_select_related` foreign-key hops (`interactions.draft` and the campaign
-one hop past it, `interactions.draft__campaign`, then `leads.person`,
+`list_select_related` foreign-key hops (`interactions.draft` and the message's
+own `interactions.campaign`, then `leads.person`,
 `questions.asker`, `drafts.target_person` and `drafts.campaign`), plus
 `ledger`, whose only changed column is the replacement anchor, and
 `campaigns`, whose own columns are its row's — and `_add_bulk_rows` populates
@@ -142,8 +142,8 @@ NEW_COLUMNS = {
         'person_name': 'person_label',
         'text_preview': 'text',
         'post_url_link': 'post_url',
-        # Two hops from the interaction: the draft's campaign, by name.
-        'campaign_name': 'draft__campaign__name',
+        # The row's OWN campaign column, by name: one hop, and no draft needed.
+        'campaign_name': 'campaign__name',
         # The row's own add-on column: `addons.name` IS the key, so the cell
         # sorts by the column it reads and joins nothing.
         'addon_name': 'addon',
@@ -272,9 +272,9 @@ INTERACTIONS = [
      'https://example.test/thread/campaign'),
     ('i-boris-in', 'in', 'reply', 'li:boris', BORIS_TEXT, None),
 ]
-# Which of our own messages names the draft that HAS a campaign: every other
-# `out` row names the plain fixture draft, so the changelist renders both the
-# campaign's name and the two honestly empty cases.
+# Which of our own messages names a campaign (its own `campaign_id`, set as
+# `soc sent` sets it from the draft): every other row names none, so the
+# changelist renders both the campaign's name and the honestly empty cases.
 CAMPAIGNED_OUT = {'i-camp-out'}
 # Expected message count per person: `select count(*) ... where person = id`.
 EXPECTED_COUNTS = {'li:anna': 2, 'li:boris': 1, 'x:vera': 0}
@@ -661,9 +661,10 @@ def _seed():
             interaction_draft = draft_id
         database.sql(
             """insert into interactions (id, ts, network, direction, kind, person, post_url,
-                                         text, draft_id)
-               values (%s, '2026-11-20 10:00', 'linkedin', %s, %s, %s, %s, %s, %s)""",
-            (interaction_id, direction, kind, person, post_url, text, interaction_draft),
+                                         text, draft_id, campaign_id)
+               values (%s, '2026-11-20 10:00', 'linkedin', %s, %s, %s, %s, %s, %s, %s)""",
+            (interaction_id, direction, kind, person, post_url, text, interaction_draft,
+             campaign_id if interaction_id in CAMPAIGNED_OUT else None),
         )
     for question_id, asker, asker_role, to_us, question, answer, topic, url in QUESTIONS:
         database.sql(
@@ -814,20 +815,16 @@ def _add_bulk_rows(volume):
     unmeasured.
 
     ⚠️ That rule has a DEPTH, and the depth is as blinding as a null: a
-    changelist that resolves two hops needs the second hop populated on the
-    RELATED row too. The interactions changelist renders the draft AND that
-    draft's campaign, so these rows name `targeted_draft_id`, the fixture
-    draft that *has* a campaign, rather than the plain campaign-less one — a
-    null `campaign_id` one row over resolves to `None` for free, exactly like
-    a null `draft_id` here. Measured against the naive admin (the one
-    carrying `list_select_related = ('draft',)` and no campaign hop): with
-    `targeted_draft_id` the example fails `107 != 8`, the per-row second hop
-    made visible. With `draft_id` it measures nothing of the kind — on the
-    fixture as it stood before `i-camp-out` existed the example *passed* over
-    that same live N+1, and with `i-camp-out` in place the count instead
-    *falls* (`7 != 8`), because 120 campaign-less rows displace the one
-    interaction whose campaign had to be resolved off page 1. A falling count
-    is the displacement this warning opened with, never a reading of the hop.
+    changelist that resolves two foreign keys needs BOTH populated. The
+    interactions changelist renders the draft AND the message's own campaign,
+    so these rows name `targeted_draft_id` and carry the fixture `campaign_id`:
+    a null one resolves to `None` for free, exactly like a null `draft_id`
+    here. Measured against an admin whose `list_select_related` leaves
+    `campaign` out, the example fails on the per-row fetch it would hide
+    (`107 != 8` in the same harness before the column existed). A FALLING
+    count would be the displacement this warning opened with — cheap rows
+    pushing the one that had to be resolved off page 1 — never a reading of
+    the hop.
     """
     database.sql(
         """insert into people (id, name, network, headline, first_seen)
@@ -835,15 +832,16 @@ def _add_bulk_rows(volume):
            from generate_series(1, %s) g""",
         (BULK_PREFIX, volume),
     )
-    # `targeted_draft_id`, not `draft_id`: the interactions changelist renders
-    # the draft's CAMPAIGN beside the draft, so the bulk rows must name the
-    # fixture draft that has one (see the depth warning above).
+    # `targeted_draft_id` and the fixture `campaign_id`: the interactions
+    # changelist renders the draft AND the message's own campaign, so the bulk
+    # rows must name both (see the depth warning above).
     database.sql(
-        """insert into interactions (id, ts, network, direction, kind, person, text, draft_id)
+        """insert into interactions (id, ts, network, direction, kind, person, text, draft_id,
+                                     campaign_id)
            select %s || '-i:' || g, '2026-11-21 10:00', 'linkedin', 'in', 'reply',
-                  %s || ':' || g, 'bulk text ' || g, %s
+                  %s || ':' || g, 'bulk text ' || g, %s, %s
            from generate_series(1, %s) g""",
-        (BULK_PREFIX, BULK_PREFIX, targeted_draft_id, volume),
+        (BULK_PREFIX, BULK_PREFIX, targeted_draft_id, campaign_id, volume),
     )
     database.sql(
         """insert into leads (person, stage, pain, next_step)
@@ -970,19 +968,18 @@ class AdminListingTest(unittest.TestCase):
         # "which add-on filed this report" is asked of this changelist.
         self.assertEqual(
             self.admins['Interactions']['list_filter'],
-            ['direction', 'network', 'kind', 'draft__campaign', 'addon'],
+            ['direction', 'network', 'kind', 'campaign', 'addon'],
         )
 
     def test_leads_load_the_person_with_the_lead(self):
         self.assertEqual(self.admins['Leads']['list_select_related'], ['person'])
 
-    def test_interactions_load_the_draft_and_its_campaign_with_the_interaction(self):
+    def test_interactions_load_the_draft_and_their_own_campaign_with_the_interaction(self):
         # The `draft` column renders the related draft and `campaign_name`
-        # reads that draft's campaign, so both hops must ride the
-        # interaction's own query. The second is not covered by the first:
-        # `('draft',)` alone loads the draft and leaves `obj.draft.campaign` a
-        # further fetch per row — measured on this harness, a full page went
-        # from 8 queries to 107 without it.
+        # reads the row's own `campaign`, so both foreign keys must ride the
+        # interaction's own query. Neither covers the other:
+        # `('draft',)` alone leaves `obj.campaign` a fetch per row — measured
+        # on this harness, a full page went from 8 queries to 107 without it.
         #
         # `addon` is deliberately ABSENT, and pinning the list whole is what
         # keeps it out: the add-on column reads `obj.addon_id` off the row it
@@ -990,7 +987,7 @@ class AdminListingTest(unittest.TestCase):
         # never reads (`InteractionsAddonCostTest` measures that cell instead).
         self.assertEqual(
             self.admins['Interactions']['list_select_related'],
-            ['draft', 'draft__campaign'],
+            ['draft', 'campaign'],
         )
 
     def test_questions_load_the_asker_with_the_question(self):
@@ -1125,21 +1122,48 @@ class InboundPaneTest(ChangelistTestCase):
         self.assertNotIn(OUT_TEXT, texts, 'our own comment is not an answer to us')
 
 
+# Two rows that have NO draft and still name a campaign, the point of
+# `interactions.campaign_id`: a reply that answers `i-camp-out` (it inherits the
+# campaign, as `soc inbound --reply-to` writes it) and a past contact imported
+# under a campaign name (`campaign` in interactions.jsonl). Seeded per example
+# and removed after it, so no other example sees a changelist with them on it.
+CAMPAIGN_REPLY = ('i-camp-reply', 'in', 'reply', 'inherits its parent campaign')
+CAMPAIGN_IMPORT = ('i-camp-import', 'out', 'comment', 'imported past contact, filed under a campaign')
+
+
+def seed_campaigned_rows(case):
+    for interaction_id, direction, kind, text in (CAMPAIGN_REPLY, CAMPAIGN_IMPORT):
+        database.sql(
+            """insert into interactions (id, ts, network, direction, kind, text, in_reply_to,
+                                         campaign_id)
+               values (%s, '2026-11-22 10:00', 'linkedin', %s, %s, %s, %s, %s)""",
+            (interaction_id, direction, kind, text,
+             'i-camp-out' if interaction_id == CAMPAIGN_REPLY[0] else None, campaign_id),
+        )
+    case.addCleanup(
+        database.sql,
+        'delete from interactions where id = any(%s)',
+        ([CAMPAIGN_REPLY[0], CAMPAIGN_IMPORT[0]],),
+    )
+
+
 class InteractionsCampaignTest(ChangelistTestCase):
-    """The history says which campaign a message went out under.
+    """The changelist says which campaign a message belongs to.
 
     The `draft` column beside it renders `Drafts.__str__` ("#9
     linkedin/comment [sent]"), which names the draft and not its campaign, so
-    the record of what actually went out could not answer the question the
-    campaign spine exists for. The campaign is two hops away — the
-    interaction's draft, then that draft's campaign — and
-    `test_interactions_load_the_draft_and_its_campaign_with_the_interaction`
-    plus `NoQueryPerRowTest` are what keep those two hops off the per-row
-    path.
+    the record could not answer the question the campaign spine exists for.
+    The campaign is the message's OWN column (`interactions.campaign_id`, which
+    every writer fills), so a reply and an imported past contact — neither has a
+    draft — name theirs too, and the sidebar filter selects on the very column
+    the cell renders.
+    `test_interactions_load_the_draft_and_their_own_campaign_with_the_interaction`
+    plus `NoQueryPerRowTest` are what keep that foreign key off the per-row path.
     """
 
     def setUp(self):
         super().setUp()
+        seed_campaigned_rows(self)
         self.page = self.changelist('Interactions')
 
     def test_a_message_sent_under_a_campaign_names_it_in_its_own_cell(self):
@@ -1150,25 +1174,42 @@ class InteractionsCampaignTest(ChangelistTestCase):
             'the campaign must be readable without opening the draft',
         )
 
-    def test_a_row_with_no_draft_or_a_draft_with_no_campaign_shows_the_marker(self):
+    def test_a_reply_and_an_imported_row_name_their_campaign_without_a_draft(self):
+        for interaction_id in (CAMPAIGN_REPLY[0], CAMPAIGN_IMPORT[0]):
+            row = self.row_with(self.page, 'Interactions', 'id', interaction_id)
+            self.assertEqual(
+                self.cell('Interactions', row, 'draft'),
+                '-',
+                f'{interaction_id} must carry no draft, or this example proves nothing',
+            )
+            self.assertEqual(
+                self.cell('Interactions', row, 'campaign_name'),
+                CAMPAIGN_NAME,
+                f'{interaction_id} names its campaign through its own column',
+            )
+
+    def test_an_unlinked_reply_and_a_campaign_less_send_show_the_marker(self):
         # Our own message under no campaign: the draft is there, it names no
         # campaign, and "nothing stored" must not read as a campaign.
         uncampaigned = self.row_with(self.page, 'Interactions', 'id', 'i-anna-out')
         self.assertEqual(self.cell('Interactions', uncampaigned, 'campaign_name'), '-')
-        # A reply: `direction = 'in'` names no draft of ours at all. Every
-        # interaction that predates campaigns reads this way too, and that is
-        # correct rather than a gap to backfill.
+        # A reply that links nothing: `direction = 'in'` with no parent names
+        # no campaign, and that is correct rather than a gap to backfill.
         reply = self.row_with(self.page, 'Interactions', 'id', 'i-anna-in')
         self.assertEqual(self.cell('Interactions', reply, 'campaign_name'), '-')
 
-    def test_the_campaign_filter_returns_the_interactions_whose_own_draft_names_it(self):
-        filtered = self.changelist(
-            'Interactions', f'?draft__campaign__id__exact={campaign_id}'
+    def test_the_campaign_filter_returns_the_rows_whose_own_column_names_it(self):
+        hrefs = [href for href, _label in self.filter_choices(self.page, 'campaign')]
+        self.assertIn(
+            f'?campaign__id__exact={campaign_id}',
+            hrefs,
+            'the sidebar must offer the campaign, named after the column it compares',
         )
+        filtered = self.changelist('Interactions', f'?campaign__id__exact={campaign_id}')
         self.assertEqual(
-            [self.cell('Interactions', row, 'id') for row in filtered['rows']],
-            ['i-camp-out'],
-            'the filter is on the row\'s OWN draft, so only that message matches',
+            sorted(self.cell('Interactions', row, 'id') for row in filtered['rows']),
+            sorted(['i-camp-out', CAMPAIGN_REPLY[0], CAMPAIGN_IMPORT[0]]),
+            'the filter selects the send, the reply and the imported row, and no other',
         )
         self.assertEqual(
             {self.cell('Interactions', row, 'campaign_name') for row in filtered['rows']},
