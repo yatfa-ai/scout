@@ -1,10 +1,12 @@
-"""An in-process fake IMAP server on 127.0.0.1 for the fetch tests (socketserver only).
+"""An in-process fake IMAP server on 127.0.0.1 for the mail tests (socketserver only).
 
-Implements just what `fetch_new` sends: CAPABILITY, STARTTLS (refused), LOGIN, SELECT/EXAMINE
-with UIDVALIDITY, UID SEARCH, UID FETCH with BODY.PEEK[] / BODY[] answered as literals, NOOP and
-LOGOUT. Anything else, including STORE, EXPUNGE, DELETE and APPEND, is answered `BAD` and recorded
-so a test can assert it never arrived. Like a real server, `UID SEARCH UID n:*` returns the last
-message when nothing is at or above n.
+Implements just what `fetch_new` and `append_sent` send: CAPABILITY, STARTTLS (refused), LOGIN,
+SELECT/EXAMINE with UIDVALIDITY, UID SEARCH, UID FETCH with BODY.PEEK[] / BODY[] answered as
+literals, APPEND (the `{n}` literal is read after a `+` continuation; the bytes and flags are
+stored per mailbox in `server.appended`, and a mailbox not in `server.folders` is answered `NO
+[TRYCREATE]`), NOOP and LOGOUT. Anything else, including STORE, EXPUNGE and DELETE, is answered
+`BAD` and recorded so a test can assert it never arrived. Like a real server,
+`UID SEARCH UID n:*` returns the last message when nothing is at or above n.
 """
 
 import re
@@ -99,6 +101,27 @@ class _Handler(socketserver.StreamRequestHandler):
                         + b')\r\n'
                     )
                 self.send('%s OK done\r\n' % tag)
+            elif verb == 'APPEND':
+                match = re.fullmatch(
+                    r'("(?:[^"\\]|\\.)*"|\S+)(?: \(([^)]*)\))?(?: "[^"]*")? \{(\d+)\+?\}', args
+                )
+                if not match:
+                    self.send('%s BAD unsupported append\r\n' % tag)
+                    continue
+                size = int(match.group(3))
+                self.send('+ ready for literal\r\n')
+                body = self.rfile.read(size)
+                self.rfile.readline()  # the CRLF that ends the command line after the literal
+                if not authed:
+                    self.send('%s BAD log in first\r\n' % tag)
+                    continue
+                name = self.parse_quoted(match.group(1))[0]
+                if name not in server.folders:
+                    self.send('%s NO [TRYCREATE] no such mailbox %s\r\n' % (tag, name))
+                    continue
+                flags = (match.group(2) or '').split()
+                server.appended.setdefault(name, []).append((flags, body))
+                self.send('%s OK [APPENDUID 7 1] append completed\r\n' % tag)
             elif verb == 'STARTTLS':
                 self.send('%s NO starttls not available\r\n' % tag)
             elif verb == 'LOGOUT':
@@ -120,13 +143,15 @@ class FakeImapServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
     def __init__(self, messages=None, credentials=('scout', 'secret'), uidvalidity=7,
-                 mailbox='INBOX', echo_password=False):
+                 mailbox='INBOX', echo_password=False, folders=('Sent',)):
         super().__init__(('127.0.0.1', 0), _Handler)
         self.messages = dict(messages or {})  # uid -> raw bytes
         self.credentials = credentials
         self.uidvalidity = uidvalidity
         self.mailbox = mailbox
         self.echo_password = echo_password
+        self.folders = set(folders)  # mailboxes APPEND may target
+        self.appended = {}  # mailbox -> [(flags, bytes)]
         self.sessions = []
         self._thread = threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
 

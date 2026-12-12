@@ -68,7 +68,7 @@ thread matching, suppression list or CLI here.
 `scout_mail.load_imap_config(environ)` reads `SCOUT_IMAP_HOST`, `SCOUT_IMAP_PORT` (default 993 for
 `ssl`, 143 for `starttls` and `none`), `SCOUT_IMAP_SECURITY` (`ssl` default, `starttls`, `none`;
 `none` only for a loopback host), `SCOUT_IMAP_USER` and `SCOUT_IMAP_PASSWORD` (both required) and
-`SCOUT_IMAP_MAILBOX` (default `INBOX`), with the same env-file and empty-is-unset rules as the SMTP
+`SCOUT_IMAP_MAILBOX` (default `INBOX`; `SCOUT_IMAP_SENT_MAILBOX` is covered under "Sent copy"), with the same env-file and empty-is-unset rules as the SMTP
 settings.
 
 `scout_mail.fetch_new(config, after_uid=0, limit=100)` logs in, opens the mailbox read-only and
@@ -83,6 +83,31 @@ It is read-only by construction: the mailbox is opened with `EXAMINE`, messages 
 `BODY.PEEK[]` (so `\Seen` is never set), and no `STORE`, `EXPUNGE`, `DELETE` or `APPEND` is ever
 sent. Failures raise `FetchError` with the password (and its base64 forms) scrubbed. Like `deliver`,
 `fetch_new` is a library function with no command, and there is no IDLE or OAuth.
+
+## Sent copy
+
+SMTP delivery hands a message to a relay; on most hosts that does not put a copy in the operator's
+Sent folder, so mail Scout sends is invisible in their mailbox. `scout_mail.append_sent(config, raw,
+mailbox=None, timeout=...)` closes the gap: `raw` is the bytes `build_message(...).as_bytes()`
+returns, and it is filed with IMAP `APPEND` flagged `\Seen`. It returns `None`.
+
+The folder is `SCOUT_IMAP_SENT_MAILBOX` (default `Sent`; read with the same env-file and
+empty-is-unset rules, printable ASCII only; it is `config.sent_mailbox`). An explicit `mailbox`
+argument wins. Many hosts name it differently (`Sent Items`, `INBOX.Sent`), so set it for yours.
+The login is the same `SCOUT_IMAP_*` one `fetch_new` uses, and the commands sent are exactly
+`CAPABILITY`, `LOGIN`, `APPEND` and `LOGOUT` (plus `STARTTLS` in starttls mode): nothing is selected,
+read, flagged or deleted. `fetch_new` is untouched and stays read-only; the two live in separate
+modules on purpose.
+
+**When to call it is the caller's choice.** Some providers file SMTP-sent mail in
+Sent themselves, and an `APPEND` there would create a duplicate; others do not. Nothing in this package
+calls `append_sent` for you, and there is no command that sends or appends.
+
+Failures raise `FetchError` with the password (and its quoted and base64 forms) scrubbed, among them a
+refused login and a folder that does not exist (the server's text is in the message; the folder is
+not created for you). Appending to the mailbox `fetch_new` reads (`config.mailbox`) is refused before
+any connection, because the copy would come back as inbound mail. If SMTP delivery succeeded and the
+append failed, the message *was* sent: do not send it again, retry or report the append alone.
 
 ## Tests
 

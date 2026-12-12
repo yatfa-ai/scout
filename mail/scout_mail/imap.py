@@ -17,11 +17,14 @@ as unset.
     SCOUT_IMAP_USER       required, together with SCOUT_IMAP_PASSWORD
     SCOUT_IMAP_PASSWORD
     SCOUT_IMAP_MAILBOX    default INBOX
+    SCOUT_IMAP_SENT_MAILBOX  default Sent; the folder `sent.append_sent` files Scout's mail into
 
 Read-only by construction: the mailbox is opened with EXAMINE, messages are fetched with
 BODY.PEEK[] (which never sets \\Seen), and the only commands ever sent are CAPABILITY, STARTTLS,
 LOGIN, EXAMINE, UID SEARCH, UID FETCH and LOGOUT. There is no STORE, EXPUNGE, DELETE or APPEND.
 The password never appears in an exception message: everything raised from `fetch_new` is scrubbed.
+`fetch_new` stays read-only whatever else the package does: filing a sent copy (IMAP APPEND) lives
+in `sent.py`, a separate module that this one never imports.
 """
 
 import dataclasses
@@ -35,6 +38,7 @@ from .transport import DEFAULT_TIMEOUT, ConfigError, _is_loopback, _scrubber, re
 SECURITY_MODES = ('ssl', 'starttls', 'none')
 DEFAULT_PORTS = {'ssl': 993, 'starttls': 143, 'none': 143}
 DEFAULT_MAILBOX = 'INBOX'
+DEFAULT_SENT_MAILBOX = 'Sent'
 DEFAULT_LIMIT = 100
 
 
@@ -50,6 +54,7 @@ class ImapConfig:
     user: str
     password: str = dataclasses.field(repr=False)
     mailbox: str = DEFAULT_MAILBOX
+    sent_mailbox: str = DEFAULT_SENT_MAILBOX
 
 
 @dataclasses.dataclass(frozen=True)
@@ -94,8 +99,17 @@ def load_imap_config(environ=None):
     mailbox = get('SCOUT_IMAP_MAILBOX') or DEFAULT_MAILBOX
     if not all(' ' <= c <= '~' for c in mailbox):
         raise ConfigError('SCOUT_IMAP_MAILBOX must be printable ASCII')
+    sent_mailbox = get('SCOUT_IMAP_SENT_MAILBOX') or DEFAULT_SENT_MAILBOX
+    if not all(' ' <= c <= '~' for c in sent_mailbox):
+        raise ConfigError('SCOUT_IMAP_SENT_MAILBOX must be printable ASCII')
     return ImapConfig(
-        host=host, port=port, security=security, user=user, password=password, mailbox=mailbox
+        host=host,
+        port=port,
+        security=security,
+        user=user,
+        password=password,
+        mailbox=mailbox,
+        sent_mailbox=sent_mailbox,
     )
 
 
