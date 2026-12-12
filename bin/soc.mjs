@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // soc — the agent console. Reads the queue, records outcomes. Publishes NOTHING to any network:
 // sending happens elsewhere, and only for a draft row whose status is approved.
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeFlag, makeGuards } from '../lib/cli.mjs';
+import { inboundId } from '../lib/interaction-id.mjs';
 import { placeholderProblem, renderTemplate, TEMPLATE_NETWORKS, TEMPLATE_KINDS } from '../lib/template.mjs';
 
 // lib/db.mjs opens a connection pool at module load and throws without a DATABASE_URL, so it is
@@ -150,17 +150,9 @@ function unknownFlagMessage(name) {
 
 // ---- soc inbound: the parts the single report and the --file batch share ------------------------
 //
-// ONE derivation of a reply's default id, used by both doors, so the same report filed by flags and
-// by file lands on the SAME id and the second is a no-op. A short sha256 digest over the report's
-// own content (network, ts, kind, person, url, reply-to -- a --draft counts as the interaction it resolves to -- text), NUL-joined so two fields cannot run
-// together; an absent field digests as the empty string. The id is `<net2>-in-<ts digits>-<digest>`.
-// `addon` is deliberately NOT in it: who reported a reply does not make it a different reply.
-function inboundId({ network, ts, kind, person, url, replyTo, text }) {
-  const digest = createHash('sha256')
-    .update([network, ts, kind, person, url, replyTo, text].map(v => v ?? '').join('\0'))
-    .digest('hex').slice(0, 12);
-  return `${network.slice(0, 2)}-in-${ts.replace(/\D/g, '').slice(0, 12)}-${digest}`;
-}
+// The default id of a reply is derived in lib/interaction-id.mjs (`inboundId`), used by both doors,
+// so the same report filed by flags and by file lands on the SAME id and the second is a no-op. The id
+// is `<net2>-in-<ts digits>-<digest>`; bin/import.mjs derives the same one for an operator-written row.
 
 // The default `ts`: the current UTC minute.
 const currentMinute = () => new Date().toISOString().slice(0, 16).replace('T', ' ');

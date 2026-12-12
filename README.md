@@ -214,6 +214,7 @@ record rolls back everything and exits 1.
 | `campaigns.jsonl` | `name` | `id` — carry it only for a dump's own campaign. Without it the campaign is keyed by its name, and a re-run keeps the one already in the database. `purpose`, `daily_cap`, `min_gap_min` → NULL; `status` → `active`; `created_at` → now |
 | `templates.jsonl` | `campaign` (the campaign **name**), `name`, `network`, `kind`, `body` | `id` — carry it only for a dump's own template. `status` → `waiting` (only `draft` or `waiting` without an `id`). `campaign_id` may ride beside `campaign` and must agree with it. `approved_at` → NULL; `created_at` → now |
 | `drafts.jsonl` | `network`, `kind`, `body` | `id` — see below. `campaign` — the campaign **name**, resolved to `campaign_id`: the campaigns file is read first, so the name may be one you import in the same run or one already in the database. `status` → `waiting`; `created_at` → now; every other column → NULL |
+| `interactions.jsonl` | `network` (`linkedin`, `x` or `reddit`), `direction` (`in` or `out`), `kind`, `ts` | `id` — carry it only for a dump's own row. `person` (must already be in `people`), `post_url`, `parent_url`, `text`, `note` → NULL |
 
 A draft you write yourself has no `id`: it is inserted as a new row unless a draft with the same
 `network`, `kind`, `target_person`, `body` and `campaign_id` already exists (NULL matches NULL), in
@@ -235,6 +236,15 @@ naming the line, because the bulk path never manufactures an approval. It is ins
 you have since revised in the database is kept (unlike `soc template`, which updates it); the count
 of skipped templates is reported. A template that carries an `id` is a restore, exactly as before.
 
+An interaction you write yourself — past contact history — has no `id` either: the id is derived
+from the row's content, `<net2>-<in|out>-<ts digits>-<digest>`. `ts` is kept as written, so an
+approximate stamp (`~2026-03`) is fine. It is checked before it is written (`network`, `direction`,
+the required keys, and that a `person` exists), so a bad row rolls the whole import back naming the
+`interactions.jsonl` line. `draft_id`, `in_reply_to`, `addon` and `stats` are refused on such a row.
+An `in` row gets exactly the id `soc inbound` would give the same reply, so a later report of it is a
+no-op and not a duplicate. Re-running the same file inserts nothing and the skipped count is reported;
+a row that carries an `id` is a restore, exactly as before.
+
 ```jsonl
 # people.jsonl
 {"id":"ann","name":"Ann","network":"x"}
@@ -244,10 +254,12 @@ of skipped templates is reported. A template that carries an `id` is a restore, 
 {"campaign":"Alpha","name":"intro","network":"linkedin","kind":"connect","body":"Hi {{first_name}}, saw your post on {{topic}}."}
 # drafts.jsonl
 {"network":"linkedin","kind":"comment","target_person":"ann","body":"Hello Ann — …","campaign":"Alpha"}
+# interactions.jsonl
+{"network":"linkedin","direction":"out","kind":"comment","ts":"2026-03-02 09:30","person":"ann","text":"Nice post, Ann."}
 ```
 
 `node bin/import.mjs` prints `imported:` with the row counts per table, then the number of skipped
-duplicate drafts and templates when there were any.
+duplicate drafts, templates and interactions when there were any.
 
 ## Templates
 

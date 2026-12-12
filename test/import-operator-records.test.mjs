@@ -14,6 +14,11 @@
 //     (network, kind, placeholders, status) before it is written, lands `waiting`, is inserted by
 //     (campaign, name) and never overwrites, so a re-run inserts 0 and a revised template is kept;
 //     a template WITH an id still restores (test/soc-template.test.mjs holds the dump round trip);
+//   * an interaction without `id` is past contact history: required network, direction, kind and ts,
+//     checked (incl. that a `person` exists) before it is written, id derived from its content
+//     (lib/interaction-id.mjs), `on conflict do nothing` so a re-run inserts 0; draft_id, in_reply_to,
+//     addon and stats are refused on it; an `in` row gets the id `soc inbound` derives; a row WITH
+//     an id still restores;
 //   * a draft may name its campaign by `campaign` (its NAME), resolved to `campaign_id`; an
 //     unknown name is a rollback naming the line, never the silent NULL it used to be.
 //
@@ -353,4 +358,128 @@ test('a template WITH an id still restores every column, status and approval inc
   assert.equal(row.approved_at.toISOString(), '2026-01-02T03:04:05.000Z');
   assert.equal(row.created_at.toISOString(), '2026-01-01T00:00:00.000Z');
   assert.doesNotMatch(imported.output, /skipped \d+ template/);
+});
+
+// ---- interactions without an id: operator-written contact history --------------------------------------
+
+const interactionRows = () => sql('select id, ts, network, direction, kind, person, post_url, parent_url, text, note, draft_id, in_reply_to, addon, stats from interactions order by id');
+
+test('id-less in and out interactions import with derived ids, approximate ts kept as text, and a re-run inserts 0 and reports the skip', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  writeFiles({
+    people: [{ id: 'ann', name: 'Ann', network: 'linkedin' }],
+    interactions: [
+      { network: 'linkedin', direction: 'out', kind: 'comment', ts: '2026-03-02 09:30', person: 'ann', post_url: 'https://example.test/p/1', text: 'Nice post', note: 'from my notes' },
+      { network: 'linkedin', direction: 'in', kind: 'reply', ts: '~2026-03', person: 'ann', text: 'Thanks!', parent_url: 'https://example.test/p/1' },
+      { network: 'x', direction: 'out', kind: 'dm', ts: '2026-01-05' },
+    ],
+  });
+  const first = await runCli(importPath, []);
+  assert.equal(first.code, 0, `import failed:\n${first.output}`);
+  assert.doesNotMatch(first.output, /skipped \d+ interaction/);
+  const rows = await interactionRows();
+  assert.equal(rows.length, 3);
+  const byDir = Object.fromEntries(rows.map(r => [r.direction + r.network, r]));
+  assert.match(byDir.outlinkedin.id, /^li-out-202603020930-[0-9a-f]{12}$/);
+  assert.match(byDir.inlinkedin.id, /^li-in-202603-[0-9a-f]{12}$/);
+  assert.match(byDir.outx.id, /^x-out-20260105-[0-9a-f]{12}$/);
+  assert.equal(byDir.inlinkedin.ts, '~2026-03', 'ts is kept as text exactly as written');
+  assert.equal(byDir.outlinkedin.note, 'from my notes');
+  assert.equal(byDir.inlinkedin.parent_url, 'https://example.test/p/1');
+  assert.equal(byDir.outx.person, null);
+  assert.ok(rows.every(r => r.draft_id === null && r.in_reply_to === null && r.addon === null && r.stats === null));
+
+  const again = await runCli(importPath, []);
+  assert.equal(again.code, 0, `re-run failed:\n${again.output}`);
+  assert.match(again.output, /skipped 3 interactions without an id \(already present\)/);
+  assert.deepEqual((await interactionRows()).map(r => r.id), rows.map(r => r.id), 're-run inserts nothing');
+});
+
+test('a bad id-less interaction rolls the whole import back naming interactions.jsonl line N: unknown person, bad network, bad direction, missing kind, missing ts, each refused key', { timeout: 180_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const good = { network: 'x', direction: 'out', kind: 'comment', ts: '2026-01-01 10:00', text: 'ok' };
+  const cases = [
+    ['an unknown person', { ...good, text: 'b', person: 'nobody' }, /person "nobody"/],
+    ['a bad network', { ...good, text: 'b', network: 'myspace' }, /network "myspace"/],
+    ['a bad direction', { ...good, text: 'b', direction: 'sideways' }, /direction "sideways"/],
+    ['a missing kind', { network: 'x', direction: 'in', ts: '2026-01-01', text: 'b' }, /"kind"/],
+    ['a missing ts', { network: 'x', direction: 'in', kind: 'reply', text: 'b' }, /"ts"/],
+    ['a draft_id', { ...good, text: 'b', draft_id: 1 }, /"draft_id"/],
+    ['an in_reply_to', { ...good, text: 'b', in_reply_to: 'x-out-1-abc' }, /"in_reply_to"/],
+    ['an addon', { ...good, text: 'b', addon: 'foo' }, /"addon"/],
+    ['stats', { ...good, text: 'b', stats: { likes: 1 } }, /"stats"/],
+  ];
+  for (const [label, bad, expected] of cases) {
+    await reset();
+    writeFiles({ people: [{ id: 'ann', name: 'Ann', network: 'x' }], interactions: [good, bad] });
+    const imported = await runCli(importPath, []);
+    assert.equal(imported.code, 1, `${label} must exit 1, got ${imported.code}:\n${imported.output}`);
+    assert.match(imported.output, /rolled back/, `${label}: not a rollback`);
+    assert.match(imported.output, /interactions\.jsonl line 2/, `${label}: the refusal must name the line`);
+    assert.match(imported.output, expected, `${label}: the refusal must name the offender`);
+    assert.doesNotMatch(imported.output, /violates (check|not-null) constraint/, `${label}: a raw database error leaked out`);
+    assert.equal((await counts()).p, 0, `${label}: the people leg must be rolled back too`);
+    assert.equal((await interactionRows()).length, 0, `${label}: the good row on line 1 must be rolled back too`);
+  }
+});
+
+test('an id-less interaction may name a person imported in the same run', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  writeFiles({
+    people: [{ id: 'bob', name: 'Bob', network: 'reddit' }],
+    interactions: [{ network: 'reddit', direction: 'in', kind: 'reply', ts: '2026-02-02', person: 'bob', text: 'hello' }],
+  });
+  const imported = await runCli(importPath, []);
+  assert.equal(imported.code, 0, `import failed:\n${imported.output}`);
+  assert.equal((await interactionRows())[0].person, 'bob');
+});
+
+test('an interaction WITH an id still restores unchanged, in_reply_to included, beside an id-less one', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  writeFiles({
+    people: [{ id: 'ann', name: 'Ann', network: 'x' }],
+    interactions: [
+      { id: 'reply-1', ts: '2026-01-02 03:04', network: 'x', direction: 'in', kind: 'reply', person: 'ann', post_url: 'u2',
+        in_reply_to: 'sent-1', text: 'back', note: 'n', addon: null },
+      { id: 'sent-1', ts: '2026-01-01 03:04', network: 'x', direction: 'out', kind: 'comment', person: 'ann', post_url: 'u1',
+        text: 'first', stats: { likes: 2 } },
+      { network: 'x', direction: 'out', kind: 'dm', ts: '2025-12-01', person: 'ann', text: 'older' },
+    ],
+  });
+  const imported = await runCli(importPath, []);
+  assert.equal(imported.code, 0, `import failed:\n${imported.output}`);
+  const rows = Object.fromEntries((await interactionRows()).map(r => [r.id, r]));
+  assert.equal(rows['reply-1'].in_reply_to, 'sent-1');
+  assert.equal(rows['reply-1'].ts, '2026-01-02 03:04');
+  assert.deepEqual(rows['sent-1'].stats, { likes: 2 });
+  assert.equal(Object.keys(rows).length, 3);
+  assert.doesNotMatch(imported.output, /skipped \d+ interaction/);
+});
+
+test('an id-less in row derives the same id as soc inbound for the same fields, so a later report is a no-op, and out differs only by the direction segment', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  const row = { network: 'linkedin', direction: 'in', kind: 'reply', ts: '2026-03-02 09:30', person: 'ann',
+    post_url: 'https://example.test/p/9', text: 'Sounds great' };
+  writeFiles({
+    people: [{ id: 'ann', name: 'Ann', network: 'linkedin' }],
+    interactions: [row, { ...row, direction: 'out' }],
+  });
+  const imported = await runCli(importPath, []);
+  assert.equal(imported.code, 0, `import failed:\n${imported.output}`);
+  const ids = (await interactionRows()).map(r => r.id).sort();
+  assert.equal(ids.length, 2);
+  const [inId, outId] = ids.sort((a, b) => (a.includes('-in-') ? -1 : 1));
+  assert.equal(outId, inId.replace('-in-', '-out-'), 'both directions digest the same content fields');
+
+  const reported = await runCli(socPath, ['inbound', '--network', 'linkedin', '--person', 'ann', '--url', row.post_url,
+    '--text', row.text, '--ts', row.ts]);
+  assert.equal(reported.code, 0, `soc inbound failed:\n${reported.output}`);
+  const result = JSON.parse(reported.output);
+  assert.equal(result.id, inId, 'soc inbound derives the id the import wrote');
+  assert.equal(result.inserted, false, 'the later report is a no-op, not a duplicate');
+  assert.equal((await interactionRows()).length, 2);
 });

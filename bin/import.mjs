@@ -1,10 +1,12 @@
 // Restore from JSONL backups (addons, people, campaigns, templates, drafts, interactions, questions, ledger, leads) written by `soc export`,
 // or load records an operator wrote themselves in the same shape (README: "Importing your own records"):
-// people, campaigns, drafts and templates may all arrive without an id.
+// people, campaigns, drafts, templates and interactions may all arrive without an id (an interaction
+// without one is past contact history: its id is derived, see lib/interaction-id.mjs).
 // Reads SCOUT_DATA_DIR (default ./data) or --dir <path>. Safe to re-run: existing rows are kept.
 import fs from 'node:fs';
 import path from 'node:path';
 import { pool, q, close, dataDir } from '../lib/db.mjs';
+import { interactionId } from '../lib/interaction-id.mjs';
 import { placeholderProblem, TEMPLATE_NETWORKS, TEMPLATE_KINDS } from '../lib/template.mjs';
 
 const i = process.argv.indexOf('--dir');
@@ -228,14 +230,56 @@ try {
   }
   await cli.query(`select setval(pg_get_serial_sequence('drafts','id'), max(id)) from drafts having max(id) is not null`);
 
-  const inter = read('interactions');
-  for (const r of inter) {           // insert without in_reply_to first, so row order does not matter
-    await cli.query(
-      `insert into interactions (id,ts,network,direction,kind,person,post_url,parent_url,text,draft_id,draft_ref,stats,note,addon)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) on conflict (id) do nothing`,
-      [r.id, r.ts, r.network, r.direction, r.kind, r.person, r.post_url, r.parent_url ?? null, r.text,
-       r.draft_id ?? null, r.draft_ref ?? r.draft ?? null, r.stats ? JSON.stringify(r.stats) : null, r.note ?? null,
-       r.addon ?? null]);
+  // An interaction WITH an id is a restore, byte for byte as before. One WITHOUT an id is past contact
+  // history the operator wrote (README: "Importing your own records"): `network` (linkedin|x|reddit),
+  // `direction` (in|out), `kind` and `ts` (kept as text, approximate stamps allowed) are required;
+  // `person`, `post_url`, `parent_url`, `text` and `note` are optional, and a `person` must already
+  // exist (the people leg above has run in this transaction). `draft_id`, `in_reply_to`, `addon` and
+  // `stats` are refused: they point at other rows or at an add-on's own reporting, and a hand-written
+  // history row has none of them. Every check runs BEFORE the row is written and names the line, so a
+  // bad row is a readable rollback and never a raw CHECK or NOT NULL error. The id is derived from the
+  // row's content (lib/interaction-id.mjs), so an `in` row gets exactly the id `soc inbound` would give
+  // the same reply, and `on conflict (id) do nothing` makes a re-run insert 0.
+  const INTERACTION_NETWORKS = ['linkedin', 'x', 'reddit'];
+  const INTERACTION_DIRECTIONS = ['in', 'out'];
+  const interactionRefused = ['draft_id', 'in_reply_to', 'addon', 'stats'];
+  const interactionText = ['person', 'post_url', 'parent_url', 'text', 'note'];
+  let skippedInteractions = 0;
+  const inter = [];
+  for (const { line, row: r } of readLines('interactions')) {
+    if (r.id != null) {                // insert without in_reply_to first, so row order does not matter
+      inter.push(r);
+      await cli.query(
+        `insert into interactions (id,ts,network,direction,kind,person,post_url,parent_url,text,draft_id,draft_ref,stats,note,addon)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) on conflict (id) do nothing`,
+        [r.id, r.ts, r.network, r.direction, r.kind, r.person, r.post_url, r.parent_url ?? null, r.text,
+         r.draft_id ?? null, r.draft_ref ?? r.draft ?? null, r.stats ? JSON.stringify(r.stats) : null, r.note ?? null,
+         r.addon ?? null]);
+      continue;
+    }
+    const where = `interactions.jsonl line ${line}`;
+    for (const k of interactionRefused) {
+      if (r[k] != null) throw new Error(`${where}: an interaction without an id does not take "${k}" -- it is accepted only on a row that carries an id (a restore)`);
+    }
+    for (const k of ['network', 'direction', 'kind', 'ts']) {
+      if (typeof r[k] !== 'string' || r[k].trim() === '') throw new Error(`${where}: an interaction without an id needs a non-empty "${k}"`);
+    }
+    if (!INTERACTION_NETWORKS.includes(r.network)) throw new Error(`${where}: network "${r.network}": expected ${INTERACTION_NETWORKS.join(', ')}`);
+    if (!INTERACTION_DIRECTIONS.includes(r.direction)) throw new Error(`${where}: direction "${r.direction}": expected ${INTERACTION_DIRECTIONS.join(', ')}`);
+    for (const k of interactionText) {
+      if (r[k] != null && typeof r[k] !== 'string') throw new Error(`${where}: "${k}" must be a string`);
+    }
+    if (r.person != null && !(await cli.query(`select 1 from people where id = $1`, [r.person])).rows.length) {
+      throw new Error(`${where}: person "${r.person}" is not in people.jsonl and not in this database`);
+    }
+    const id = interactionId({ direction: r.direction, network: r.network, ts: r.ts, kind: r.kind,
+      person: r.person ?? null, url: r.post_url ?? null, replyTo: null, text: r.text ?? null });
+    const inserted = await cli.query(
+      `insert into interactions (id,ts,network,direction,kind,person,post_url,parent_url,text,note)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict (id) do nothing returning id`,
+      [id, r.ts, r.network, r.direction, r.kind, r.person ?? null, r.post_url ?? null, r.parent_url ?? null,
+       r.text ?? null, r.note ?? null]);
+    if (!inserted.rows.length) skippedInteractions++;
   }
   for (const r of inter.filter(x => x.in_reply_to)) {
     await cli.query(`update interactions set in_reply_to = $2 where id = $1`, [r.id, r.in_reply_to]);
@@ -280,6 +324,10 @@ try {
   if (skippedDuplicates > 0) {
     console.log(`skipped ${skippedDuplicates} duplicate draft${skippedDuplicates === 1 ? '' : 's'} without an id `
       + `(same network, kind, target_person, body and campaign as a draft already in the database)`);
+  }
+  if (skippedInteractions > 0) {
+    console.log(`skipped ${skippedInteractions} interaction${skippedInteractions === 1 ? '' : 's'} without an id `
+      + `(already present)`);
   }
   if (skippedTemplates > 0) {
     console.log(`skipped ${skippedTemplates} template${skippedTemplates === 1 ? '' : 's'} without an id `
