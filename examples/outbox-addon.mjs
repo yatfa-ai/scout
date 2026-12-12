@@ -7,7 +7,8 @@
 //   SCOUT_DIR    this checkout, where bin/soc.mjs lives
 //   ADDON_NAME   the name this add-on registered with: soc addon --name <ADDON_NAME>
 //   OUTBOX_DIR   where the approved texts are written
-//   REPLIES_CSV  replies to bring back: network,person,url,ts,text — one per line, no header
+//   REPLIES_CSV  replies to bring back: network,person,url,ts,draft,text — one per line, no header;
+//                draft is the id of the draft the reply answers, or empty when it answers none
 // DATABASE_URL is not read here: `soc` takes it from the inherited environment or from Scout's own
 // .env. Neither belongs in an add-on's repository.
 import { spawnSync } from 'node:child_process';
@@ -77,10 +78,17 @@ for (const row of rows.slice(0, bound)) {
 //    connection each, and a crash leaves a stored prefix). --id is this add-on's own key, derived from
 //    the CSV line after CRLF endings and a leading BOM are dropped, so the same CSV read twice stores
 //    one reply (the receipt then says `inserted: 0`). The text is the last field and may contain commas.
+//    A non-empty draft column is passed as the line's `draft`, which Scout resolves to the out-interaction
+//    `soc sent` minted, so the reply is threaded; an empty one omits the key. `soc inbound` is
+//    all-or-nothing: when it refuses the batch (exit 3 — an unregistered add-on, or a draft that does not
+//    exist or was never reported sent) NOTHING is stored, so the run stops non-zero rather than looking done.
 const lines = fs.readFileSync(REPLIES_CSV, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim());
 const jsonl = lines.map(line => {
-  const [network, person, url, ts, ...text] = line.split(',');
+  const [network, person, url, ts, draft, ...text] = line.split(',');
   const id = `${ADDON_NAME}-${createHash('sha256').update(line).digest('hex').slice(0, 12)}`;
-  return JSON.stringify({ network, person, url, ts, text: text.join(','), id });
+  return JSON.stringify({ network, person, url, ts, ...(draft?.trim() ? { draft: draft.trim() } : {}), text: text.join(','), id });
 }).map(l => `${l}\n`).join('');
-if (jsonl) soc(['inbound', '--file', '-', '--addon', ADDON_NAME], jsonl);
+if (jsonl && soc(['inbound', '--file', '-', '--addon', ADDON_NAME], jsonl) === null) {
+  console.error('the replies were refused: none of them was stored (see the message above)');
+  process.exit(1);
+}

@@ -116,7 +116,7 @@ Its default id carries the minute, so that holds for a retry inside the same min
 `--id` to make it safe for good.
 A reply to something your add-on sent should carry `--draft <the id it was handed>` (the `draft` key in
 a `--file` line): Scout resolves it to the out-interaction `soc sent` minted and threads the reply to
-it, so you need not keep the send receipt. The same reply by `--draft` or by `--reply-to <that
+it, so you need not keep the send receipt (the example's step 3 does this with its `draft` CSV column). The same reply by `--draft` or by `--reply-to <that
 interaction id>` is one row, so a retry stays safe either way.
 Several replies at once go in one call, `soc inbound --file <path|->`: one JSON object per line, one
 transaction for the whole file, and the same retry-safety line by line (`"inserted": 0` when the whole
@@ -202,8 +202,10 @@ draft that is no longer `approved` — or no longer exists, which prints `null` 
   the same file and reports it. Reporting `failed` for a text that was written would put it back in
   front of the approver, and the next run would write it a second time.
 
-**Step 3, the replies.** `REPLIES_CSV` is read whole, one report per line: `network,person,url,ts,text`,
-no header. Before the lines are split, two things a spreadsheet writes by default are dropped: a
+**Step 3, the replies.** `REPLIES_CSV` is read whole, one report per line: `network,person,url,ts,draft,text`,
+no header. `draft` is the id of the draft the reply answers (the id the add-on was handed), or empty
+when the reply answers none; an empty one leaves the `draft` key out of the line, a filled one sends
+it, and Scout threads the reply to the out-interaction `soc sent` minted for that draft. Before the lines are split, two things a spreadsheet writes by default are dropped: a
 UTF-8 byte-order mark at the start of the file (`.replace(/^\uFEFF/, '')`) and the `\r` of a CRLF
 line ending (the split is `/\r?\n/`). Both matter because the line is not only parsed, it is
 **hashed**: read naively, a CRLF file stored its `\r` as the last character of every text — nothing
@@ -211,12 +213,17 @@ refused it and nothing on screen showed it — a BOM became part of the first li
 `soc inbound` refuses, and the same reply saved again with other line endings was a second reply,
 because its key had moved with the file. The text is the **last** field and may contain commas, so
 the line is split without a limit and joined back — a limit would silently drop everything after
-the fifth comma. Every line becomes one JSON object of a JSONL document, and the whole document goes
+the sixth comma. Every line becomes one JSON object of a JSONL document, and the whole document goes
 to **one** `soc inbound --file - --addon <name>` call on stdin (`spawnSync`'s `input:`): one process
 and one transaction for all the replies, where a call per line costs a process start and a connection
 each and leaves a stored prefix when the run dies. The `id` of each line is `${ADDON_NAME}-` plus a
 hash of the CSV line, so the same CSV read twice is the same report and stores one reply (the receipt
-then answers `"inserted": 0`). `ts` is passed through rather than left to default: the CSV carries
+then answers `"inserted": 0`). The call is all-or-nothing, and its refusal is not swallowed: when
+`soc inbound` exits 3 — an unregistered add-on, or a `draft` that does not exist or was never reported
+sent — the `soc()` helper prints the reason and answers `null`, nothing from the file was stored, and
+the example prints a message and `process.exit(1)`s. A run that ended at 0 would look like one that
+brought the replies back, and one bad draft id would have dropped the whole batch unseen. (The send
+half is unaffected: it has already reported by then.) `ts` is passed through rather than left to default: the CSV carries
 the minute the reply was written, and the default would stamp Scout's own clock on it instead.
 
 ## What stays with the add-on
