@@ -13,9 +13,10 @@ Each function returns the row when the write landed, and `None` when the status
 precondition refused it — the equivalent of `one()` returning null in
 `web/server.mjs`, which the server answers with `NO_CHANGE` and HTTP 200.
 
-`pause_addon` and `resume_addon` at the bottom are the one other writer here:
-the web twins of `soc addon --enabled false --reason` / `--enabled true`, the
-operator's central stop for a misbehaving add-on. They have no Node route to
+`pause_addon`, `resume_addon` and `set_addon_limits` at the bottom are the one
+other writer here: the web twins of `soc addon --enabled false --reason` /
+`--enabled true` (the operator's central stop for a misbehaving add-on) and of
+`soc addon --daily-cap … --min-gap-min …`. They have no Node route to
 mirror (`web/server.mjs` never touched `addons`); `bin/soc.mjs#commands.addon`
 is their reference, and they follow the same one-guarded-UPDATE shape.
 
@@ -196,4 +197,25 @@ def resume_addon(name):
     changed = Addons.objects.filter(pk=name, enabled=False).update(
         enabled=True, disabled_reason=None, disabled_at=None
     )
+    return Addons.objects.filter(pk=name).first() if changed else None
+
+
+def set_addon_limits(name, daily_cap, min_gap_min):
+    """Set BOTH limits of the add-on `name` together; `None` is "no limit".
+
+    The web twin of `soc addon --name <name> --daily-cap <n>|none --min-gap-min
+    <n>|none` with both flags given: NULL is no limit of that kind, `0` a
+    measured zero, `n` the ceiling (the same three states as a campaign's).
+    The caller has already parsed and validated both values; this function
+    writes them as given and does not revalidate (the column's CHECK is the
+    database's own backstop).
+
+    ONE guarded UPDATE keyed on the primary key, touching `daily_cap` and
+    `min_gap_min` only: never `enabled` (so it works on a paused add-on
+    without resuming it), `note`, the pause pair, `created_at` or another
+    row. An unknown name changes nothing and registers nothing — registering
+    is `soc addon`'s job, and an UPDATE cannot insert. Returns the row, or
+    None when no such add-on exists (the caller answers `NO_CHANGE`).
+    """
+    changed = Addons.objects.filter(pk=name).update(daily_cap=daily_cap, min_gap_min=min_gap_min)
     return Addons.objects.filter(pk=name).first() if changed else None

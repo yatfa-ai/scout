@@ -48,6 +48,7 @@ but does not check its scheme, and three of the eleven drafts in the project's
 own backup store prose there; `links.py` carries the rest of the reason.
 """
 
+import re
 from collections import Counter
 
 from django.contrib import messages
@@ -568,8 +569,9 @@ def _apply_template(request, transition):
 # The operator's central stop for a misbehaving add-on, from the web. Its own
 # page and template rather than a section of `queue_page`, whose statement
 # counts are pinned by tests. The page is a roster of the registry with a
-# Pause / Resume lever per row; it registers nothing and edits no limit (both
-# stay with `soc addon`). `social.queue.pause_addon` / `resume_addon` carry the
+# Pause / Resume lever and a "Set limits" form per row; it registers nothing
+# (registering stays with `soc addon`) and edits no `note`.
+# `social.queue.pause_addon` / `resume_addon` / `set_addon_limits` carry the
 # write rules.
 
 
@@ -617,3 +619,54 @@ def pause_addon(request):
 @staff_member_required
 def resume_addon(request):
     return _back_to_addons(request, queue.resume_addon(_addon_name(request)))
+
+
+_INT4_MAX = 2147483647
+_LIMIT_FIELDS = (('daily_cap', 'daily cap'), ('min_gap_min', 'minimum gap'))
+
+
+def _parse_limit(raw):
+    """One posted limit as the CLI's `limitFlag` reads it.
+
+    Blank or `none` is NULL ("no limit of this kind"); a non-negative whole
+    number, `0` included (a measured zero), is that integer. Anything else —
+    negative, decimal, text, or past the column's int4 range — raises
+    ValueError. The digits are matched as ASCII `[0-9]`, the CLI's `^\\d+$`:
+    a regex and not `isdecimal()`, which admits non-ASCII digits.
+    """
+    text = (raw or '').strip()
+    if text == '' or text == 'none':
+        return None
+    if not re.fullmatch(r'[0-9]+', text):
+        raise ValueError(text)
+    value = int(text)
+    if value > _INT4_MAX:
+        raise ValueError(text)
+    return value
+
+
+@require_POST
+@staff_member_required
+def set_addon_limits(request):
+    """`POST /queue/addons/limits/`: write both limits, or write neither.
+
+    Both fields are parsed before anything is written, so one bad value leaves
+    BOTH columns as they were and names every field that was wrong.
+    """
+    parsed = {}
+    bad = []
+    for field, label in _LIMIT_FIELDS:
+        try:
+            parsed[field] = _parse_limit(request.POST.get(field))
+        except ValueError:
+            bad.append(label)
+    if bad:
+        for label in bad:
+            messages.error(
+                request,
+                f'{label}: expected a non-negative whole number up to {_INT4_MAX}, '
+                'or blank / none for no limit — nothing was changed',
+            )
+        return redirect('queue_addons')
+    row = queue.set_addon_limits(_addon_name(request), parsed['daily_cap'], parsed['min_gap_min'])
+    return _back_to_addons(request, row)

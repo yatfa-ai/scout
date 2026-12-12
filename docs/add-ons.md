@@ -106,7 +106,7 @@ recorded reason and time unless a new `--reason` is given. The value is the lite
 `false`: anything else is a usage refusal (exit 2) that writes nothing. The operator can also pause
 and resume from the web, on `/queue/addons/` in the Django queue app; that page leaves the same row
 `--enabled false --reason` / `--enabled true` leave, but refuses a repeated pause rather than
-keeping or refreshing the reason, and changes no limit.
+keeping or refreshing the reason, and changes no limit. The same page has a *Set limits* form per add-on (see [Two caps, two gaps](#two-caps-two-gaps)); it never touches `enabled`, so it works on a paused add-on without resuming it.
 
 **An omitted flag leaves its field alone.** `soc addon --name x --note "..."` on a paused add-on
 changes the note and leaves it paused, and it lifts no limit either.
@@ -248,7 +248,7 @@ way. They withhold differently, and the difference is the one thing an add-on mu
 | | The add-on's | The campaign's |
 |---|---|---|
 | Where they live | `addons.daily_cap`, `addons.min_gap_min` | `campaigns.daily_cap`, `campaigns.min_gap_min` |
-| Set and read with | `soc addon`, `soc addons`, `soc pace --addon <name>` | `soc campaign`, `soc campaigns`, `soc pace --campaign <id>` |
+| Set and read with | `soc addon` or the *Set limits* form on `/queue/addons/` (both limits together; blank or `none` is no limit, `0` a measured zero), `soc addons`, `soc pace --addon <name>` | `soc campaign`, `soc campaigns`, `soc pace --campaign <id>` |
 | What they count | the sends that add-on reported with `--addon` | every send of the campaign's drafts, whoever reported it |
 | At the cap | the **whole call** is refused: exit 3, nothing on stdout | the campaign's **balance**, oldest approved first, is handed out and the rest left out: exit 0 |
 | Inside the gap | the whole call is refused: exit 3 | all of the campaign's approved drafts are left out: exit 0 |

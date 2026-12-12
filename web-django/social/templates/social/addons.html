@@ -1,5 +1,5 @@
 {% comment %}
-The add-on registry with its pause lever, server-rendered like `queue.html`:
+The add-on registry with its pause lever and limits form, server-rendered like `queue.html`:
 no JavaScript, every action a form POST that redirects back here. Its own page
 and template rather than a section of the queue, so the queue's statement
 counts stay what `tests/` pin.
@@ -7,9 +7,10 @@ counts stay what `tests/` pin.
 Pausing is the operator's CENTRAL stop: `commands.approved` in `bin/soc.mjs`
 hands a paused add-on nothing. The page says what that does NOT do (recall,
 and refusing reports) because an operator who presses Pause on the strength of
-a guess about it is the failure this copy exists to prevent. Limits and
-registering stay with `soc addon`; the table's read-only detail page is the
-admin's, linked from the heading and from each card.
+a guess about it is the failure this copy exists to prevent. The limits
+(daily cap, minimum gap) are edited here too, one form per card writing both
+together; registering stays with `soc addon`. The table's read-only detail page
+is the admin's, linked from the heading and from each card.
 
 Every href here is an in-app path minted by `{% url %}`: the page-wide rule in
 `tests/test_queue_target_url_link.py` is that an anchor starts with `/` or an
@@ -45,6 +46,9 @@ http(s) scheme.
   .btn.go { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
   .btn.stop { background:var(--warn); border-color:var(--warn); color:#fff; font-weight:600; }
   input[type=text] { border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; background:var(--bg); color:var(--ink); min-width:260px; }
+  .limits { margin:8px 0 0; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .limits label { color:var(--mute); font-size:13px; }
+  .limits input[type=text] { min-width:0; width:6em; }
   .help { color:var(--mute); font-size:13px; margin:0 0 16px; }
   nav { display:flex; gap:4px; padding:12px 24px 0; flex-wrap:wrap; border-bottom:1px solid var(--line); }
   nav a, nav span.on { padding:8px 14px; color:var(--mute); border-bottom:2px solid transparent; text-decoration:none; }
@@ -76,7 +80,7 @@ http(s) scheme.
 {% endif %}
 
 <main>
-<p class="help">«Pause» is the central stop for an add-on: a paused add-on is handed nothing by <code>soc approved --addon &lt;name&gt;</code>. It does not recall anything already handed out, and reports from a paused add-on (<code>soc sent</code>, <code>soc failed</code>, <code>soc inbound</code>) are still accepted. «Resume» clears the reason and lets it be handed work again. Limits (daily cap, minimum gap) are set with <code>soc addon</code>, which also registers a new add-on.</p>
+<p class="help">«Pause» is the central stop for an add-on: a paused add-on is handed nothing by <code>soc approved --addon &lt;name&gt;</code>. It does not recall anything already handed out, and reports from a paused add-on (<code>soc sent</code>, <code>soc failed</code>, <code>soc inbound</code>) are still accepted. «Resume» clears the reason and lets it be handed work again. «Set limits» writes a card's daily cap and minimum gap together: blank means no limit, <code>0</code> hands out nothing (cap) or never waits (gap), and a cap withholds the whole <code>soc approved --addon</code> call while a gap refuses it. Registering a new add-on stays with <code>soc addon</code>.</p>
 {% for addon in addons %}
 <article class="card{% if not addon.enabled %} paused{% endif %}">
   <div class="head">
@@ -89,6 +93,13 @@ http(s) scheme.
     <span class="tag">minimum gap: {% if addon.min_gap_min is None %}none{% else %}{{ addon.min_gap_min }} min{% endif %}</span>
     <a href="{% url 'admin:social_addons_change' addon.pk|admin_urlquote %}">details</a>
   </div>
+  <form class="limits" method="post" action="{% url 'queue_addons_limits' %}">
+    {% csrf_token %}
+    <input type="hidden" name="name" value="{{ addon.name }}">
+    <label>daily cap <input type="text" name="daily_cap" value="{% if addon.daily_cap is not None %}{{ addon.daily_cap }}{% endif %}" placeholder="none" inputmode="numeric" aria-label="Daily cap for {{ addon.name }} (blank = none)"></label>
+    <label>minimum gap (min) <input type="text" name="min_gap_min" value="{% if addon.min_gap_min is not None %}{{ addon.min_gap_min }}{% endif %}" placeholder="none" inputmode="numeric" aria-label="Minimum gap in minutes for {{ addon.name }} (blank = none)"></label>
+    <button class="btn" type="submit">Set limits</button>
+  </form>
   {% if not addon.enabled %}
   <div class="reason">Paused{% if addon.disabled_at %} since {{ addon.disabled_at|date:"Y-m-d H:i" }}{% endif %}{% if addon.disabled_reason %}: {{ addon.disabled_reason }}{% else %} — no reason recorded{% endif %}</div>
   {% endif %}

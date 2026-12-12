@@ -1,4 +1,4 @@
-"""The add-on pause lever: `queue.pause_addon` / `resume_addon` and `/queue/addons/`.
+"""The add-on levers: `queue.pause_addon` / `resume_addon` / `set_addon_limits` and `/queue/addons/`.
 
 `bin/soc.mjs#commands.addon` was the only writer of `addons.enabled`, which made
 the operator's central stop for a misbehaving add-on a shell-only gesture. This
@@ -18,7 +18,12 @@ to leave there:
      the controls each state offers, the stated limits of a pause, 405 on a GET
      to a write route, a CSRF token required, anonymous requests refused;
   5. parity with the CLI — a row paused through the web equals one paused with
-     `soc addon --enabled false --reason` on the columns the CLI test pins.
+     `soc addon --enabled false --reason` on the columns the CLI test pins;
+  6. the limits form — both limits written together and only those two columns
+     (a paused add-on stays paused), blank or `none` is NULL, `0` a measured
+     zero, anything else refused with NOTHING written for either field, an
+     unknown name changes nothing and registers nothing, and the row equals
+     the one `soc addon --daily-cap --min-gap-min` leaves.
 
 The database is a scratch one built from `schema.sql` by `tests/_db.py`, with
 the Django tables `migrate` creates on top, as in
@@ -88,6 +93,15 @@ User.objects.update_or_create(
 print('ok')
 """
 
+PRELUDE_QUERIES = """
+import json
+import django
+django.setup()
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+from social import queue
+"""
+
 # The two functions straight, with the statements they issue captured.
 TRANSITION = """
 import json
@@ -145,10 +159,27 @@ print(json.dumps({
 }))
 """
 
+POST_LIMITS = HTTP_PRELUDE + """
+payload = {'name': os.environ['PROBE_NAME']}
+for field in ('daily_cap', 'min_gap_min'):
+    if ('PROBE_' + field.upper()) in os.environ:
+        payload[field] = os.environ['PROBE_' + field.upper()]
+if os.environ.get('PROBE_ANONYMOUS') == '1':
+    client = Client()
+else:
+    client = operator_client()
+
+response = client.post(reverse('queue_addons_limits'), payload)
+out = {'status': response.status_code, 'location': response.headers.get('Location')}
+if out['location']:
+    out['html'] = client.get(out['location']).content.decode('utf-8')
+print(json.dumps(out))
+"""
+
 GET_AND_ANONYMOUS = HTTP_PRELUDE + """
 staff = operator_client()
 anonymous = Client()
-routes = ('queue_addons_pause', 'queue_addons_resume')
+routes = ('queue_addons_pause', 'queue_addons_resume', 'queue_addons_limits')
 out = {'staff_get': {name: staff.get(reverse(name)).status_code for name in routes}}
 out['anonymous_get'] = {name: anonymous.get(reverse(name)).status_code for name in routes}
 response = anonymous.get(reverse('queue_addons'))
@@ -238,6 +269,14 @@ class AddonLeverTestCase(unittest.TestCase):
 
     def post(self, route, name, **overrides):
         return self.probe(POST_WRITE, PROBE_ROUTE=route, PROBE_NAME=name, **overrides)
+
+    def limits(self, name, daily_cap=None, min_gap_min=None, **overrides):
+        """POST the limits form; a field left as None is not posted at all."""
+        if daily_cap is not None:
+            overrides['PROBE_DAILY_CAP'] = daily_cap
+        if min_gap_min is not None:
+            overrides['PROBE_MIN_GAP_MIN'] = min_gap_min
+        return self.probe(POST_LIMITS, PROBE_NAME=name, **overrides)
 
     def others_unchanged(self, name):
         """Every row except `name` equals its seeded state: the positive control."""
@@ -430,7 +469,7 @@ class PageTest(AddonLeverTestCase):
         self.assertNotIn('/queue/addons/pause/', gamma)
         self.assertNotIn('name="reason"', gamma)
 
-    def test_limits_are_read_only_and_none_reads_none(self):
+    def test_limits_are_shown_and_editable_and_none_reads_none_with_an_empty_input(self):
         cards = self.cards(self.render()['html'])
 
         self.assertIn('daily cap: 5', cards['alpha'])
@@ -439,8 +478,23 @@ class PageTest(AddonLeverTestCase):
         self.assertIn('minimum gap: none', cards['delta'])
         for name, card in cards.items():
             with self.subTest(addon=name):
-                self.assertNotIn('daily_cap', card, 'no limit field is editable here')
-                self.assertNotIn('min_gap', card)
+                self.assertIn('action="/queue/addons/limits/"', card)
+                self.assertIn('Set limits', card)
+                self.assertIn('csrfmiddlewaretoken', card)
+                self.assertIn(f'name="name" value="{name}"', card)
+        inputs = lambda card: dict(
+            re.findall(r'<input type="text" name="(daily_cap|min_gap_min)" value="([^"]*)"', card)
+        )
+        self.assertEqual(inputs(cards['alpha']), {'daily_cap': '5', 'min_gap_min': '30'})
+        self.assertEqual(inputs(cards['delta']), {'daily_cap': '', 'min_gap_min': ''})
+
+    def test_the_page_explains_blank_zero_and_the_cap_versus_the_gap(self):
+        html = self.render()['html']
+        self.assertIn('blank means no limit', html)
+        self.assertIn('hands out nothing', html)
+        self.assertIn('never waits', html)
+        self.assertIn('withholds the whole', html)
+        self.assertIn('Registering a new add-on stays with', html)
 
     def test_a_card_links_to_the_admin_not_to_a_bare_relative_path(self):
         html = self.render()['html']
@@ -484,9 +538,10 @@ class RoutesTest(AddonLeverTestCase):
     def test_a_get_to_a_write_route_is_405_and_an_anonymous_visitor_is_sent_to_login(self):
         out = self.probe(GET_AND_ANONYMOUS)
 
-        self.assertEqual(out['staff_get'], {'queue_addons_pause': 405, 'queue_addons_resume': 405})
+        routes = {'queue_addons_pause': 405, 'queue_addons_resume': 405, 'queue_addons_limits': 405}
+        self.assertEqual(out['staff_get'], routes)
         self.assertEqual(
-            out['anonymous_get'], {'queue_addons_pause': 405, 'queue_addons_resume': 405},
+            out['anonymous_get'], routes,
             'require_POST sits outside the auth gate, so a GET is 405 for every caller',
         )
         self.assertEqual(out['anonymous_page']['status'], 302)
@@ -568,3 +623,144 @@ class MatchesTheCliTest(AddonLeverTestCase):
         for column in self.PINNED + ('disabled_at',):
             with self.subTest(column=column, step='resume'):
                 self.assertEqual(resumed_via_web[column], resumed_via_cli[column])
+
+    def test_set_limits_leaves_the_columns_the_cli_leaves(self):
+        for name in ('cli-limits', 'web-limits'):
+            database.sql(
+                "insert into addons (name, note, enabled, disabled_reason, disabled_at, daily_cap, min_gap_min)"
+                " values (%s, 'twin', false, 'held', now(), 9, 9)", (name,))
+        self.soc('addon', '--name', 'cli-limits', '--daily-cap', '5', '--min-gap-min', '30')
+        self.limits('web-limits', '5', '30')
+        for column in self.PINNED:
+            with self.subTest(column=column):
+                self.assertEqual(self.row('web-limits')[column], self.row('cli-limits')[column])
+        self.assertEqual(self.row('web-limits')['daily_cap'], 5)
+        self.assertEqual(self.row('web-limits')['min_gap_min'], 30)
+
+        self.soc('addon', '--name', 'cli-limits', '--daily-cap', 'none', '--min-gap-min', '0')
+        self.limits('web-limits', 'none', '0')
+        for column in self.PINNED:
+            with self.subTest(column=column, step='none and zero'):
+                self.assertEqual(self.row('web-limits')[column], self.row('cli-limits')[column])
+        self.assertIsNone(self.row('web-limits')['daily_cap'])
+        self.assertEqual(self.row('web-limits')['min_gap_min'], 0)
+
+
+class LimitsTest(AddonLeverTestCase):
+    def assert_only_limits_changed(self, name, daily_cap, min_gap_min):
+        was = next(r for r in baseline if r['name'] == name)
+        row = self.row(name)
+        self.assertEqual((row['daily_cap'], row['min_gap_min']), (daily_cap, min_gap_min))
+        for column in COLUMNS.split(', '):
+            if column in ('daily_cap', 'min_gap_min'):
+                continue
+            with self.subTest(column=column):
+                self.assertEqual(row[column], was[column])
+        self.others_unchanged(name)
+
+    def test_setting_both_limits_stores_them_and_leaves_every_other_column_and_row(self):
+        out = self.limits('beta', '5', '30')
+
+        self.assertEqual((out['status'], out['location']), (302, '/queue/addons/'))
+        self.assert_only_limits_changed('beta', 5, 30)
+        self.assertNotIn(self.lever('pause', 'gamma')['no_change'], out['html'])
+
+    def test_blank_and_none_store_null_for_that_limit(self):
+        self.limits('alpha', '', 'none')
+        self.assert_only_limits_changed('alpha', None, None)
+
+    def test_a_field_not_posted_at_all_reads_as_blank(self):
+        self.limits('alpha', '7')
+        self.assert_only_limits_changed('alpha', 7, None)
+
+    def test_zero_is_a_measured_zero_and_not_null(self):
+        self.limits('alpha', '0', '0')
+        row = self.row('alpha')
+        self.assertEqual((row['daily_cap'], row['min_gap_min']), (0, 0))
+        self.assertIsNotNone(row['daily_cap'])
+        self.assert_only_limits_changed('alpha', 0, 0)
+
+    def test_surrounding_whitespace_is_ignored(self):
+        self.limits('alpha', ' 12 ', ' 4')
+        self.assert_only_limits_changed('alpha', 12, 4)
+
+    def test_the_largest_int4_is_accepted(self):
+        self.limits('alpha', '2147483647', '1')
+        self.assert_only_limits_changed('alpha', 2147483647, 1)
+
+    def test_a_bad_value_names_the_field_and_writes_neither_field(self):
+        cases = {
+            'negative': ('-1', '30', 'daily cap'),
+            'decimal': ('5', '1.5', 'minimum gap'),
+            'text': ('abc', '30', 'daily cap'),
+            'past int4': ('5', '2147483648', 'minimum gap'),
+            'unicode digit': ('５', '30', 'daily cap'),
+        }
+        for label, (cap, gap, field) in cases.items():
+            with self.subTest(case=label):
+                out = self.limits('alpha', cap, gap)
+                self.assertEqual((out['status'], out['location']), (302, '/queue/addons/'))
+                self.assertIn(f'{field}: expected a non-negative whole number', out['html'])
+                self.assertEqual(_registry(), baseline, 'neither limit may be written')
+
+    def test_two_bad_values_are_both_named(self):
+        out = self.limits('alpha', 'x', 'y')
+        self.assertIn('daily cap: expected', out['html'])
+        self.assertIn('minimum gap: expected', out['html'])
+        self.assertEqual(_registry(), baseline)
+
+    def test_an_unknown_name_changes_nothing_registers_nothing_and_says_so(self):
+        out = self.limits('no-such-addon', '5', '30')
+
+        self.assertEqual(_registry(), baseline)
+        self.assertEqual(
+            database.sql("select count(*) as n from addons where name = 'no-such-addon'")[0]['n'], 0
+        )
+        self.assertIn(self.lever('pause', 'gamma')['no_change'], out['html'])
+
+    def test_a_missing_name_changes_nothing(self):
+        out = self.limits('', '5', '30')
+        self.assertEqual(out['status'], 302)
+        self.assertEqual(_registry(), baseline)
+
+    def test_it_works_on_a_paused_add_on_without_resuming_it(self):
+        self.limits('gamma', '', '90')
+
+        self.assert_only_limits_changed('gamma', None, 90)
+        row = self.row('gamma')
+        self.assertFalse(row['enabled'])
+        self.assertEqual(row['disabled_reason'], 'paused earlier by the operator')
+        self.assertIsNotNone(row['disabled_at'])
+
+    def test_it_is_one_update_on_the_primary_key_touching_only_the_two_limits(self):
+        out = self.probe(
+            PRELUDE_QUERIES + """
+with CaptureQueriesContext(connection) as captured:
+    queue.set_addon_limits('alpha', 8, None)
+print(json.dumps([q['sql'] for q in captured.captured_queries if q['sql'].startswith('UPDATE')]))
+"""
+        )
+        self.assertEqual(len(out), 1, out)
+        sql = out[0]
+        self.assertRegex(sql, r'SET "daily_cap" = 8, "min_gap_min" = NULL WHERE')
+        self.assertRegex(sql, r'WHERE "addons"."name" = \'alpha\'')
+        for column in ('enabled', 'note', 'disabled_reason', 'disabled_at', 'created_at'):
+            self.assertNotIn(f'"{column}" =', sql)
+
+    def test_an_anonymous_post_is_redirected_to_login_and_writes_nothing(self):
+        out = self.probe(POST_LIMITS, PROBE_NAME='alpha', PROBE_DAILY_CAP='1',
+                         PROBE_ANONYMOUS='1')
+        self.assertEqual(out['status'], 302)
+        self.assertTrue(out['location'].startswith('/admin/login/'), out['location'])
+        self.assertEqual(_registry(), baseline)
+
+    def test_a_post_without_a_csrf_token_is_refused_and_writes_nothing(self):
+        out = self.probe(
+            HTTP_PRELUDE + """
+response = operator_client(csrf=True).post(
+    reverse('queue_addons_limits'), {'name': 'alpha', 'daily_cap': '1', 'min_gap_min': '1'})
+print(json.dumps({'status': response.status_code}))
+"""
+        )
+        self.assertEqual(out['status'], 403)
+        self.assertEqual(_registry(), baseline)
