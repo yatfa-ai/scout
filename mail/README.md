@@ -60,7 +60,7 @@ header-less or garbage input is `unrelated`). Rules, first match wins:
 Classification is header-only. Which of our threads a message belongs to is decided by
 `match_thread` (next section). A reply without threading headers lands as `unrelated`, so
 `unrelated` means "no signal in this message's headers", not "proven not ours". Fetching mail is
-the section after next; there is no suppression list or CLI here.
+the section after next; suppression is the "Suppression" section below, and there is no CLI here.
 
 ## Thread matching
 
@@ -87,7 +87,26 @@ stripping surrounding whitespace and are otherwise exact (the local part is case
 
 An address match is weaker than a header match: `address` and `ambiguous` are the caller's signal
 to hold the message for the operator instead of recording it against a thread. Persisting the
-match and the mail-side suppression list are later slices, and the package takes no database.
+match is a later slice, and the package takes no database.
+
+## Suppression
+
+`scout_mail.suppressed_from(inbounds, already=())` returns a frozenset of lowercase, stripped
+addresses: `already` (normalised) plus `bounced` of every `Inbound` with `kind == 'bounce'` and
+`permanent is True`. Only permanent bounces count: a delayed or mixed notice, an `auto_reply`, a
+`reply` and `unrelated` add nothing. It is pure and never raises on missing fields.
+
+`scout_mail.check_recipients(message, suppressed)` raises `SuppressedRecipient(addresses)` when any
+To or Cc address of the built message is in `suppressed` (case-insensitive). `addresses` is the
+sorted list of offenders and the exception text names addresses only, never message content. The
+whole message is refused; no recipient is silently dropped.
+
+`deliver(message, config, suppressed=...)` runs that check before any socket is opened, over the
+same To/Cc addresses it would send to; with the default `suppressed=()` behaviour is unchanged.
+
+Persistence is the caller's job: this package keeps no suppression list, the set must be rebuilt
+or stored by the caller (storing it is a later slice, once the ledger has an address column), and
+no command sends.
 
 ## Inbound fetch
 
