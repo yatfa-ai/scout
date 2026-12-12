@@ -2,9 +2,11 @@
 
 A template is the text of an outreach message written once for a campaign, with
 `{{field}}` placeholders. It is STORAGE ONLY (`schema.sql`, `social.models
-.Templates`): nothing renders a draft from it, nothing fills a placeholder and
-nothing approves it. This module pins the Django half of that slice —
-`soc template` (`bin/soc.mjs`, `test/soc-template.test.mjs`) is the one writer.
+.Templates`): nothing renders a draft from it and nothing fills a placeholder.
+This module pins the Django half of that slice — `soc template` (`bin/soc.mjs`,
+`test/soc-template.test.mjs`) is the one writer of a template's text, and a
+human approves that text on `/queue/templates/` (`tests/test_queue_templates.py`),
+never in this admin, which stays view-only.
 
 Nine claims, each the behaviour rather than a configuration tuple:
 
@@ -17,8 +19,8 @@ Nine claims, each the behaviour rather than a configuration tuple:
      label, the name, network, kind, status and the empty marker for an
      `approved_at` nobody set;
   4. the detail page shows the whole body and the created stamp, offers no Save
-     button and no input at all — and no approve control: there is nothing yet
-     for one to approve;
+     button and no input at all — and no approve control: approval lives on
+     `/queue/templates/`, not here;
   5. every write door (add, change, delete; GET or POST) answers 403 and the
      row is unchanged afterwards;
   6. a template cannot be approved from the admin by any POST: a change POST
@@ -397,7 +399,7 @@ class TemplatesDetailPageTest(TemplatesRenderedTestCase):
         self.assertRegex(page['fields']['created_at']['value'], r'\d{4}')
         self.assertFalse(page['save_button'])
         self.assertEqual(page['inputs'], 0, 'no input an operator could type into')
-        self.assertEqual(page['controls'], 0, 'nothing is approvable, so no button of any kind')
+        self.assertEqual(page['controls'], 0, 'the admin is view-only, so no button of any kind (approval is on /queue/templates/)')
 
 
 class TemplatesWriteDoorsTest(TemplatesRenderedTestCase):

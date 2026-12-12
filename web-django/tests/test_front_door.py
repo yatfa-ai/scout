@@ -53,6 +53,9 @@ NAV = {
     'Questions': '/admin/social/questions/',
     'Inbound': '/admin/social/interactions/?direction__exact=in',
     'People': '/admin/social/people/',
+    # Not a tab of the Node screen: the page where a template's text is
+    # approved (`web/index.html` has no templates at all).
+    'Templates': '/queue/templates/',
     'Admin': ADMIN_INDEX,
 }
 

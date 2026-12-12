@@ -184,21 +184,22 @@ class Campaigns(models.Model):
 
 
 class Templates(models.Model):
-    """A message text written once for a campaign: STORAGE ONLY.
+    """A message text written once for a campaign: stored, then approved once.
 
     `schema.sql` says what the table is and what it is not; this model is how
     the admin reads it. A template is a stored body with `{{field}}`
     placeholders, a network, a kind and a review status — and nothing else
-    reads it: no draft is rendered from it, no placeholder is ever filled, and
-    no code path approves it. `status` carries `approved` and `approved_at`
-    exists so a later slice does not have to alter the table, but today the
-    only writer is `soc template` (`bin/soc.mjs#commands.template`), which
-    creates and revises a template as `draft` or `waiting` only. "One text, one
-    approval" is therefore unchanged: `queue.approve` still moves exactly one
-    `drafts` row.
+    reads it: no draft is rendered from it and no placeholder is ever filled.
+    The text is written by `soc template` (`bin/soc.mjs#commands.template`),
+    which creates and revises a template as `draft` or `waiting` only (a
+    revised `approved` one goes back to `waiting`), and APPROVED by a human on
+    `/queue/templates/` (`queue.approve_template` / `unapprove_template`, one
+    guarded UPDATE each). Approving a template approves its text once: it
+    creates no draft and sends nothing, and `queue.approve` still moves
+    exactly one `drafts` row.
 
-    `TemplatesAdmin` is view-only for that reason — the admin has no approve
-    button because there is nothing yet for it to approve.
+    `TemplatesAdmin` is view-only: the admin has no approve button because
+    approval has its own page.
 
     The key is the surrogate `bigserial`; the (campaign, name) uniqueness of
     `templates_campaign_name_uniq` is deliberately not declared as a Django

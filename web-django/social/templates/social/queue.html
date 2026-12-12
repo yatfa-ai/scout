@@ -111,6 +111,9 @@ working after a decision.
   <a href="{% url 'admin:social_questions_changelist' %}">Questions</a>
   <a href="{% url 'admin:social_interactions_changelist' %}?direction__exact=in">Inbound</a>
   <a href="{% url 'admin:social_people_changelist' %}">People</a>
+  {% comment %} Not a tab of the Node screen: the page where a template's TEXT
+  is approved, which has no counterpart in `web/index.html`. {% endcomment %}
+  <a href="{% url 'queue_templates' %}">Templates</a>
   <a href="{% url 'admin:index' %}">Admin</a>
 </nav>
 

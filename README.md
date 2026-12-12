@@ -93,6 +93,10 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   unapprove, edit and skip, each a form POST through the same guarded transitions as the Node
   web app (`web/server.mjs`, the parity reference). `/` redirects there, and for a visitor who
   is not logged in it ends at the admin login and comes back to the queue afterwards.
+- **`/queue/templates/` — template approval**, on its own page (the *Templates* link in the
+  queue's nav): *Approve* / *Withdraw approval* for a stored message template's text, one guarded
+  `UPDATE` of one `templates` row each. It approves the text once, creates no draft and sends
+  nothing — see *Templates* below.
 - **The admin over the nine tables.** Five of its panes are on the queue's tab row: the send
   log (*Sent*), leads, market questions, the replies to us (`direction = in`) and people. Its
   changelists carry the content the Node screen puts in front of the operator, so each pane is
@@ -121,7 +125,7 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   zero, to the drafts and the incoming interactions behind them; the 24-hour send count does not,
   because the interactions list has no such window. `templates` is listed there too, view-only: it shows
   each stored message text with its campaign, network, kind and status, and has no approve
-  button — see *Templates* below. The seven columns `schema.sql` gives a `DEFAULT now()` —
+  button, because a template is approved on `/queue/templates/` — see *Templates* below. The seven columns `schema.sql` gives a `DEFAULT now()` —
   `created_at` on `people`,
   `drafts`, `campaigns`, `leads`, `addons` and `templates`, plus `leads.updated_at` — are the database's to
   fill, so adding a person, a campaign or a lead needs no hand-typed timestamp, a correction
@@ -281,10 +285,16 @@ a draft. A placeholder is `{{field}}` with `field` matching `[a-z][a-z0-9_]*`; a
 unbalanced or malformed `{{…}}` is refused (exit 2) naming the token. The `templates` rows are
 exported and restored with everything else, and the Django admin lists them view-only.
 
-**A template is not yet approvable, and "one text, one approval" is unchanged.**
-Nothing creates a draft from a template, and nothing — no command, no queue button, no admin page —
-moves a template to `approved`; approving still means approving one `drafts` row at a time in the
-queue. Approving a template and creating drafts from it are later steps. What exists is a
+**A template's text is approved once, by a person, on `/queue/templates/`.** The page (staff-only,
+in the Django app: *Templates* in the queue's nav) lists the `waiting` and `approved` templates
+with the whole body, `{{field}}` placeholders visible, and one button per card: *Approve*
+(`waiting` → `approved`, stamping `approved_at` in the database) or *Withdraw approval* (back to
+`waiting`, clearing the stamp). Each is a single guarded `UPDATE` of that one row; a refusal (a
+`draft` or already-approved template, an unknown id) changes nothing and says so. This approves the
+**text** only: it creates no draft and sends nothing, and approving a draft is still one `drafts`
+row at a time in the queue. `soc template` revising an approved template returns it to `waiting`,
+so the approval always names the stored text. There is no `soc` command that approves a template.
+Nothing creates a draft from a template yet. There is also a
 **read-only preview**, which writes nothing:
 
 ```sh
@@ -305,8 +315,8 @@ Templates can be loaded from a file too: see *Importing your own records* (`temp
 **Per-target values** — the `Hi {{first_name}}` a template leaves open — live in `people.attributes`,
 a JSON object of string values on each person (`{}` when there are none). Keys follow the
 placeholder syntax `[a-z][a-z0-9_]*`. The only reader is the read-only
-`soc template render` preview above; no draft is created from them, so "one text, one approval" is
-unchanged.
+`soc template render` preview above; no draft is created from them, so "one text, one approval" for
+what is sent is unchanged.
 
 ```sh
 node bin/soc.mjs person --id ann --name Ann --network linkedin --attr first_name=Ann --attr topic=approvals
