@@ -16,6 +16,7 @@ from scout_mail import (
     parse_sent,
     run_sync_pass,
 )
+from scout_mail import __main__ as _main_module
 from scout_mail.__main__ import main
 
 from .fake_imap import FakeImapServer
@@ -540,6 +541,226 @@ class SyncCliTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn('scout_mail sync', err)
         self.assertIn('--suppress-out', err)
+
+
+class SyncCursorFileTest(unittest.TestCase):
+    """`sync --cursor-file PATH`: the UID cursor persisted between unattended runs, through `main`."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.empty_env = self.path('empty.env', '')
+        self.sent = self.path(
+            'sent.json',
+            json.dumps([{'thread': r.thread, 'message_id': r.message_id, 'to': r.to} for r in SENT]),
+        )
+        self.cursor = os.path.join(self.dir.name, 'cursor.json')
+
+    def path(self, name, text):
+        path = os.path.join(self.dir.name, name)
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        return path
+
+    def read_bytes(self, path):
+        with open(path, 'rb') as handle:
+            return handle.read()
+
+    def stored(self):
+        return json.loads(self.read_bytes(self.cursor).decode('utf-8'))
+
+    def run_cli(self, server, *extra, environ=None):
+        env = {
+            'SCOUT_ENV_FILE': self.empty_env,
+            'SCOUT_IMAP_HOST': '127.0.0.1',
+            'SCOUT_IMAP_PORT': str(server.port),
+            'SCOUT_IMAP_SECURITY': 'none',
+            'SCOUT_IMAP_USER': 'scout',
+            'SCOUT_IMAP_PASSWORD': 'secret',
+        }
+        env.update(environ or {})
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True):
+            code = main(['sync', '--sent', self.sent, *extra], stdin=io.StringIO(''), stdout=out, stderr=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def sync(self, messages=MAILBOX, *extra, uidvalidity=7, environ=None):
+        with FakeImapServer(messages=messages, uidvalidity=uidvalidity) as server:
+            code, out, err = self.run_cli(server, '--cursor-file', self.cursor, *extra, environ=environ)
+            return code, out, err, server
+
+    def test_a_first_run_creates_the_file_with_the_reports_pair(self):
+        code, out, err, _ = self.sync()
+        self.assertEqual((code, err), (0, ''))
+        report = json.loads(out)
+        self.assertEqual(self.stored(), {'uidvalidity': 7, 'after_uid': 6})
+        self.assertEqual(self.stored(), {'uidvalidity': report['uidvalidity'], 'after_uid': report['after_uid']})
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ['cursor.json', 'empty.env', 'sent.json'])
+
+    def test_a_second_run_fetches_only_newer_messages_and_the_cursor_advances(self):
+        self.sync()
+        newer = dict(MAILBOX)
+        newer[7] = REPLY
+        code, out, _, server = self.sync(newer)
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertEqual([m['uid'] for m in report['messages']], [7])
+        self.assertEqual(self.stored(), {'uidvalidity': 7, 'after_uid': 7})
+        self.assertTrue(any('UID 7:*' in line for line in server.lines))
+
+    def test_a_run_with_nothing_new_leaves_the_file_byte_identical_and_untouched(self):
+        self.sync()
+        before = self.read_bytes(self.cursor)
+        mtime = os.stat(self.cursor).st_mtime_ns
+        with mock.patch('scout_mail.__main__._write_text_atomically') as write:
+            code, out, _, _ = self.sync()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['messages'], [])
+        write.assert_not_called()
+        self.assertEqual(self.read_bytes(self.cursor), before)
+        self.assertEqual(os.stat(self.cursor).st_mtime_ns, mtime)
+
+    def test_a_missing_file_and_an_empty_mailbox_still_pin_the_uidvalidity(self):
+        code, out, _, _ = self.sync({}, uidvalidity=9)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['messages'], [])
+        self.assertEqual(self.stored(), {'uidvalidity': 9, 'after_uid': 0})
+
+    def test_a_changed_uidvalidity_exits_three_fetches_nothing_and_leaves_the_file(self):
+        self.path('cursor.json', json.dumps({'uidvalidity': 7, 'after_uid': 3}))
+        before = self.read_bytes(self.cursor)
+        code, out, err, server = self.sync(uidvalidity=42)
+        self.assertEqual((code, out), (3, ''))
+        self.assertIn('42', err)
+        self.assertIn(self.cursor, err)
+        self.assertIn('delete', err)
+        self.assertNotIn('UID SEARCH', server.commands)
+        self.assertNotIn('UID FETCH', server.commands)
+        self.assertEqual(self.read_bytes(self.cursor), before)
+
+    def test_a_cursor_file_that_cannot_be_used_exits_three_before_any_connection(self):
+        non_utf8 = b'\xff\xfe{"uidvalidity": 7, "after_uid": 1}'
+        cases = [
+            ('malformed json', b'{nope'),
+            ('non-utf8', non_utf8),
+            ('not an object', b'[7, 1]'),
+            ('string value', b'{"uidvalidity": "7", "after_uid": 1}'),
+            ('float value', b'{"uidvalidity": 7, "after_uid": 1.5}'),
+            ('negative', b'{"uidvalidity": 7, "after_uid": -1}'),
+            ('bool', b'{"uidvalidity": true, "after_uid": 1}'),
+            ('null', b'{"uidvalidity": 7, "after_uid": null}'),
+            ('missing key', b'{"uidvalidity": 7}'),
+            ('extra key', b'{"uidvalidity": 7, "after_uid": 1, "x": 2}'),
+            ('empty file', b''),
+        ]
+        for label, content in cases:
+            with self.subTest(case=label):
+                with open(self.cursor, 'wb') as handle:
+                    handle.write(content)
+                code, out, err, server = self.sync()
+                self.assertEqual((code, out, len(server.sessions)), (3, '', 0))
+                self.assertIn('refused', err)
+                self.assertEqual(self.read_bytes(self.cursor), content)
+
+    def test_a_cursor_file_that_is_a_directory_or_in_a_missing_directory_exits_three(self):
+        for target in (self.dir.name, os.path.join(self.dir.name, 'missing', 'c.json')):
+            with self.subTest(target=target):
+                self.cursor = target
+                code, out, _, server = self.sync()
+                self.assertEqual((code, out, len(server.sessions)), (3, '', 0))
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write anywhere')
+    def test_an_unwritable_directory_exits_three_before_any_connection(self):
+        locked = os.path.join(self.dir.name, 'locked')
+        os.mkdir(locked)
+        os.chmod(locked, 0o500)
+        self.addCleanup(os.chmod, locked, 0o700)
+        self.cursor = os.path.join(locked, 'c.json')
+        code, out, _, server = self.sync()
+        self.assertEqual((code, out, len(server.sessions)), (3, '', 0))
+
+    def test_it_cannot_be_combined_with_after_uid_or_uidvalidity(self):
+        for extra in (['--after-uid', '2'], ['--uidvalidity', '7'], ['--uidvalidity', '7', '--after-uid', '0']):
+            with self.subTest(extra=extra):
+                code, out, err, server = self.sync(MAILBOX, *extra)
+                self.assertEqual((code, out, len(server.sessions)), (2, '', 0))
+                self.assertIn('usage:', err)
+                self.assertFalse(os.path.exists(self.cursor))
+
+    def test_an_empty_cursor_file_path_is_a_usage_error(self):
+        with FakeImapServer(messages=MAILBOX) as server:
+            code, _, err = self.run_cli(server, '--cursor-file', '')
+        self.assertEqual(code, 2)
+        self.assertIn('usage:', err)
+
+    def test_a_suppress_out_failure_exits_four_prints_the_report_and_leaves_the_cursor(self):
+        original = {'uidvalidity': 7, 'after_uid': 2}
+        self.path('cursor.json', json.dumps(original))
+        before = self.read_bytes(self.cursor)
+        suppress = os.path.join(self.dir.name, 'new.txt')
+        real = _main_module._write_text_atomically
+
+        def fail_for_suppress(path, text, prefix='.suppress-out-'):
+            if path == suppress:
+                raise OSError('disk full')
+            return real(path, text, prefix=prefix)
+
+        with mock.patch('scout_mail.__main__._write_text_atomically', side_effect=fail_for_suppress):
+            code, out, err, _ = self.sync(MAILBOX, '--suppress-out', suppress)
+        self.assertEqual(code, 4)
+        self.assertEqual(json.loads(out)['suppress'], ['bob@y.example'])
+        self.assertIn('bob@y.example', err)
+        self.assertIn('NOT advanced', err)
+        self.assertEqual(self.read_bytes(self.cursor), before)
+        self.assertEqual(self.stored(), original)
+
+    def test_a_failed_fetch_exits_one_and_writes_nothing(self):
+        before = sorted(os.listdir(self.dir.name))
+        with FakeImapServer(messages=MAILBOX, echo_password=True) as server:
+            code, out, err = self.run_cli(
+                server, '--cursor-file', self.cursor, environ={'SCOUT_IMAP_PASSWORD': PASSWORD}
+            )
+        self.assertEqual((code, out), (1, ''))
+        self.assertNotIn(PASSWORD, err)
+        self.assertEqual(sorted(os.listdir(self.dir.name)), before)
+
+    def test_a_failed_fetch_leaves_an_existing_cursor_unchanged(self):
+        self.path('cursor.json', json.dumps({'uidvalidity': 7, 'after_uid': 2}))
+        before = self.read_bytes(self.cursor)
+        with FakeImapServer(messages=MAILBOX, echo_password=True) as server:
+            code, _, _ = self.run_cli(server, '--cursor-file', self.cursor, environ={'SCOUT_IMAP_PASSWORD': PASSWORD})
+        self.assertEqual(code, 1)
+        self.assertEqual(self.read_bytes(self.cursor), before)
+
+    def test_a_cursor_write_failure_exits_four_with_the_report_and_the_pair_on_stderr(self):
+        with mock.patch('scout_mail.__main__._write_text_atomically', side_effect=OSError('disk full')):
+            code, out, err, _ = self.sync()
+        self.assertEqual(code, 4)
+        self.assertEqual(len(json.loads(out)['messages']), 6)
+        self.assertIn(self.cursor, err)
+        self.assertIn('{"uidvalidity": 7, "after_uid": 6}', err)
+        self.assertNotIn('secret', out + err)
+        self.assertFalse(os.path.exists(self.cursor))
+
+    def test_a_round_trip_with_suppress_file_and_suppress_out_does_not_re_report_and_keeps_the_suppress_file(self):
+        suppress = self.path('s.txt', '# bounced before\ncarol@y.example\n')
+        extra = ('--suppress-file', suppress, '--suppress-out', suppress)
+        code, out, _, _ = self.sync(MAILBOX, *extra)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['suppress'], ['bob@y.example'])
+        after_first = self.read_bytes(suppress)
+        self.assertEqual(after_first, b'# bounced before\ncarol@y.example\nbob@y.example\n')
+        code, out, _, server = self.sync(MAILBOX, *extra)
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertEqual((report['messages'], report['suppress']), ([], []))
+        self.assertEqual(self.read_bytes(suppress), after_first)
+        self.assertEqual(self.stored(), {'uidvalidity': 7, 'after_uid': 6})
+
+    def test_usage_mentions_cursor_file(self):
+        out, err = io.StringIO(), io.StringIO()
+        main([], stdin=io.StringIO(''), stdout=out, stderr=err)
+        self.assertIn('--cursor-file', err.getvalue())
 
 
 if __name__ == '__main__':
