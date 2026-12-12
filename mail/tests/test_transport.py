@@ -6,7 +6,15 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scout_mail import ConfigError, DeliveryError, SmtpConfig, build_message, deliver, load_config
+from scout_mail import (
+    ConfigError,
+    DeliveryError,
+    SmtpConfig,
+    SuppressedRecipient,
+    build_message,
+    deliver,
+    load_config,
+)
 
 from .fake_smtp import FakeSmtpServer
 
@@ -147,6 +155,21 @@ class FakeServerDeliveryTest(unittest.TestCase):
         values = dict(host='127.0.0.1', port=server.port, security='none')
         values.update(extra)
         return SmtpConfig(**values)
+
+    def test_a_suppressed_recipient_is_refused_before_any_connection(self):
+        with FakeSmtpServer() as server:
+            with self.assertRaises(SuppressedRecipient) as caught:
+                deliver(make_message(), self.config(server), timeout=5, suppressed={'BOB@example.net'})
+        self.assertEqual(caught.exception.addresses, ['bob@example.net'])
+        self.assertEqual(server.sessions, [])
+
+    def test_an_unsuppressed_message_still_delivers_when_a_suppression_set_is_given(self):
+        message = make_message()
+        with FakeSmtpServer() as server:
+            refused = deliver(message, self.config(server), timeout=5, suppressed=['carol@example.net'])
+        (session,) = server.sessions
+        self.assertEqual(refused, {})
+        self.assertEqual(session['messages'], [message.as_bytes()])
 
     def test_the_server_receives_exactly_the_message_bytes(self):
         message = make_message()

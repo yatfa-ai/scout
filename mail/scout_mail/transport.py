@@ -26,6 +26,8 @@ import smtplib
 import ssl
 from email import utils
 
+from .suppress import check_recipients, recipient_addresses
+
 DEFAULT_TIMEOUT = 30.0
 SECURITY_MODES = ('starttls', 'ssl', 'none')
 DEFAULT_PORTS = {'starttls': 587, 'ssl': 465, 'none': 25}
@@ -158,14 +160,13 @@ def _scrubber(config):
 
 def _envelope(message):
     sender = utils.parseaddr(str(message['From'] or ''))[1]
-    fields = [str(value) for name in ('To', 'Cc') for value in message.get_all(name, [])]
-    recipients = [addr for _, addr in utils.getaddresses(fields) if addr]
+    recipients = recipient_addresses(message)
     if not sender or not recipients:
         raise DeliveryError('the message needs a From address and at least one To or Cc recipient')
     return sender, recipients
 
 
-def deliver(message, config, timeout=DEFAULT_TIMEOUT):
+def deliver(message, config, timeout=DEFAULT_TIMEOUT, suppressed=()):
     """Send `message.as_bytes()` through the configured server.
 
     Returns the mapping of refused recipients to (code, response); it is empty
@@ -173,8 +174,14 @@ def deliver(message, config, timeout=DEFAULT_TIMEOUT):
     accepted or the conversation failed. The bytes sent are exactly
     `message.as_bytes()` (build messages with `build_message`, which uses the
     SMTP policy, so those bytes already carry CRLF line endings).
+
+    `suppressed` is an optional collection of addresses (see `suppress.suppressed_from`). When it is
+    non-empty and any To or Cc address is in it, `suppress.SuppressedRecipient` is raised before any
+    socket is opened and nothing is sent; the whole message is refused, never trimmed.
     """
     sender, recipients = _envelope(message)
+    if suppressed:
+        check_recipients(message, suppressed)
     scrub = _scrubber(config)
     data = message.as_bytes()
     smtp = None
