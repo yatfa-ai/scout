@@ -438,8 +438,8 @@ def _figure_link(total, changelist, query):
     equivalent window, so a link would open a list larger than the number
     shown. On the campaigns pane it is `people contacted` and `needs a reply`
     (the People changelist's `campaign` and `turn` filters select exactly those
-    people); `people replied` is NOT, because "has any inbound message" is not
-    a filter People offers, and a link to a wider list would overstate it.
+    people); `people replied` is NOT, because "has an inbound message attributed to this
+    campaign" is not a filter People offers, and a link to a wider list would overstate it.
 
     Zero stays plain: a link to an empty list would promise rows that are not
     there. The query goes through `urlencode` and the anchor through
@@ -525,6 +525,36 @@ def _contacted_in(campaign, person):
         Drafts.objects.filter(target_person=person, campaign_id=campaign, status='sent')
     ) | Exists(
         Interactions.objects.filter(person=person, direction='out', campaign_id=campaign)
+    )
+
+
+def _replied_in(campaign, person):
+    """Whether `person` has REPLIED in `campaign`: the one definition.
+
+    True when the person has an inbound message (`interactions.direction='in'`)
+    that names the campaign (`interactions.campaign_id`, which `soc inbound`
+    fills from the parent out-row) OR names no campaign at all. The NULL arm is
+    deliberate: a reply that names no campaign — a legacy row, or an
+    `--reply-to`-less `soc inbound` — keeps counting for every campaign its
+    sender was contacted in, so no pre-existing figure drops. A reply naming
+    some OTHER campaign does not count here. The person counts once however
+    many replies match: this is a condition on the person, not a count of rows.
+
+    It is a condition and not a contact: a reply naming a campaign its sender
+    was never contacted in counts nowhere, because `_people_contacted_count`
+    only ever applies it to the people `_contacted_in` selects (replied <=
+    contacted).
+
+    `campaign` and `person` are expressions, exactly as for `_contacted_in`:
+    inside `_people_contacted_count` the campaign is two levels out
+    (`OuterRef(OuterRef('pk'))`) and the person one (`OuterRef('pk')`), because
+    this `Exists` sits in a condition over `People` which is itself the
+    subquery of the `Campaigns` row.
+    """
+    return Exists(
+        Interactions.objects.filter(person=person, direction='in').filter(
+            Q(campaign_id=campaign) | Q(campaign_id__isnull=True)
+        )
     )
 
 
@@ -642,8 +672,9 @@ class CampaignFilter(admin.SimpleListFilter):
     campaign is an inbound one. Combined with `turn=me` it is the campaign's
     reply worklist: who in this campaign is waiting on us.
 
-    Attribution is by PERSON, like `people_replied`: a person contacted in two
-    campaigns appears under both.
+    This is the CONTACTED set, attributed by PERSON: a person contacted in two
+    campaigns appears under both. (`people_replied` narrows further by the
+    campaign a reply names, `_replied_in`; this filter does not look at replies.)
 
     An unknown value — a stale bookmark, `?campaign=notanumber`, an id out of
     the key's range — narrows nothing and the changelist still renders with
@@ -963,8 +994,9 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         interaction that names the campaign (`_contacted_in`), which a join over
         `drafts` cannot express, so each is a correlated count of `People`
         (`_people_contacted_count`) — still inside the one statement, never a
-        query per row. `replied_total` keeps the contacted people with any
-        inbound message; `awaiting_reply_total` those `_awaiting_reply_people`
+        query per row. `replied_total` keeps the contacted people with an inbound
+        message that `_replied_in` attributes to this campaign (it names it, or
+        names none); `awaiting_reply_total` those `_awaiting_reply_people`
         selects (their message is the latest, no open draft of ours).
 
         Annotated rather than read per row: per-row reads cost a query per
@@ -1005,7 +1037,7 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
                 last_sent_at=Max('drafts__sent_at', filter=Q(drafts__status='sent')),
                 contacted_total=_people_contacted_count(),
                 replied_total=_people_contacted_count(
-                    Exists(Interactions.objects.filter(direction='in', person=OuterRef('pk')))
+                    _replied_in(OuterRef(OuterRef('pk')), OuterRef('pk'))
                 ),
                 awaiting_reply_total=_people_contacted_count(Q(pk__in=_awaiting_reply_people())),
             )
@@ -1062,17 +1094,18 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
 
     @admin.display(description='people replied', ordering='replied_total')
     def people_replied(self, obj):
-        """Contacted people (see `people_contacted`) with an inbound interaction.
+        """Contacted people (see `people_contacted`) who replied in this campaign.
 
-        ⚠️ Attributed by PERSON, not by thread or by the reply's own
-        `interactions.campaign_id`: `soc inbound` writes `direction='in'` rows
-        without a `draft_id` (`--reply-to` is optional), and a legacy reply
-        may carry no campaign. Any inbound
-        interaction whose `person` is a contacted person counts, whichever
-        campaign it answers, and one that predates our first message still
-        counts, because `interactions.ts` is free text and is not compared.
-        An inbound row with no person matches nobody. A person who is in two
-        campaigns and replied once reads 1 in each.
+        ⚠️ Attributed by the reply's own `interactions.campaign_id` (`_replied_in`),
+        which `soc inbound` fills from the parent out-row, not by thread: an
+        inbound row naming this campaign counts here, and one naming ANOTHER
+        campaign does not. A reply naming NO campaign (a legacy row, or
+        `soc inbound` without `--reply-to`) counts in every campaign its sender
+        was contacted in, so no older figure drops. A reply naming a campaign its
+        sender was not contacted in counts nowhere (replied <= contacted). A reply
+        that predates our first message still counts, because `interactions.ts`
+        is free text and is not compared. An inbound row with no person matches
+        nobody. A person with several replies counts once per campaign.
 
         ⚠️ Not a link, unlike `people_contacted` and `people_needing_reply`: the
         People changelist has no "has any inbound message" filter, so a link
@@ -1091,9 +1124,11 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         People's `needs a reply` turn state, so this figure is the row count of
         the list it links to (`?campaign=<id>&turn=me`).
 
-        ⚠️ Attributed by PERSON, exactly like `people_replied`: the reply is not
-        tied to the campaign, so a person contacted in two campaigns who wrote
-        once needs a reply in both. "Latest" is the free-text `ts`
+        ⚠️ Still attributed by PERSON, unlike `people_replied` (which follows the
+        reply's own campaign): `_awaiting_reply_people` looks at the person's
+        latest message whichever campaign it names, so a person contacted in two
+        campaigns who wrote once needs a reply in both. Making this per
+        campaign is a separate decision. "Latest" is the free-text `ts`
         display order documented on `WhoseTurnFilter`, not a clock. Zero reads
         a plain `0`; a positive figure links to the People changelist.
         """
