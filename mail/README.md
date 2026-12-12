@@ -106,7 +106,8 @@ same To/Cc addresses it would send to; with the default `suppressed=()` behaviou
 
 Persistence is the caller's job: this package keeps no suppression list, the set must be rebuilt
 or stored by the caller (storing it is a later slice, once the ledger has an address column). The
-`send` command reads a set from a file (`--suppress-file`, one address per line).
+`send` command reads a set from a file (`--suppress-file`, one address per line), and `sync
+--suppress-out` appends newly bounced addresses to that same file (see "Sync pass").
 
 ## Send pass
 
@@ -175,7 +176,7 @@ The package stores nothing else.
 `run_send_pass(..., on_delivered=callback)` is the hook under it; see "Sent copy".
 
 Not here: reading addresses from the ledger, recording replies or a ledger copy of sends in a database
-(a later slice), writing the suppress file, and ramp and working-hours rules.
+(a later slice), and ramp and working-hours rules.
 
 ## Templates
 
@@ -285,7 +286,7 @@ append failed, the message *was* sent: do not send it again, retry or report the
 ```sh
 PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json                     # first pass, from UID 0
 PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json --after-uid 41 --uidvalidity 7 \
-    --limit 50 --suppress-file suppressed.txt
+    --limit 50 --suppress-file suppressed.txt --suppress-out suppressed.txt
 ```
 
 `scout_mail.run_sync_pass(config, sent, after_uid=0, uidvalidity=None, limit=100, *,
@@ -306,18 +307,28 @@ each message, and returns a plain report dict:
 - `bounced` and `permanent` are filled for a `bounce` only (`[]` and `null` otherwise).
 - `suppress` is the sorted list of addresses newly suppressed by this pass: permanent bounces only (a
   delayed bounce adds nothing), minus `already_suppressed` (the `--suppress-file`, one address per
-  line, the file `send` reads). Add them to that file yourself; the command never writes it.
+  line, the file `send` reads). `--suppress-out PATH` records them: after a successful pass the
+  addresses PATH does not already hold (compared stripped and lowercase) are appended, one lowercase
+  address per line, sorted. Existing lines (comments, blank lines, original casing) are kept as they
+  are, and the file is replaced atomically (temp file in the same directory, `fsync`, `os.replace`).
+  PATH is normally the `--suppress-file` itself, so the next `send` reads what `sync` found. With
+  nothing to add nothing is written, and a missing PATH is not created. The report is the same with or
+  without the option.
 - `uidvalidity` given and different from the server's: nothing is fetched (no `UID SEARCH`, no `UID
   FETCH`) and `UidValidityMismatch` is raised with the new value in `.uidvalidity`.
 
 The pass is read-only like `fetch_new` (`EXAMINE`, `BODY.PEEK[]`, no `STORE`, `EXPUNGE` or `APPEND`),
 never calls `append_sent` (only `send --append-sent` does), and needs no SMTP settings. The `--sent` file is the one `send --sent-out`
-writes (see "Send pass"); its `thread` key is the caller's (the item's `thread`, default its `id`). The CLI writes no cursor or suppress file: the
-caller owns both. Exit 0 ok, 1 `FetchError` (password scrubbed), 2 usage, 3 refused (unreadable or
-badly shaped `--sent` or suppress file, UIDVALIDITY changed, missing `SCOUT_IMAP_*` settings).
+writes (see "Send pass"); its `thread` key is the caller's (the item's `thread`, default its `id`). The CLI writes no cursor file (the caller owns the
+UID cursor) and writes the suppress file only when `--suppress-out` is given. Exit 0 ok, 1 `FetchError`
+(password scrubbed; nothing is written), 2 usage, 3 refused (unreadable or badly shaped `--sent` or
+suppress file, UIDVALIDITY changed, missing `SCOUT_IMAP_*` settings, or a `--suppress-out` PATH that is
+not a UTF-8 file or whose directory is missing or not writable; all before any connection), 4 the
+report was printed but `--suppress-out` could not be written (stderr names the addresses not
+recorded; add them to the file yourself). One writer per file, as for `--sent-out`.
 
-Not here: persisting messages, threads or suppressions in the ledger, appending a Sent copy, ramp and
-working-hours rules, and any admin action.
+Not here: persisting the UID cursor, persisting messages, threads or suppressions in the ledger,
+un-suppressing an address, appending a Sent copy, ramp and working-hours rules, and any admin action.
 
 ## Tests
 
