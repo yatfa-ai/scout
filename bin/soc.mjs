@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeFlag, makeGuards } from '../lib/cli.mjs';
+import { placeholderProblem, renderTemplate } from '../lib/template.mjs';
 
 // lib/db.mjs opens a connection pool at module load and throws without a DATABASE_URL, so it is
 // imported lazily, in the dispatch at the bottom, and only for a command that touches the database.
@@ -235,26 +236,16 @@ async function inboundBatch() {
   out({ count: results.length, inserted: results.filter(r => r.inserted).length, results });
 }
 
-// THE TEMPLATE PLACEHOLDER SYNTAX (schema.sql, `templates`): `{{field}}`, `field` matching
-// [a-z][a-z0-9_]*. Only the SYNTAX exists -- nothing substitutes a placeholder anywhere -- and
-// this is its one check, run by `soc template` before it writes. Returns the first offending token
-// as the operator typed it, or null for a body whose every `{{` / `}}` belongs to a well-formed
-// placeholder (a body with no placeholder at all is fine, and so is a lone `{` or `}`).
-//   * a brace pair around anything but a valid field name is malformed: `{{Name}}`, `{{ name }}`,
-//     `{{}}`, `{{a-b}}`;
-//   * a `{{` or `}}` left over once the pairs are taken out is unbalanced: `{{name`, `name}}`;
-//   * three or more braces in a row are refused too (`{{{name}}}`), so no token is read two ways.
-const PLACEHOLDER_PAIR = /\{\{[^{}]*\}\}/g;
-const PLACEHOLDER_OK = /^\{\{[a-z][a-z0-9_]*\}\}$/;
-function placeholderProblem(body) {
-  const triple = body.match(/\S*(?:\{\{\{|\}\}\})\S*/);
-  if (triple) return triple[0];
-  for (const m of body.matchAll(PLACEHOLDER_PAIR)) {
-    if (!PLACEHOLDER_OK.test(m[0])) return m[0];
-  }
-  const leftover = body.replace(PLACEHOLDER_PAIR, ' ');
-  const stray = leftover.match(/\S*(?:\{\{|\}\})\S*/);
-  return stray ? stray[0] : null;
+// Every occurrence of a repeatable flag, value included. A flag with no value after it is a usage
+// refusal (exit 2): lib/cli.mjs#makeFlag would hand back undefined and the flag would vanish.
+function repeatedFlag(name) {
+  const values = [];
+  rest.forEach((tok, i) => {
+    if (tok !== '--' + name) return;
+    if (i + 1 >= rest.length) { console.error(`--${name} needs a value`); process.exit(2); }
+    values.push(rest[i + 1]);
+  });
+  return values;
 }
 
 // PER-TARGET ATTRIBUTES (schema.sql, `people.attributes`): the flags `soc person` reads them from.
@@ -269,17 +260,7 @@ function attributeFlags() {
     if (!ATTRIBUTE_KEY.test(key)) refuse(`attribute key "${key}" in ${token}: a key is [a-z][a-z0-9_]*`);
     return key;
   };
-  // Every occurrence of a repeatable flag, value included. A flag with no value after it is
-  // refused here (lib/cli.mjs#makeFlag would hand back undefined and the flag would vanish).
-  const all = name => {
-    const values = [];
-    rest.forEach((tok, i) => {
-      if (tok !== '--' + name) return;
-      if (i + 1 >= rest.length) refuse(`--${name} needs a value`);
-      values.push(rest[i + 1]);
-    });
-    return values;
-  };
+  const all = repeatedFlag;
   const set = Object.create(null);
   if (rest.includes('--attrs')) {
     const raw = all('attrs')[0];
@@ -321,6 +302,58 @@ async function campaignByRef(ref) {
     process.exit(3);
   }
   return c;
+}
+
+// soc template render --campaign <id|name> --name <n> (--person <id> [--person <id> ...] | --all)
+//
+// A READ-ONLY preview of a stored template against targets' `people.attributes`: it writes no row
+// anywhere (no draft, no template, no person) and changes no template status. Prints a JSON array,
+// one object per person, `{ person, complete, text, missing }` -- see lib/template.mjs#renderTemplate:
+// `missing` names the placeholders the person has no attribute for, and `text` is the fully
+// substituted body when complete is true and null otherwise, never a partly filled one. A person id
+// that is not in `people` is `{ person, complete: false, text: null, missing: null, error: "no such
+// person" }`. `--person` is repeatable (an id repeated is previewed once); `--all` is every row of
+// `people`, ordered by id; naming both is a usage refusal.
+//
+// Exit 2 (before any query): --campaign or --name missing, neither --person nor --all, both of them,
+// a flag with no value. Exit 3: an unknown campaign, an unknown template name, a stored body whose
+// placeholders are malformed, or any entry that is incomplete or unknown (stdout still carries the
+// whole array). Exit 0 only when every entry is complete.
+async function templateRender() {
+  const ref = need(flag('campaign'), '--campaign <id|name>');
+  const name = need(flag('name'), '--name');
+  const ids = [...new Set(repeatedFlag('person'))];
+  const all = rest.includes('--all');
+  if (all && ids.length > 0) {
+    console.error('--person and --all are two ways to name the targets: give one');
+    process.exit(2);
+  }
+  if (!all && ids.length === 0) {
+    console.error('required: --person <id> (repeatable) or --all');
+    process.exit(2);
+  }
+  const campaign = await campaignByRef(ref);
+  const template = await one(`select body from templates where campaign_id = $1 and name = $2`, [campaign.id, name]);
+  if (!template) {
+    console.error(`no template "${name}" in campaign "${campaign.name}": run soc templates --campaign "${campaign.name}" to list them`);
+    process.exit(3);
+  }
+  const bad = placeholderProblem(template.body);
+  if (bad !== null) {
+    console.error(`template "${name}" has a malformed placeholder "${bad}" and cannot be rendered: store it again with soc template`);
+    process.exit(3);
+  }
+  const rows = all
+    ? await q(`select id, attributes from people order by id`)
+    : await q(`select id, attributes from people where id = any($1::text[])`, [ids]);
+  const byId = new Map(rows.map(r => [r.id, r.attributes]));
+  const entries = (all ? rows.map(r => r.id) : ids).map(person => {
+    if (!byId.has(person)) return { person, complete: false, text: null, missing: null, error: 'no such person' };
+    const { text, missing } = renderTemplate(template.body, byId.get(person));
+    return { person, complete: text !== null, text, missing };
+  });
+  out(entries);
+  if (entries.some(e => !e.complete)) process.exitCode = 3;
 }
 
 const commands = {
@@ -754,9 +787,10 @@ const commands = {
   // soc template --campaign <id|name> --name <n> --network <n> --kind <k> (--body "..." | --body-file f) [--status draft|waiting]
   //
   // Store a template, or revise one: upsert on (campaign, name), templates_campaign_name_uniq.
-  // STORAGE ONLY. A template is not approvable and nothing renders a draft from it: no command and
-  // no page moves a template to `approved`, nothing substitutes a `{{field}}`, and `drafts` --
-  // whose rows are approved one text at a time -- is not touched by this command.
+  // STORAGE ONLY. A template is not approvable and nothing creates a draft from it: no command and
+  // no page moves a template to `approved`, this command substitutes no `{{field}}` (the read-only
+  // preview is `soc template render`, below), and `drafts` -- whose rows are approved one text at
+  // a time -- is not touched by this command.
   //
   // Refusals, in this order, and every one before the first query except the campaign lookup:
   //   * a missing flag, an unknown --network or --kind, an unbalanced or malformed `{{...}}` in
@@ -774,6 +808,7 @@ const commands = {
   // the key. The command prints the template's row without the body (`soc templates` shortens it,
   // and the text is what the operator just typed).
   async template() {
+    if (rest[0] === 'render') return templateRender();
     const ref = need(flag('campaign'), '--campaign <id|name>');
     const name = need(flag('name'), '--name');
     const network = need(flag('network'), '--network');
@@ -1043,8 +1078,8 @@ const commands = {
   // soc person --id x --name ... --network ... [--status s] [--relevance r] [--attr key=value]... [--attrs '{"key":"value"}'] [--unset key]...
   // upsert: for an existing person only --status (always; without it the status resets to "watching") and --relevance (only if given); --name and the other fields are left unchanged
   //
-  // PER-TARGET ATTRIBUTES (`people.attributes`, schema.sql): storage only -- nothing renders,
-  // approves or sends from them. `--attr key=value` (repeatable, split at the FIRST `=`, so a value
+  // PER-TARGET ATTRIBUTES (`people.attributes`, schema.sql): storage only -- nothing approves or
+  // sends from them, and the one reader is the read-only `soc template render` preview. `--attr key=value` (repeatable, split at the FIRST `=`, so a value
   // may contain one) and `--attrs '<json object>'` both set string values; when both name a key,
   // `--attr` wins. Keys follow the template placeholder syntax `[a-z][a-z0-9_]*` and values must be
   // strings. Everything is validated before the first query: a bad token is a usage refusal (exit
@@ -1115,8 +1150,9 @@ const commands = {
   addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."] [--daily-cap <n>|none] [--min-gap-min <n>|none]   register an add-on, pause/resume it or set its limits; --enabled false records the reason, --enabled true clears it; omitting a flag leaves that field unchanged, "none" clears a limit (no limit of that kind)
   campaigns                     the campaign list: id, name, purpose, status, the per-campaign limits, created_at
   campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none]   create a campaign or change its purpose, status or limits; a new campaign is active and unlimited; omitting a flag leaves that field unchanged, "none" clears a limit, an unknown --status is a usage refusal
-  templates [--campaign <id|name>]   the template list: id, campaign, name, network, kind, status, approved_at, the body shortened, created_at (storage only: a template is not approvable and nothing renders a draft from it)
-  template --campaign <id|name> --name <n> --network <n> --kind <k> --body|--body-file <text> [--status draft|waiting]   store a template or revise it by (campaign, name); a {{field}} placeholder is checked for syntax and never filled in; --status draft|waiting only, and revising an approved template puts it back to waiting
+  templates [--campaign <id|name>]   the template list: id, campaign, name, network, kind, status, approved_at, the body shortened, created_at (a template is not approvable and nothing creates a draft from it)
+  template --campaign <id|name> --name <n> --network <n> --kind <k> --body|--body-file <text> [--status draft|waiting]   store a template or revise it by (campaign, name); a {{field}} placeholder is checked for syntax and never filled in by this command; --status draft|waiting only, and revising an approved template puts it back to waiting
+  template render --campaign <id|name> --name <n> (--person <id> [--person <id> ...] | --all)   read-only preview, writes nothing: fills the stored template's {{field}} placeholders from each person's attributes and prints one {person, complete, text, missing} per person (text is null unless complete; an unknown person id is error "no such person"); exit 3 if any entry is incomplete or unknown
   pace [--network <network>] [--addon <name>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)

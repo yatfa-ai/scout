@@ -257,17 +257,33 @@ a draft. A placeholder is `{{field}}` with `field` matching `[a-z][a-z0-9_]*`; a
 unbalanced or malformed `{{…}}` is refused (exit 2) naming the token. The `templates` rows are
 exported and restored with everything else, and the Django admin lists them view-only.
 
-**A template is not yet approvable or renderable, and "one text, one approval" is unchanged.**
-Nothing substitutes a placeholder, nothing creates a draft from a template, and nothing — no
-command, no queue button, no admin page — moves a template to `approved`; approving still means
-approving one `drafts` row at a time in the queue. Approving a template and rendering drafts from
-it are later steps. Templates are not part of the "Importing your own records" shapes below: only
+**A template is not yet approvable, and "one text, one approval" is unchanged.**
+Nothing creates a draft from a template, and nothing — no command, no queue button, no admin page —
+moves a template to `approved`; approving still means approving one `drafts` row at a time in the
+queue. Approving a template and creating drafts from it are later steps. What exists is a
+**read-only preview**, which writes nothing:
+
+```sh
+node bin/soc.mjs template render --campaign Alpha --name intro --person ann [--person bob ...]   # or --all
+```
+
+It prints a JSON array, one `{person, complete, text, missing}` per person: every `{{field}}` is
+filled from that person's `people.attributes` in a single pass (a value that itself contains
+`{{x}}` is inserted literally), `missing` lists the placeholders the person has no attribute for,
+and `text` is the filled body only when `complete` is true (`null` otherwise, never a partly filled
+text). An unknown person id is `{complete: false, text: null, missing: null, error: "no such
+person"}`. `--all` is every person, ordered by id. Exit 0 when every entry is complete, 3 when any
+is incomplete or unknown (and for an unknown campaign or template); missing `--name`, or neither
+`--person` nor `--all`, is exit 2.
+
+Templates are not part of the "Importing your own records" shapes below: only
 a `soc export` dump restores them.
 
 **Per-target values** — the `Hi {{first_name}}` a template leaves open — live in `people.attributes`,
 a JSON object of string values on each person (`{}` when there are none). Keys follow the
-placeholder syntax `[a-z][a-z0-9_]*`. **Nothing reads them yet**: no template is filled in from
-them and no draft is created, so "one text, one approval" is unchanged.
+placeholder syntax `[a-z][a-z0-9_]*`. The only reader is the read-only
+`soc template render` preview above; no draft is created from them, so "one text, one approval" is
+unchanged.
 
 ```sh
 node bin/soc.mjs person --id ann --name Ann --network linkedin --attr first_name=Ann --attr topic=approvals
