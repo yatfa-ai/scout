@@ -1,7 +1,7 @@
 # scout_mail
 
-Slices 1 and 2 of the email channel. Python standard library only (smtplib, email, mimetypes,
-socketserver for the tests); needs Python 3.10 or newer. The Django app in `web-django/` never
+Slices 1 to 3 of the email channel. Python standard library only (smtplib, imaplib, email,
+mimetypes, socketserver for the tests); needs Python 3.10 or newer. The Django app in `web-django/` never
 imports it, and nothing here touches the database.
 
 ## Dry run (never sends)
@@ -60,8 +60,29 @@ header-less or garbage input is `unrelated`). Rules, first match wins:
 Classification is header-only. Whether a `reply` belongs to one of our threads is decided later
 against ledger Message-IDs and addresses (a later slice, which needs the email vocabulary from
 roadmap scout-95). A reply without threading headers lands as `unrelated`, so `unrelated` means
-"no signal in this message's headers", not "proven not ours". There is no IMAP, thread matching,
-suppression list or CLI here.
+"no signal in this message's headers", not "proven not ours". Fetching mail is the next section; there is no
+thread matching, suppression list or CLI here.
+
+## Inbound fetch
+
+`scout_mail.load_imap_config(environ)` reads `SCOUT_IMAP_HOST`, `SCOUT_IMAP_PORT` (default 993 for
+`ssl`, 143 for `starttls` and `none`), `SCOUT_IMAP_SECURITY` (`ssl` default, `starttls`, `none`;
+`none` only for a loopback host), `SCOUT_IMAP_USER` and `SCOUT_IMAP_PASSWORD` (both required) and
+`SCOUT_IMAP_MAILBOX` (default `INBOX`), with the same env-file and empty-is-unset rules as the SMTP
+settings.
+
+`scout_mail.fetch_new(config, after_uid=0, limit=100)` logs in, opens the mailbox read-only and
+returns a `FetchResult(uidvalidity, messages)`: `messages` is a list of `(uid, raw_bytes)` for
+the messages with a UID above `after_uid`, oldest first, at most `limit` of them. The raw bytes are
+what `classify` takes. The module neither stores nor interprets the cursor: the caller keeps the pair
+(`uidvalidity`, highest UID processed) and passes the UID back as `after_uid`. If `uidvalidity`
+differs from the stored one, the stored UIDs are meaningless and the caller must start over. To
+catch up on a large mailbox, call again with the highest UID returned until a call returns nothing.
+
+It is read-only by construction: the mailbox is opened with `EXAMINE`, messages are fetched with
+`BODY.PEEK[]` (so `\Seen` is never set), and no `STORE`, `EXPUNGE`, `DELETE` or `APPEND` is ever
+sent. Failures raise `FetchError` with the password (and its base64 forms) scrubbed. Like `deliver`,
+`fetch_new` is a library function with no command, and there is no IDLE or OAuth.
 
 ## Tests
 
