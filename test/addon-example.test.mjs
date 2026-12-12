@@ -10,7 +10,7 @@
 // against a scratch database, through the whole cycle it teaches, and every assertion is on rows,
 // files and exit codes rather than on its prose.
 //
-// Eight properties are pinned:
+// Nine properties are pinned:
 //
 //   * the cycle. Approved drafts are taken from the hand-out with `--addon`, written one file each
 //     into OUTBOX_DIR, and reported `sent` — which puts the add-on's name on the ledger row AND on
@@ -33,6 +33,10 @@
 //     goes back to `waiting` with the approval cleared, the reason on it and the add-on's name in
 //     `fail_addon`, and NOTHING goes out — no ledger row, no out-interaction. The replies are still
 //     brought back in that same run, because reporting is never gated by a stop or a failure.
+//   * the bound. The cap and the gap are checked once per hand-out, so Scout hands over more than the
+//     operator allows; the example takes the add-on's cap less its sends in the last 24 hours
+//     (`soc addons`, `soc pace --addon`) and, when a gap is set, one row per run. Rows it does not
+//     take stay `approved`; a cap already reached is refused at the hand-out (exit 3, nothing written).
 //   * it stays an example. Node built-ins only, and no network API anywhere in it: the file is the
 //     proof that the whole contract needs no `http`, no `net` and no `fetch`.
 //   * the guide names it. docs/writing-an-add-on.md points at `examples/outbox-addon.mjs` and that
@@ -40,7 +44,7 @@
 //
 // Runner — built-in node:test, no extra dependency (the convention of
 // test/soc-report-attribution.test.mjs, whose scratch-database harness this file copies). A real
-// Postgres is needed for the first six: the example talks to Scout through `soc` and every claim
+// Postgres is needed for the first seven: the example talks to Scout through `soc` and every claim
 // is about rows. This suite creates its own scratch database from schema.sql and drops it again.
 // DSN search order: TEST_DATABASE_URL, then the usual local ones; with no live Postgres those tests
 // are skipped honestly, and the two that read files still run.
@@ -418,6 +422,87 @@ test('an outbox that cannot be written is reported failed: the draft goes back t
     assert.deepEqual(await counts(), { l: 0, o: 0, i: 1 },
       'nothing went out — no ledger row, no out-interaction — and the reply was still brought back');
   });
+
+// Three approved drafts and an outbox that holds what the example wrote: the shape every bound test
+// below starts from. Returns what each one needs to assert on.
+async function boundScenario(label, limits = []) {
+  await reset();
+  await socOk(['addon', '--name', NAME, '--note', 'the teaching example', ...limits]);
+  const ids = [];
+  for (const n of ['one', 'two', 'three']) ids.push(await approvedDraft(`${label} ${n}`));
+  return { ids, outbox: path.join(workDir, `outbox-${label}`), csv: writeCsv(path.join(workDir, `replies-${label}.csv`), []) };
+}
+
+const written = outbox => (fs.existsSync(outbox) ? fs.readdirSync(outbox).sort() : []);
+const statuses = ids => Promise.all(ids.map(draftStatus));
+
+test('a daily cap of 2 with three approved drafts: the example takes two, leaves the third approved, and the next run is refused',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    // The cap is checked once per hand-out call, so Scout hands all three over at sent 0 against a
+    // cap of 2. The example does the arithmetic itself: without it, three files are written.
+    const { ids, outbox, csv } = await boundScenario('cap-two', ['--daily-cap', '2']);
+
+    const r = await example(outbox, csv);
+    assert.equal(r.code, 0, `the example must exit 0, got ${r.code}:\n${r.output}`);
+    assert.deepEqual(written(outbox), [`${ids[0]}.txt`, `${ids[1]}.txt`],
+      'exactly the two oldest approvals may be written out');
+    assert.deepEqual(await statuses(ids), ['sent', 'sent', 'approved'],
+      'two are reported sent and the third stays approved, untouched');
+    assert.deepEqual(await counts(), { l: 2, o: 2, i: 0 }, 'two sends reported, none for the one not taken');
+
+    // The cap is now reached: the hand-out itself is refused (exit 3 = "not now"), nothing is written.
+    const again = await example(outbox, csv);
+    assert.equal(again.code, 0, `a refused hand-out is "not now", not an error; got ${again.code}:\n${again.output}`);
+    assert.match(again.stderr, /not now/, 'the refusal is printed');
+    assert.deepEqual(written(outbox), [`${ids[0]}.txt`, `${ids[1]}.txt`], 'the second run writes nothing');
+    assert.deepEqual(await statuses(ids), ['sent', 'sent', 'approved'], 'and the third is still approved');
+  });
+
+test('a daily cap of 3 with one send already attributed to the add-on: the example takes two',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const { ids, outbox, csv } = await boundScenario('cap-balance', ['--daily-cap', '3']);
+    const earlier = await approvedDraft('cap-balance earlier send');
+    await socOk(['sent', String(earlier), '--url', 'file:///tmp/earlier', '--addon', NAME]);
+    // The earlier one is sent, so the hand-out is the three above and the balance is all that bounds them.
+
+    const r = await example(outbox, csv);
+    assert.equal(r.code, 0, `the example must exit 0, got ${r.code}:\n${r.output}`);
+    assert.deepEqual(written(outbox), [`${ids[0]}.txt`, `${ids[1]}.txt`],
+      'a cap of 3 less one send in 24 hours leaves a balance of 2');
+    assert.deepEqual(await statuses(ids), ['sent', 'sent', 'approved'], 'the third stays approved');
+  });
+
+test('a minimum gap of 60 minutes with nothing sent yet: the example takes one, because a loop cannot honour a gap between its own sends',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const { ids, outbox, csv } = await boundScenario('gap', ['--min-gap-min', '60']);
+
+    const r = await example(outbox, csv);
+    assert.equal(r.code, 0, `the example must exit 0, got ${r.code}:\n${r.output}`);
+    assert.deepEqual(written(outbox), [`${ids[0]}.txt`], 'exactly one draft is taken per run when a gap is set');
+    assert.deepEqual(await statuses(ids), ['sent', 'approved', 'approved'], 'the other two stay approved for a later run');
+  });
+
+test('an add-on with no limits is not bounded: the example takes all three', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const { ids, outbox, csv } = await boundScenario('unbounded');
+
+  const r = await example(outbox, csv);
+  assert.equal(r.code, 0, `the example must exit 0, got ${r.code}:\n${r.output}`);
+  assert.deepEqual(written(outbox), ids.map(id => `${id}.txt`), 'every approved draft is taken');
+  assert.deepEqual(await statuses(ids), ['sent', 'sent', 'sent'], 'and reported sent');
+});
+
+test('a minimum gap of 0 withholds nothing: the example takes all three', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const { ids, outbox, csv } = await boundScenario('gap-zero', ['--min-gap-min', '0']);
+
+  const r = await example(outbox, csv);
+  assert.equal(r.code, 0, `the example must exit 0, got ${r.code}:\n${r.output}`);
+  assert.deepEqual(await statuses(ids), ['sent', 'sent', 'sent'], 'a gap of 0 is no gap: all three are taken');
+});
 
 test('the example stops with a clear message, before reading the queue, when soc contract reports another version', { timeout: 30_000 }, async () => {
   // A stand-in checkout whose `soc` answers only `contract`, with version 2: any other command would
