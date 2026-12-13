@@ -310,6 +310,7 @@ PEOPLE_COLUMNS = [
     'researched_at',
     'job_hunting_state',
     'created_at',
+    'addon_name',
 ]
 ACTION_CHECKBOX = 1
 
@@ -488,7 +489,8 @@ class WhoseTurnDeclarationTest(unittest.TestCase):
         # exists to answer, so it leads, the per-campaign narrowing sits right
         # after it (the two together are a campaign's reply worklist), and the
         # three descriptive filters stay beside them — the sidebar is how an
-        # operator reaches them — and the two research filters close the list.
+        # operator reaches them — the two research filters follow and the
+        # add-on attribution filter closes the list.
         self.assertEqual(
             [
                 entry['class'] if entry['kind'] == 'filter' else entry['name']
@@ -496,7 +498,7 @@ class WhoseTurnDeclarationTest(unittest.TestCase):
             ],
             [
                 'WhoseTurnFilter', 'CampaignFilter', 'network', 'status', 'segment',
-                'ResearchedFilter', 'JobHuntingFilter',
+                'ResearchedFilter', 'JobHuntingFilter', 'addon',
             ],
         )
         spec = self.declared['filters'][0]

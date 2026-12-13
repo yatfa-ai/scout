@@ -710,9 +710,11 @@ class CampaignFilter(admin.SimpleListFilter):
         return queryset.filter(_contacted_in(int(value), OuterRef('pk')))
 
 
-# The six `people` columns `soc person` writes (`People`'s comment names them). The admin shows
-# them and never writes them: `PeopleAdmin.get_readonly_fields` lays them out beside `history`,
-# and `PeopleAdmin.save_model` keeps them out of the change form's UPDATE.
+# The seven `people` columns `soc person` writes: the six research columns (`People`'s comment
+# names them) and `addon`, who filed the person (`soc person --addon`). The admin shows them and
+# never writes them: `PeopleAdmin.get_readonly_fields` lays them out beside `history`, and
+# `PeopleAdmin.save_model` keeps them out of the change form's UPDATE, so a stale form save cannot
+# overwrite what `soc person` wrote after the page was opened.
 PERSON_RESEARCH_FIELDS = (
     'location',
     'timezone',
@@ -720,6 +722,7 @@ PERSON_RESEARCH_FIELDS = (
     'company',
     'job_hunting',
     'researched_at',
+    'addon',
 )
 
 
@@ -774,6 +777,14 @@ class JobHuntingFilter(admin.SimpleListFilter):
 
 @admin.register(People)
 class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
+    """People: edited here, researched and attributed by `soc person`.
+
+    The last changelist column is the add-on that filed the person (`addon_name`, no join,
+    the empty marker when none was named) and `addon` is a filter beside it. The column is
+    in `PERSON_RESEARCH_FIELDS`, so the change page shows it read-only and the form's UPDATE
+    never writes it: a `soc person --addon` that lands while a form is open survives the save.
+    """
+
     list_display = (
         'id',
         'name',
@@ -788,6 +799,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'researched_at',
         'job_hunting_state',
         'created_at',
+        'addon_name',
     )
     # 'whose turn' first: "who is waiting on me" is the question the outreach
     # ledger exists to answer, and one click on it is worth more than the three
@@ -802,6 +814,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'segment',
         ResearchedFilter,
         JobHuntingFilter,
+        'addon',
     )
     # `profile` is here as well as in the listing: an operator who has the
     # LinkedIn URL and wants the person behind it had no way to search for it.
@@ -860,6 +873,13 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
                 if not field.primary_key and field.name not in PERSON_RESEARCH_FIELDS
             ]
         )
+
+    @admin.display(description='add-on', ordering='addon')
+    def addon_name(self, obj):
+        # `addons.name` IS the primary key, so the raw column already reads as the name: no join
+        # and no fetch per row (`addon` is not in `list_select_related`). None (a person filed
+        # without `--addon`, or stored before attribution existed) renders the admin's empty marker.
+        return obj.addon_id
 
     @admin.display(description='history')
     def history(self, obj):
@@ -1394,12 +1414,15 @@ class ContactPointsAdmin(admin.ModelAdmin):
     and whether it still works. `person` renders the related row's own label,
     so it is loaded with the contact point (`list_select_related`) instead of
     costing one query per row. The full status reason is on the detail page.
+    The last column is the add-on that filed the contact point (`addon_name`, no
+    join, the empty marker when none was named), and `addon` is a filter.
     """
 
     list_display = (
-        'id', 'person', 'channel', 'address', 'label', 'status', 'status_reason_preview'
+        'id', 'person', 'channel', 'address', 'label', 'status', 'status_reason_preview',
+        'addon_name',
     )
-    list_filter = ('status', 'channel')
+    list_filter = ('status', 'channel', 'addon')
     search_fields = ('address', 'label', 'person__name')
     list_select_related = ('person',)
     # `created_at` is `editable=False`, so it is in no default fieldset; the
@@ -1410,6 +1433,12 @@ class ContactPointsAdmin(admin.ModelAdmin):
     @admin.display(description='status reason', ordering='status_reason')
     def status_reason_preview(self, obj):
         return _preview(obj.status_reason)
+
+    @admin.display(description='add-on', ordering='addon')
+    def addon_name(self, obj):
+        # `addons.name` IS the primary key, so the raw column reads as the name with no join
+        # (`addon` stays out of `list_select_related`). None renders the admin's empty marker.
+        return obj.addon_id
 
     def has_add_permission(self, request):
         return False

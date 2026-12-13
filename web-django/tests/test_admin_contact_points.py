@@ -10,7 +10,7 @@ contact point passed the confirm page and ended in a database refusal (500).
 The delete-refusal arm of that lives in
 `tests/test_admin_delete_protects_references.py`, where the person fixture is.
 
-Six claims, each the behaviour rather than a configuration tuple:
+Seven claims, each the behaviour rather than a configuration tuple:
 
   1. the model's status vocabulary is the CHECK constraint of `schema.sql`'s
      `contact_points` table, read out of that file by the test itself, so the
@@ -27,7 +27,11 @@ Six claims, each the behaviour rather than a configuration tuple:
      row is unchanged afterwards;
   6. the changelist costs the same statements at any number of rows: `person`
      renders the related row's label, so without `list_select_related` every
-     row would cost one more query.
+     row would cost one more query;
+  7. the add-on attribution (`contact_points.addon`, `soc contact --addon`) is a
+     nullable, protected, non-form key to `Addons`, the changelist ends with an
+     add-on column (the empty marker for a contact point filed with none) and
+     the add-on filter narrows to the add-on's contact points.
 
 ⚠️ Claims about CONTENT are asserted on extracted CELLS, never on the page text
 (the convention of `tests/test_admin_addons.py`).
@@ -48,6 +52,8 @@ SCRATCH_DB = f'scout_django_contact_points_test_{os.getpid()}'
 
 OPERATOR = 'contact-points-tests-operator'
 
+ADDON = 'importer-a'
+
 ANNA = 'li:anna'
 ANNA_NAME = 'Anna Petrova'
 BORIS = 'li:boris'
@@ -64,8 +70,9 @@ LONG_REASON = (
 CONTACT_POINTS_LISTING = {
     'list_display': [
         'id', 'person', 'channel', 'address', 'label', 'status', 'status_reason_preview',
+        'addon_name',
     ],
-    'list_filter': ['status', 'channel'],
+    'list_filter': ['status', 'channel', 'addon'],
     'search_fields': ['address', 'label', 'person__name'],
     'list_select_related': ['person'],
     'readonly_fields': ['created_at'],
@@ -97,6 +104,7 @@ request = _Request()
 
 model_admin = admin.site._registry[ContactPoints]
 person = ContactPoints._meta.get_field('person')
+addon = ContactPoints._meta.get_field('addon')
 print(json.dumps({
     'class': type(model_admin).__name__,
     'list_display': list(model_admin.list_display),
@@ -115,6 +123,11 @@ print(json.dumps({
     'person_on_delete': person.remote_field.on_delete.__name__,
     'person_column': person.db_column,
     'person_target': person.related_model.__name__,
+    'addon_on_delete': addon.remote_field.on_delete.__name__,
+    'addon_column': addon.db_column,
+    'addon_target': addon.related_model.__name__,
+    'addon_null': addon.null,
+    'addon_editable': addon.editable,
     'managed': ContactPoints._meta.managed,
     'table': ContactPoints._meta.db_table,
 }))
@@ -252,14 +265,15 @@ def setUpModule():
     if database is None:
         return
     try:
+        database.sql("insert into addons (name, note) values (%s, 'files contacts')", (ADDON,))
         database.sql(
             'insert into people (id, name, network) values (%s, %s, %s), (%s, %s, %s)',
             (ANNA, ANNA_NAME, 'linkedin', BORIS, BORIS_NAME, 'x'),
         )
         database.sql(
-            """insert into contact_points (person, channel, address, label)
-               values (%s, 'email', 'anna@example.com', 'work')""",
-            (ANNA,),
+            """insert into contact_points (person, channel, address, label, addon)
+               values (%s, 'email', 'anna@example.com', 'work', %s)""",
+            (ANNA, ADDON),
         )
         database.sql(
             """insert into contact_points (person, channel, address, status, status_reason)
@@ -331,6 +345,13 @@ class ContactPointsAdminIsRegisteredTest(unittest.TestCase):
         )
         self.assertEqual(self.admin['class'], 'ContactPointsAdmin')
 
+    def test_the_addon_key_is_the_schema_column_nullable_protected_and_not_a_form_field(self):
+        self.assertEqual(self.admin['addon_column'], 'addon')
+        self.assertEqual(self.admin['addon_target'], 'Addons')
+        self.assertEqual(self.admin['addon_on_delete'], 'PROTECT')
+        self.assertTrue(self.admin['addon_null'], 'a contact point filed without --addon names none')
+        self.assertFalse(self.admin['addon_editable'], 'a record, not a field to type')
+
     def test_the_admin_is_view_only_and_offers_no_bulk_action(self):
         self.assertEqual(
             (self.admin['add'], self.admin['change'], self.admin['delete'], self.admin['view']),
@@ -371,11 +392,11 @@ class ContactPointsChangelistTest(ContactPointsRenderedTestCase):
         # The id cell is generated; everything after it is the claim.
         self.assertEqual(
             by_address['anna@example.com'][1:],
-            [f'{ANNA_NAME} (linkedin)', 'email', 'anna@example.com', 'work', 'active', '-'],
+            [f'{ANNA_NAME} (linkedin)', 'email', 'anna@example.com', 'work', 'active', '-', ADDON],
         )
         self.assertEqual(
             by_address['+49 30 1234567'][1:],
-            [f'{BORIS_NAME} (x)', 'phone', '+49 30 1234567', '-', 'opted out', 'asked us to stop'],
+            [f'{BORIS_NAME} (x)', 'phone', '+49 30 1234567', '-', 'opted out', 'asked us to stop', '-'],
         )
 
     def test_a_long_status_reason_is_cut_in_the_list_and_whole_on_the_detail_page(self):
@@ -401,6 +422,18 @@ class ContactPointsChangelistTest(ContactPointsRenderedTestCase):
         self.assertEqual(
             sorted(row[3] for row in page['rows']), ['+49 30 1234567', 'boris@example.com']
         )
+
+    def test_the_addon_filter_returns_only_that_addons_contact_points(self):
+        page = self.probe(RENDER_CHANGELIST, PROBE_QUERY=f'?addon__name__exact={ADDON}')
+        self.assertEqual(page['status'], 200)
+        self.assertEqual([row[3] for row in page['rows']], ['anna@example.com'])
+        self.assertEqual([row[7] for row in page['rows']], [ADDON])
+
+    def test_a_contact_point_filed_with_no_addon_shows_the_empty_marker_and_is_filtered_out(self):
+        by_address = self._by_address(self.probe(RENDER_CHANGELIST))
+        self.assertEqual(by_address['boris@example.com'][7], '-')
+        page = self.probe(RENDER_CHANGELIST, PROBE_QUERY=f'?addon__name__exact={ADDON}')
+        self.assertNotIn('boris@example.com', [row[3] for row in page['rows']])
 
     def test_the_changelist_has_no_add_link_no_action_and_no_checkbox(self):
         page = self.probe(RENDER_CHANGELIST)
