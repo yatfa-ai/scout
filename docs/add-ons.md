@@ -412,8 +412,15 @@ of the approver as if it had not been sent. Report it with `soc sent`.
 
 An unknown id: exit 0, `no such draft`.
 
-Not retry-safe. A second `soc failed` for the same draft exits 3, because the draft is now
-`waiting`.
+Retry-safe for the identical report only. If the first receipt was lost, call it again with the same
+`--reason` (compared exactly, no trimming) and the same `--addon` (bare matches only bare) and you get exit 0,
+`{"id": 3, "status": "waiting", "already": true}`, with nothing written: `failed_at` keeps the first report's
+time. A first report keeps the receipt above, with no `already` key. A different reason, a different add-on,
+bare-vs-named in either direction, no `--reason`, a draft that was never reported as failed, or a draft that is
+`sent` or `skipped` still exits 3, because the draft is not `approved`. Two limits: a human who re-approved the
+draft makes the next report a new failure (the approved path, unchanged), and a draft that was revised or
+skipped after the report answers `already: true` only while the stored reason and add-on still match, which
+records nothing.
 
 ### `soc inbound --network <network> --text "..." [--id <key>] [--person <id>] [--url <url>] [--reply-to <interaction id> | --draft <draft id>] [--kind <kind>] [--ts "<YYYY-MM-DD HH:MM>"] [--note "..."] [--addon <name>]`
 
@@ -588,7 +595,7 @@ about who is calling (identity is still a claim).
   `mins_since_last` below `min_gap_min` is the gap. `soc show <id>` reads a
   draft, not its campaign.
   For the add-on's own gate (paused, daily cap, minimum gap) the "hand-out now" line on each `/queue/addons/` card says which of the three would refuse a call now, with the minutes left on a gap; "open" there means the gate would not refuse, not that rows will come.
-- **Only `soc inbound` and an identical `soc sent` are retry-safe.** `soc inbound` is retry-safe in the batch form too. `soc sent` is retry-safe for the identical report only (same `--url`, same `--addon`): exit 0, `"already": true`. A retried `soc failed`, or a `soc sent` that differs in url or add-on, exits 3.
+- **Only `soc inbound`, an identical `soc sent` and an identical `soc failed` are retry-safe.** `soc inbound` is retry-safe in the batch form too. `soc sent` is retry-safe for the identical report only (same `--url`, same `--addon`): exit 0, `"already": true`. `soc failed` is retry-safe for the identical report only (same `--reason`, same `--addon`): exit 0, `"already": true`, nothing written. A `soc sent` that differs in url or add-on, or a `soc failed` that differs in reason or add-on, exits 3.
 - **An unknown id is not an error** on `soc sent` and `soc failed`: exit 0, `no such draft`.
 - **The hand-out is not a lease.** Nothing is reserved between two calls.
 
