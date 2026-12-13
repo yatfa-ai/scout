@@ -1,12 +1,13 @@
-// Restore from JSONL backups (addons, people, campaigns, templates, drafts, interactions, questions, ledger, leads) written by `soc export`,
+// Restore from JSONL backups (addons, people, posts, campaigns, templates, drafts, interactions, questions, ledger, leads) written by `soc export`,
 // or load records an operator wrote themselves in the same shape (README: "Importing your own records"):
-// people, campaigns, drafts, templates and interactions may all arrive without an id (an interaction
+// people, posts, campaigns, drafts, templates and interactions may all arrive without an id (an interaction
 // without one is past contact history: its id is derived, see lib/interaction-id.mjs).
 // Reads SCOUT_DATA_DIR (default ./data) or --dir <path>. Safe to re-run: existing rows are kept.
 import fs from 'node:fs';
 import path from 'node:path';
 import { pool, q, close, dataDir } from '../lib/db.mjs';
 import { interactionId } from '../lib/interaction-id.mjs';
+import { POST_KINDS } from '../lib/posts.mjs';
 import { placeholderProblem, TEMPLATE_NETWORKS, TEMPLATE_KINDS } from '../lib/template.mjs';
 
 const i = process.argv.indexOf('--dir');
@@ -68,6 +69,49 @@ try {
       [p.id, p.name, p.network, p.profile, p.headline, p.followers, p.segment, p.relevance, p.first_seen,
        p.status ?? 'watching', JSON.stringify(p.attributes ?? {})]);
   }
+
+  // posts after people: posts.person points at them. STORAGE ONLY, like the table (schema.sql).
+  // `soc export` is `select *`, so every column is in the dump and this EXPLICIT column list is the
+  // half that has to name them all: a column left out is dropped on restore with exit 0 (the class
+  // the ledger leg below enumerates). A post WITH an id is a restore: ids are kept, the sequence
+  // moves past them, the stamps (`collected_at`, `published_at`) are the dump's own and
+  // a NULL `published_at` stays NULL -- never now(). A post WITHOUT an id is one the operator wrote:
+  // `person`, `url` and `kind` are required, everything else is optional (`collected_at` -> now), and
+  // it is inserted by url. Both shapes are `on conflict (url) do nothing`, so a re-run inserts 0 and a
+  // post already in this database is kept as it is. `person` must exist (people leg above, or already
+  // in this database) and `kind` must be one of POST_KINDS: a bad record rolls the whole import back
+  // naming the line, never a raw CHECK or foreign-key error.
+  let skippedPosts = 0;
+  const postText = ['person', 'url', 'kind', 'text', 'parent_url'];
+  for (const { line, row: r } of readLines('posts').sort((a, b) => (a.row.id == null) - (b.row.id == null))) {
+    const where = `posts.jsonl line ${line}`;
+    for (const k of ['person', 'url', 'kind']) {
+      if (typeof r[k] !== 'string' || r[k].trim() === '') throw new Error(`${where}: a post needs a non-empty "${k}"`);
+    }
+    for (const k of postText) {
+      if (r[k] != null && typeof r[k] !== 'string') throw new Error(`${where}: "${k}" must be a string`);
+    }
+    if (!POST_KINDS.includes(r.kind)) throw new Error(`${where}: kind "${r.kind}": expected ${POST_KINDS.join(', ')}`);
+    for (const k of ['reactions', 'comments']) {
+      if (r[k] != null && !(Number.isInteger(r[k]) && r[k] >= 0)) throw new Error(`${where}: "${k}" must be a non-negative whole number`);
+    }
+    if (!(await cli.query(`select 1 from people where id = $1`, [r.person])).rows.length) {
+      throw new Error(`${where}: person "${r.person}" is not in people.jsonl and not in this database`);
+    }
+    const cols = ['person', 'url', 'kind', 'text', 'published_at', 'reactions', 'comments', 'parent_url'];
+    const vals = [r.person, r.url, r.kind, r.text ?? null, r.published_at ?? null, r.reactions ?? null, r.comments ?? null, r.parent_url ?? null];
+    // Restore rows (with an id) are taken first (the sort above), and the sequence is moved past the
+    // ids already here BEFORE an id-less row draws from it, so a file that mixes both shapes cannot
+    // hand a new row an id a restore row carries.
+    if (r.id == null) await cli.query(`select setval(pg_get_serial_sequence('posts','id'), max(id)) from posts having max(id) is not null`);
+    const inserted = await cli.query(
+      `insert into posts (${r.id != null ? 'id,' : ''}${cols},collected_at)
+       values (${r.id != null ? '$10::bigint,' : ''}$1,$2,$3,$4,$5::timestamptz,$6,$7,$8,coalesce($9::timestamptz,now()))
+       on conflict (url) do nothing returning id`,
+      [...vals, r.collected_at ?? null, ...(r.id != null ? [r.id] : [])]);
+    if (!inserted.rows.length) skippedPosts++;
+  }
+  await cli.query(`select setval(pg_get_serial_sequence('posts','id'), max(id)) from posts having max(id) is not null`);
 
   // campaigns before drafts: drafts.campaign_id points at them. Ids are kept (so each draft's
   // campaign_id still names the same campaign), the sequence moves past them. `created_at` is
@@ -343,7 +387,8 @@ try {
                             (select count(*) from questions) qn, (select count(*) from ledger) l,
                             (select count(*) from drafts) d, (select count(*) from leads) ld,
                             (select count(*) from campaigns) c, (select count(*) from addons) a,
-                            (select count(*) from templates) t`);
+                            (select count(*) from templates) t,
+                            (select count(*) from posts) po`);
   console.log('imported:', JSON.stringify(c[0]));
   if (skippedDuplicates > 0) {
     console.log(`skipped ${skippedDuplicates} duplicate draft${skippedDuplicates === 1 ? '' : 's'} without an id `
@@ -352,6 +397,9 @@ try {
   if (skippedInteractions > 0) {
     console.log(`skipped ${skippedInteractions} interaction${skippedInteractions === 1 ? '' : 's'} without an id `
       + `(already present)`);
+  }
+  if (skippedPosts > 0) {
+    console.log(`skipped ${skippedPosts} post${skippedPosts === 1 ? '' : 's'} (a post with that url is already stored; the one in the database is kept)`);
   }
   if (skippedTemplates > 0) {
     console.log(`skipped ${skippedTemplates} template${skippedTemplates === 1 ? '' : 's'} without an id `
