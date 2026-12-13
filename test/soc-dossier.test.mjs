@@ -185,7 +185,7 @@ test('undated posts sort last and are excluded from last_published_at; last_publ
     'https://x.example/newest-comment', 'https://x.example/mid-repost', 'https://x.example/old',
     'https://x.example/u2', 'https://x.example/u1',   // undated last, id descending
   ]);
-  assert.deepEqual(Object.keys(d.posts.recent[0]), ['id', 'url', 'kind', 'text', 'published_at', 'reactions', 'comments', 'parent_url', 'collected_at', 'touches']);
+  assert.deepEqual(Object.keys(d.posts.recent[0]), ['id', 'url', 'kind', 'text', 'published_at', 'reactions', 'comments', 'parent_url', 'collected_at', 'addon', 'touches']);
   assert.equal(d.posts.recent[3].published_at, null);
 });
 

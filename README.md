@@ -377,7 +377,8 @@ node bin/soc.mjs posts [--person ann] [--kind comment] [--since 2026-12-01] [--l
 ```
 
 An importer or enricher names itself with `soc post --addon <name>` (a registered name, else exit 3; a paused
-add-on is still accepted); `soc posts --addon <name>` lists only its posts. See `docs/add-ons.md`, "Importers and
+add-on is still accepted); `soc posts --addon <name>` lists only its posts, and every post row says which add-on
+filed it in its last key, `addon` (the registered name, or `null` when unattributed). See `docs/add-ons.md`, "Importers and
 enrichers".
 
 `soc post` is keyed by `--url`: running it again refreshes `text`, the two counts, `published_at` and
@@ -386,7 +387,8 @@ person or kind — the same url under another person or kind is refused (exit 3)
 `--person`. A missing flag, a `--kind` other than `post`, `comment` or `repost`, a count that is not a
 non-negative whole number or an unparseable `--published-at` (ISO 8601; no zone means UTC) is a usage
 refusal (exit 2). `published_at` stays empty when you do not know it — it is never filled with now.
-`soc posts` is read-only and prints newest `published_at` first, undated posts last; `--since` is an
+`soc posts` is read-only and prints eleven keys per post (`id`, `person`, `url`, `kind`, `text`, `published_at`,
+`reactions`, `comments`, `parent_url`, `collected_at`, `addon`), newest `published_at` first, undated posts last; `--since` is an
 inclusive lower bound and leaves out undated posts; `--limit` defaults to 50 (at most 500). A post's
 `url` is the join key to `interactions.post_url` (plain text, no foreign key). The posts are in
 `soc export` and `bin/import.mjs` restores them; neither command is part of the add-on contract.
@@ -440,7 +442,8 @@ object:
 - `posts`: `count` (every stored post of the person), `last_published_at` (the latest `published_at` over
   every kind, comments and reposts included; `null` when no post is dated), `last_collected_at`, and
   `recent`: the newest `--posts` posts (default 10, 1 to 100, otherwise exit 2) in the `soc posts` order,
-  undated last. Each has the `soc posts` keys (without `person`) plus `touches`.
+  undated last. Each has the `soc posts` keys (without `person`, so ending in `addon`: the add-on's registered name
+  or `null`) plus `touches`, which stays last.
 - `touches`: our `interactions` rows (both directions) whose `post_url` **equals the post's `url` exactly**,
   as `{id, ts, direction, kind, draft_id}`, ordered by `ts` then `id`. Matching is plain string equality: a
   trailing slash or a tracking parameter makes a post and an interaction *not* match, and no normalization
