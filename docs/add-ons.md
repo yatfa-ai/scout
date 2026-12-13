@@ -216,7 +216,7 @@ campaign it names:
   the sends of the last 24 hours are still subtracted from it. A ramp only lowers the cap: with no
   `daily_cap` it does nothing, a `daily_cap` of `0` stays `0`, and `null` is no ramp. An add-on that
   works out `daily_cap - sent_24h` for itself therefore just receives fewer rows than it computed;
-  `soc pace --campaign` does not report the effective cap yet.
+  `soc pace --campaign` reports the cap in force as `effective_cap`.
 - **Minimum gap** (`campaigns.min_gap_min`). That many whole minutes must pass between two of the
   campaign's sends. Inside the gap none of its approved drafts is handed out. A campaign that has
   never sent is not held by a gap.
@@ -311,15 +311,23 @@ every add-on and by hand — for one network when asked:
 unregistered name is exit 3. A paused add-on can still read its pace.
 
 `soc pace --campaign <id>` is one campaign's own figures, the ones the campaign's `daily_cap` and
-`min_gap_min` are enforced against in the hand-out, in the same three keys as `--addon`:
+`min_gap_min` are enforced against in the hand-out, in the same three keys as `--addon` plus a
+fourth, trailing one:
 
 ```json
 {
   "sent_24h": 2,
   "last_sent_at": "2026-12-10T09:14:56.928Z",
-  "mins_since_last": 0
+  "mins_since_last": 0,
+  "effective_cap": 30
 }
 ```
+
+`effective_cap` is the daily cap the hand-out trims on right now, an integer computed by the same SQL
+expression the hand-out uses: `daily_cap` for a campaign with no ramp, the ramped figure (see
+**Ramp** above) for one with a `ramp_days`, `0` for a `daily_cap` of `0`, and `null` when the
+campaign has no `daily_cap`. A campaign that has never sent is on ramp day 1. Read it as you read the
+other keys: a program that parses this output must ignore keys it does not know.
 
 It counts every send of that campaign's drafts, whichever add-on (or hand) reported it. A campaign
 that has never sent prints `sent_24h: 0` with `null` for the other two, never an empty result. A
@@ -563,8 +571,9 @@ about who is calling (identity is still a claim).
 - **A short hand-out does not say why.** An add-on handed fewer rows than it expected cannot tell
   from the array whether a campaign is at its cap or inside its gap: both answer with a shorter array
   at exit 0. Read `soc campaigns` for the campaign's `daily_cap` and `min_gap_min`, then
-  `soc pace --campaign <id>` for its `sent_24h` and `mins_since_last`: `sent_24h` at or above
-  `daily_cap` is the cap, `mins_since_last` below `min_gap_min` is the gap. `soc show <id>` reads a
+  `soc pace --campaign <id>` for its `sent_24h`, `effective_cap` and `mins_since_last`: `sent_24h` at
+  or above `effective_cap` (the `daily_cap`, lowered by a ramp; equal to it with no ramp) is the cap,
+  `mins_since_last` below `min_gap_min` is the gap. `soc show <id>` reads a
   draft, not its campaign.
   For the add-on's own gate (paused, daily cap, minimum gap) the "hand-out now" line on each `/queue/addons/` card says which of the three would refuse a call now, with the minutes left on a gap; "open" there means the gate would not refuse, not that rows will come.
 - **Only `soc inbound` is retry-safe,** the batch form included. A retried `soc sent` or `soc failed` exits 3.

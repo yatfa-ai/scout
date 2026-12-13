@@ -145,7 +145,8 @@ arithmetic itself, from two reads: `soc addons` for the add-on's `daily_cap` and
 - Take the smaller of the two. Rows you do not take stay `approved`: report nothing for them.
 
 A hand-out shorter than that bound is a campaign's own cap or gap at work: `soc pace --campaign <id>`
-shows which. The example does this arithmetic (step 1b below); campaign-level arithmetic stays with you.
+shows which, and a campaign's balance is its `effective_cap - sent_24h` (a ramped campaign's cap is
+below its `daily_cap`). The example does this arithmetic (step 1b below); campaign-level arithmetic stays with you.
 
 ## The example, line by line
 
