@@ -236,6 +236,49 @@ brought the replies back, and one bad draft id would have dropped the whole batc
 half is unaffected: it has already reported by then.) `ts` is passed through rather than left to default: the CSV carries
 the minute the reply was written, and the default would stamp Scout's own clock on it instead.
 
+## A second example: an importer
+
+The cycle above is for an add-on that sends. An add-on that only **brings things in** (people, where
+they can be reached, what they posted) uses a different, smaller part of `soc`, and
+`examples/csv-importer-addon.mjs` is the example for it. It is the same shape as the first one: Node
+built-ins only, no network, configured by the environment (`SCOUT_DIR`, `ADDON_NAME` and `PEOPLE_CSV`, a
+header line naming the columns `id`, `network`, `name`, `channel`, `address`, `post_url` and
+`post_text`), and every sample value is synthetic. Per row it calls `soc person`, then `soc contact`
+when the row has a channel and an address, then `soc post` when it has a url.
+
+- **Register first.** The importer commands are not among the eight contract commands, so nothing
+  refuses an unregistered add-on up front: each call would exit 3 and, read as "row refused", every
+  row would be reported and skipped. The example asks `soc addons` once and stops with the reason.
+  The version check (`soc contract`) is kept because it is cheap and catches a wrong `SCOUT_DIR`;
+  `contract_version` itself is **untouched** by the importer commands, which are storage, not contract.
+- **`--addon` on every call.** It stores the registered name on the person, the contact point and the post
+  (`people.addon`, `contact_points.addon`, `posts.addon`), so the operator can list what this add-on
+  filed (`soc people --addon`, `soc contacts --addon`, `soc posts --addon`). A **paused** add-on may
+  still file: the registry's stop sits on the hand-out alone.
+- **The status-reset trap, and its remedy.** `soc person` creates a person as `watching`, and a bare
+  re-run over an existing person (`--id`, `--name`, `--network`, `--addon` and nothing else) resets
+  them to `watching`, silently undoing a status the operator set (`contacted`, say). Giving any `--attr
+  key=value` (or a research flag) leaves the stored status alone. The example passes `--attr
+  source=<csv file name>` on every person call for exactly that reason, and it also records where the
+  person came from. Passing `--status` on purpose is the only other way the status changes. This is
+  existing behaviour, which the example teaches rather than changes.
+- **Re-run safety, command by command.** The same file read twice files each thing once. `soc person` is
+  an upsert on `--id`. `soc contact` upserts on channel and lower-cased address and prints `{id,
+  inserted}`, so the second time is `inserted: false` (the same address under another person is exit
+  3). `soc post` upserts by url and prints `{id, url, inserted}` (an unknown person is exit 3, and so
+  is a url already stored under another person or kind). The example counts `inserted` true and
+  false and prints the totals as one JSON line on stdout.
+- **Exit codes.** Exit 3 on a row is "refused, report and continue": the example prints the row and the
+  reason on stderr and goes on. An unregistered add-on is exit 3 with nothing written, a trailing
+  `--addon` with no value is exit 2, and any other non-zero exit stops the run, as in the first example.
+- **The file as another program writes it.** A spreadsheet saves a byte-order mark and CRLF line
+  endings, and a quoted field may hold commas and quotes. The example drops the BOM, accepts every line
+  ending, and parses quoted fields, so the same data stores the same rows however the file was saved.
+
+`test/addon-importer-example.test.mjs` runs the example against a scratch database and asserts rows:
+the attribution, a second run adding nothing, a `contacted` person staying `contacted` (drop the
+`--attr` and it turns red), the unregistered and paused add-on, a CRLF/BOM file, and a refused row.
+
 ## What stays with the add-on
 
 - **The sending, and the platform's terms.** What may be automated and how often is the add-on's

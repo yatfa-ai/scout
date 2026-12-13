@@ -578,6 +578,8 @@ person change page shows the add-on beside its history, and the person form's sa
 This is storage only: `soc post`, `soc person` and `soc contact` are not among
 the eight commands, so `contract_version` is untouched.
 
+A runnable importer that uses all three, with the traps (a bare `soc person` re-run resets an existing person's status to `watching`), is `examples/csv-importer-addon.mjs`, walked through in `docs/writing-an-add-on.md` ("A second example: an importer").
+
 ## Finding replies to answer
 
 `soc needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]` is the read for the replies still
