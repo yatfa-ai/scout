@@ -54,6 +54,18 @@ test('a trailing --addon with no value is a usage refusal (exit 2) on soc person
   assert.match(r.stderr.toString(), /--addon/);
 });
 
+test('help names --addon on the people line', () => {
+  const line = socDummy().stdout.toString().split('\n').map(l => l.trim()).find(l => l.startsWith('people '));
+  assert.match(line, /^people \[--network <n>\] \[--status <s>\] \[--addon <name>\]/);
+});
+
+test('a trailing --addon with no value is a usage refusal (exit 2) on soc people, before any database', () => {
+  const r = socDummy('people', '--addon');
+  assert.equal(r.status, 2, `got ${r.status}:\n${r.stdout}${r.stderr}`);
+  assert.equal(r.stdout.toString(), '');
+  assert.match(r.stderr.toString(), /--addon/);
+});
+
 test('soc contract still lists exactly the eight commands and version 1', () => {
   const contract = JSON.parse(socDummy('contract').stdout.toString());
   assert.equal(contract.contract_version, 1);
@@ -222,6 +234,51 @@ test('every soc people row ends with addon: the registered name, null when unatt
   assert.equal(by.bare1, null);
   assert.equal(by.reattr1, 'enricher-b');
   assert.equal(by.keep1, 'enricher-a');
+});
+
+test('soc people --addon keeps only that add-on\'s people; unattributed rows never match', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const r = await soc(['people', '--addon', 'enricher-a', '--limit', '500']);
+  assert.equal(r.code, 0, r.output);
+  const rows = JSON.parse(r.stdout);
+  const ids = rows.map(x => x.id);
+  assert.ok(ids.includes('new1') && ids.includes('keep1'), 'enricher-a rows are returned');
+  assert.ok(!ids.includes('bare1') && !ids.includes('reattr1'), 'unattributed and re-attributed rows are not');
+  for (const x of rows) assert.equal(x.addon, 'enricher-a');
+  assert.equal(Object.keys(rows[0]).at(-1), 'addon');
+});
+
+test('soc people --addon with an unregistered name is exit 3 naming how to register it, stdout empty', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const r = await soc(['people', '--addon', 'ghost']);
+  assert.equal(r.code, 3, r.output);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /add-on "ghost" is not registered: run soc addon --name "ghost" first/);
+});
+
+test('soc people --addon ANDs with --network/--status and applies --limit after the filter', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  assert.equal((await soc(['person', '--id', 'and1', '--name', 'And1', '--network', 'x', '--status', 'warm', '--addon', 'enricher-b'])).code, 0);
+  assert.equal((await soc(['person', '--id', 'and2', '--name', 'And2', '--network', 'linkedin', '--status', 'cold', '--addon', 'enricher-b'])).code, 0);
+  const net = JSON.parse((await soc(['people', '--addon', 'enricher-b', '--network', 'x'])).stdout);
+  assert.deepEqual(net.map(x => x.id), ['and1']);
+  const st = JSON.parse((await soc(['people', '--addon', 'enricher-b', '--status', 'cold'])).stdout);
+  assert.deepEqual(st.map(x => x.id), ['and2']);
+  const none = JSON.parse((await soc(['people', '--addon', 'enricher-b', '--network', 'x', '--status', 'cold'])).stdout);
+  assert.deepEqual(none, []);
+  // the add-on has several people: --limit 1 still returns one of ITS people (filter before limit)
+  const one = JSON.parse((await soc(['people', '--addon', 'enricher-b', '--limit', '1'])).stdout);
+  assert.equal(one.length, 1);
+  assert.equal(one[0].addon, 'enricher-b');
+});
+
+test('soc people --addon filters normally for a paused add-on', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  assert.equal((await soc(['addon', '--name', 'paused-enricher', '--enabled', 'false', '--reason', 'stopped'])).code, 0);
+  assert.equal((await person('pausedp1', '--addon', 'paused-enricher')).code, 0);
+  const r = await soc(['people', '--addon', 'paused-enricher']);
+  assert.equal(r.code, 0, r.output);
+  assert.deepEqual(JSON.parse(r.stdout).map(x => x.id), ['pausedp1']);
 });
 
 test('export then import into a fresh database keeps people.addon', T, async t => {

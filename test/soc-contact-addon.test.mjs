@@ -54,6 +54,19 @@ test('a trailing --addon with no value is a usage refusal (exit 2) on soc contac
   assert.match(r.stderr.toString(), /--addon/);
 });
 
+test('help names --addon on the contacts line', () => {
+  const line = socDummy().stdout.toString().split('\n').map(l => l.trim()).find(l => l.startsWith('contacts '));
+  assert.match(line, /\[--address <a>\] \[--addon <name>\] \[--limit <n>\]/);
+  assert.ok(!line.includes('no --addon filter'), 'the "no --addon filter" sentence is gone');
+});
+
+test('a trailing --addon with no value is a usage refusal (exit 2) on soc contacts, before any database', () => {
+  const r = socDummy('contacts', '--addon');
+  assert.equal(r.status, 2, `got ${r.status}:\n${r.stdout}${r.stderr}`);
+  assert.equal(r.stdout.toString(), '');
+  assert.match(r.stderr.toString(), /--addon/);
+});
+
 test('soc contract still lists exactly the eight commands and version 1', () => {
   const contract = JSON.parse(socDummy('contract').stdout.toString());
   assert.equal(contract.contract_version, 1);
@@ -218,6 +231,45 @@ test('every soc contacts row ends with addon: the registered name, null when una
   assert.equal(by['bare1@example.com'], null);
   assert.equal(by['reattr1@example.com'], 'importer-b');
   assert.equal(by['keep1@example.com'], 'importer-a');
+});
+
+test('soc contacts --addon keeps only that add-on\'s contact points; unattributed rows never match', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const r = await soc(['contacts', '--addon', 'importer-a', '--limit', '1000']);
+  assert.equal(r.code, 0, r.output);
+  const rows = JSON.parse(r.stdout);
+  const addrs = rows.map(x => x.address);
+  assert.ok(addrs.includes('new1@example.com') && addrs.includes('keep1@example.com'));
+  assert.ok(!addrs.includes('bare1@example.com') && !addrs.includes('reattr1@example.com'));
+  for (const x of rows) assert.equal(x.addon, 'importer-a');
+  assert.equal(Object.keys(rows[0]).at(-1), 'addon');
+});
+
+test('soc contacts --addon with an unregistered name is exit 3 naming how to register it, stdout empty', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const r = await soc(['contacts', '--addon', 'ghost']);
+  assert.equal(r.code, 3, r.output);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /add-on "ghost" is not registered: run soc addon --name "ghost" first/);
+});
+
+test('soc contacts --addon ANDs with --channel/--person and applies --limit after the filter', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  assert.equal((await soc(['contact', '--person', 'bob', '--channel', 'sms', '--address', '+100', '--addon', 'importer-b'])).code, 0);
+  assert.equal((await contact('and-email@example.com', '--addon', 'importer-b')).code, 0);
+  const ch = JSON.parse((await soc(['contacts', '--addon', 'importer-b', '--channel', 'sms'])).stdout);
+  assert.deepEqual(ch.map(x => x.address), ['+100']);
+  const pe = JSON.parse((await soc(['contacts', '--addon', 'importer-b', '--person', 'bob', '--channel', 'email'])).stdout);
+  assert.deepEqual(pe, []);
+  const one = JSON.parse((await soc(['contacts', '--addon', 'importer-b', '--limit', '1'])).stdout);
+  assert.equal(one.length, 1);
+  assert.equal(one[0].addon, 'importer-b');
+});
+
+test('soc contacts --addon filters normally for a paused add-on', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const rows = JSON.parse((await soc(['contacts', '--addon', 'paused-one'])).stdout);
+  assert.deepEqual(rows.map(x => x.address), ['paused1@example.com']);
 });
 
 test('export then import into a fresh database keeps contact_points.addon (restore arm, ids kept)', T, async t => {
