@@ -202,7 +202,7 @@ PROGRESS_COLUMNS = ('draft_count', 'awaiting_decision_count', 'sent_count')
 # follows the links the campaigns pane draws into it.
 PEOPLE_COLUMNS = [
     'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status', 'turn',
-    'interaction_count', 'first_seen', 'created_at',
+    'interaction_count', 'first_seen', 'researched_at', 'job_hunting_state', 'created_at',
 ]
 
 # --- probes ----------------------------------------------------------------

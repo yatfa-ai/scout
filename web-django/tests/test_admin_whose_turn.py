@@ -307,6 +307,8 @@ PEOPLE_COLUMNS = [
     'turn',
     'interaction_count',
     'first_seen',
+    'researched_at',
+    'job_hunting_state',
     'created_at',
 ]
 ACTION_CHECKBOX = 1
@@ -486,13 +488,16 @@ class WhoseTurnDeclarationTest(unittest.TestCase):
         # exists to answer, so it leads, the per-campaign narrowing sits right
         # after it (the two together are a campaign's reply worklist), and the
         # three descriptive filters stay beside them — the sidebar is how an
-        # operator reaches them.
+        # operator reaches them — and the two research filters close the list.
         self.assertEqual(
             [
                 entry['class'] if entry['kind'] == 'filter' else entry['name']
                 for entry in self.declared['filters']
             ],
-            ['WhoseTurnFilter', 'CampaignFilter', 'network', 'status', 'segment'],
+            [
+                'WhoseTurnFilter', 'CampaignFilter', 'network', 'status', 'segment',
+                'ResearchedFilter', 'JobHuntingFilter',
+            ],
         )
         spec = self.declared['filters'][0]
         self.assertTrue(spec['is_simple_list_filter'])

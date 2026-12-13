@@ -117,7 +117,8 @@ LIST_DISPLAY = {
     ],
     'People': [
         'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status',
-        'turn', 'interaction_count', 'first_seen', 'created_at',
+        'turn', 'interaction_count', 'first_seen', 'researched_at', 'job_hunting_state',
+        'created_at',
     ],
     'Leads': [
         'id', 'person', 'person_profile_link', 'stage', 'person_headline', 'pain_preview',
@@ -164,6 +165,9 @@ NEW_COLUMNS = {
         # latest message — an annotation like the count above it, so the header
         # sorts without a per-row query.
         'turn': 'last_direction',
+        # The person's research columns (`soc person` writes them): `job_hunting` is three-state,
+        # and the cell sorts by the column it reads.
+        'job_hunting_state': 'job_hunting',
     },
     'Leads': {
         'person_headline': 'person__headline',
