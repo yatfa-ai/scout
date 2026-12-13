@@ -540,8 +540,16 @@ a person re-attributes them; a run with no `--addon` (a research-flag-only refre
 stored name, and a research-flag-only run that does name an add-on attributes an existing person. Every
 row of `soc people` ends with an `addon` key (the registered name, or `null`); there is no `--addon`
 filter on `soc people` yet and `soc dossier` carries no person `addon`. The name is exported and restored
-with the people. `soc contact` does not take `--addon` yet; it is the next slice. This is storage only:
-`soc post` and `soc person` are not among the eight commands, so `contract_version` is untouched.
+with the people.
+
+`soc contact --addon <name>` works the same way for the contact points an importer files: a trailing
+flag is exit 2, an unregistered name is exit 3 with nothing written (an existing address included), a
+paused add-on is accepted, the name is stored in `contact_points.addon`, and the output is still
+`{id, inserted}`. The last add-on to name a contact point re-attributes it; a run with no `--addon` keeps
+the stored name. Every row of `soc contacts` ends with an `addon` key (the registered name, or `null`);
+there is no `--addon` filter on `soc contacts` or `soc bounced` yet. The name is exported and restored
+with the contact points. This is storage only: `soc post`, `soc person` and `soc contact` are not among
+the eight commands, so `contract_version` is untouched.
 
 ## Exit codes and streams
 

@@ -1677,7 +1677,7 @@ const commands = {
     out(result);
   },
 
-  // soc contact --person <id> --channel <c> --address <a> [--label l] [--status active|bounced|opted_out] [--reason r]
+  // soc contact --person <id> --channel <c> --address <a> [--label l] [--status active|bounced|opted_out] [--reason r] [--addon <name>]
   // soc contacts [--person <id>] [--channel c] [--status s] [--address a] [--limit n]
   //
   // CONTACT POINTS (`contact_points`, schema.sql): where a person can be reached. STORAGE ONLY --
@@ -1690,6 +1690,13 @@ const commands = {
   // naming both ids, and so is an unknown person. Usage problems (a missing flag, a bad channel
   // token or status, --reason without --status) are exit 2 before any query. It prints
   // {id, inserted}, like `soc inbound`.
+  //
+  // ADD-ON ATTRIBUTION (`contact_points.addon`, schema.sql): `--addon <name>` names the registered
+  // add-on (an importer) that filed the contact point, as `soc person --addon` does. A trailing
+  // --addon is exit 2 before any query; an unregistered name is exit 3 inside the transaction before
+  // any write (an existing address included); a paused add-on is still accepted. An insert stores the
+  // name; on an existing row `addon = coalesce($n, addon)`: the last-named add-on re-attributes and a
+  // run with no --addon keeps the stored name. Output stays {id, inserted}.
   async contact() {
     const person = need(flag('person'), '--person <id>');
     const channel = need(flag('channel'), '--channel <c>');
@@ -1702,6 +1709,7 @@ const commands = {
     const label = rest.includes('--label') ? need(flag('label'), '--label <text>') : null;
     const status = rest.includes('--status') ? need(flag('status'), '--status ' + CONTACT_STATUSES.join('|')) : null;
     const reason = rest.includes('--reason') ? need(flag('reason'), '--reason <text>') : null;
+    const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
     if (status !== null && !CONTACT_STATUSES.includes(status)) {
       console.error(`--status "${status}": expected ${CONTACT_STATUSES.join(', ')}`);
       process.exit(2);
@@ -1718,13 +1726,18 @@ const commands = {
         console.error(`no such person ${person}`);
         process.exit(3);
       }
+      if (addon !== null && !(await c.query(`select 1 from addons where name = $1`, [addon])).rows.length) {
+        await c.query('rollback');
+        console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
+        process.exit(3);
+      }
       // The unique index is the arbiter: the row is inserted or the existing one for this
       // (channel, lower(address)) is locked and read, so two concurrent calls cannot both pass.
       const ins = await c.query(
-        `insert into contact_points (person, channel, address, label, status, status_reason)
-         values ($1,$2,$3,$4,coalesce($5::text,'active'),$6)
+        `insert into contact_points (person, channel, address, label, status, status_reason, addon)
+         values ($1,$2,$3,$4,coalesce($5::text,'active'),$6,$7)
          on conflict (channel, lower(address)) do nothing returning id`,
-        [person, channel, address, label, status, reason]);
+        [person, channel, address, label, status, reason, addon]);
       let id;
       let inserted = ins.rows.length === 1;
       if (inserted) id = ins.rows[0].id;
@@ -1740,9 +1753,9 @@ const commands = {
         id = cur.id;
         await c.query(
           `update contact_points set label = coalesce($2::text, label), status = coalesce($3::text, status),
-                  status_reason = coalesce($4::text, status_reason)
+                  status_reason = coalesce($4::text, status_reason), addon = coalesce($5::text, addon)
             where id = $1`,
-          [id, label, status, reason]);
+          [id, label, status, reason, addon]);
       }
       await c.query('commit');
       out({ id: Number(id), inserted });
@@ -1756,7 +1769,9 @@ const commands = {
 
   // soc contacts [--person <id>] [--channel c] [--status s] [--address a] [--limit n]
   // Read-only JSON array ordered by person, channel, id. --address is a case-insensitive exact
-  // match. --limit defaults to 100, at most 1000; anything else is exit 2.
+  // match. --limit defaults to 100, at most 1000; anything else is exit 2. The LAST key of every row
+  // is `addon`: the add-on `soc contact --addon` attributed the contact point to, or null (no
+  // --addon, or stored before attribution). There is no --addon filter yet.
   async contacts() {
     const where = [];
     const params = [];
@@ -1775,7 +1790,7 @@ const commands = {
     }
     params.push(limit);
     const rows = await q(
-      `select id, person, channel, address, label, status, status_reason, created_at from contact_points
+      `select id, person, channel, address, label, status, status_reason, created_at, addon from contact_points
         ${where.length ? 'where ' + where.join(' and ') : ''} order by person, channel, id limit $${params.length}`, params);
     out(rows.map(r => ({ ...r, id: Number(r.id) })));
   },
@@ -1932,8 +1947,8 @@ const commands = {
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--addon <name>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at, addon (the registered add-on that filed the post, null when none); --since is inclusive and drops undated rows; --addon keeps only the posts that add-on attributed (an unregistered name is exit 3); --limit defaults to 50, max 500 (exit 2 otherwise)
   dossier <person-id> [--posts <n>]   read-only, writes nothing: one JSON object with everything stored about a person (storage readout only: nothing reads it to approve or send; not part of the add-on contract): person (the whole people row, nulls stay null), posts {count, last_published_at (over every kind, comments and reposts included), last_collected_at, recent (the newest --posts, default 10, 1..100, in the posts order, each with the posts keys (addon included, null when none) plus touches: our interactions whose post_url equals the post's url exactly, as {id, ts, direction, kind, draft_id} ordered by ts text then id)}, interactions {out_count, in_count, last_out_ts (max by text)}; an unknown person is exit 3, a missing or extra id or a bad --posts is exit 2
-  contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>]   store where a person can be reached (storage only: nothing reads it to approve or send); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or a bad status is exit 2
-  contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id (--address: case-insensitive exact match; --limit 1..1000, default 100)
+  contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>] [--addon <name>]   store where a person can be reached (storage only: nothing reads it to approve or send); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; --addon <name> (optional) attributes the contact point to a registered add-on, as on person (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract); the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or a bad status is exit 2
+  contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id: id, person, channel, address, label, status, status_reason, created_at, addon (the add-on that attributed the contact point, null when none; always the last key) (--address: case-insensitive exact match; --limit 1..1000, default 100; no --addon filter)
   suppressed [--channel <c>]   read-only plain text, not JSON: the bounced and opted_out contact addresses of a channel (default email), lowercase, sorted, one per line, nothing when there are none -- the file for \`scout_mail send --suppress-file\`; an address that file's reader would misread (whitespace, a control character, a leading #) is exit 3 naming the contact point ids, with nothing printed; a bad --channel is exit 2
   bounced --file <path|-> [--channel <c>] [--reason <text>]   the way back from \`scout_mail sync --suppress-out\`: read that file (one address per line, blank and # lines skipped, lowercased) and set every matching \`active\` contact point of the channel (default email) to bounced with the reason (default "permanent bounce recorded by scout_mail sync"); a bounced one is left as it is, an opted_out one is never overwritten, an address with no contact point is listed and nothing is created; prints JSON {channel, count, updated, already, opted_out, unknown}, exit 0 whenever the file was readable, one transaction, a re-run answers updated 0; a missing --file, a bad --channel, an unreadable file or an address with whitespace or a control character is exit 2 before any query
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);

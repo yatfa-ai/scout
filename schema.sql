@@ -443,3 +443,10 @@ CREATE TABLE IF NOT EXISTS contact_points (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS contact_points_channel_address_uniq ON contact_points(channel, lower(address));
 CREATE INDEX IF NOT EXISTS contact_points_person_idx ON contact_points(person);
+
+-- Who filed the contact point: the add-on (an importer) that named itself with
+-- `soc contact --addon <name>`. NULL = no --addon given, or stored before attribution existed. Same
+-- rules as `people.addon`: a CLAIM, not an authenticated identity; the REFERENCES makes a typo
+-- impossible to store (the refusal lives in bin/soc.mjs#commands.contact). A run naming another
+-- registered add-on re-attributes; a run naming none keeps the stored name.
+ALTER TABLE contact_points ADD COLUMN IF NOT EXISTS addon text REFERENCES addons(name);
