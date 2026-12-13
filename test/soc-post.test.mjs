@@ -343,13 +343,13 @@ test('an unknown person is exit 3 and writes nothing', T, async t => {
   assert.equal(await postRow('https://x.example/p/ghost'), undefined);
 });
 
-test('soc posts is a read-only array with the ten documented keys, in the documented order', T, async t => {
+test('soc posts is a read-only array with the eleven documented keys, in the documented order', T, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
   const r = await soc(['posts', '--person', 'ann', '--limit', '1']);
   assert.equal(r.code, 0, r.output);
   const rows = JSON.parse(r.stdout);
   assert.equal(rows.length, 1);
-  assert.deepEqual(Object.keys(rows[0]), ['id', 'person', 'url', 'kind', 'text', 'published_at', 'reactions', 'comments', 'parent_url', 'collected_at']);
+  assert.deepEqual(Object.keys(rows[0]), ['id', 'person', 'url', 'kind', 'text', 'published_at', 'reactions', 'comments', 'parent_url', 'collected_at', 'addon']);
 });
 
 // Own person ids so the ordering and --since rows are the only posts these assertions see.

@@ -192,18 +192,35 @@ test('a paused add-on is still accepted', T, async t => {
   assert.equal(await addonOf('https://x.example/a/paused'), 'paused-one');
 });
 
-test('soc posts --addon returns only that add-on\'s rows with unchanged keys; an unknown name is exit 3', T, async t => {
+test('soc posts --addon returns only that add-on\'s rows, each ending in an addon key naming it; an unknown name is exit 3', T, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
   const r = await soc(['posts', '--addon', 'importer-b', '--limit', '500']);
   assert.equal(r.code, 0, r.output);
   const rows = JSON.parse(r.stdout);
   assert.deepEqual(rows.map(x => x.url), ['https://x.example/a/reattr']);
-  assert.deepEqual(Object.keys(rows[0]), ['id', 'person', 'url', 'kind', 'text', 'published_at', 'reactions', 'comments', 'parent_url', 'collected_at']);
+  assert.deepEqual(Object.keys(rows[0]), ['id', 'person', 'url', 'kind', 'text', 'published_at', 'reactions', 'comments', 'parent_url', 'collected_at', 'addon']);
+  assert.deepEqual(rows.map(x => x.addon), ['importer-b']);
   const all = JSON.parse((await soc(['posts', '--limit', '500'])).stdout);
   assert.ok(all.length > rows.length, 'without --addon every post is listed');
   const ghost = await soc(['posts', '--addon', 'ghost']);
   assert.equal(ghost.code, 3, ghost.output);
   assert.match(ghost.stderr, /add-on "ghost" is not registered/);
+});
+
+test('soc posts and soc dossier read the addon key per row: the registered name, null when unattributed, never an empty string', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const addonByUrl = rows => Object.fromEntries(rows.map(x => [x.url, x.addon]));
+  const posts = addonByUrl(JSON.parse((await soc(['posts', '--person', 'ann', '--limit', '500'])).stdout));
+  const dossier = JSON.parse((await soc(['dossier', 'ann', '--posts', '100'])).stdout);
+  const recent = addonByUrl(dossier.posts.recent);
+  for (const view of [posts, recent]) {
+    assert.equal(view['https://x.example/a/1'], 'importer-a', 'filed with --addon importer-a');
+    assert.equal(view['https://x.example/a/none'], null, 'a bare post is null, not omitted');
+    assert.equal(view['https://x.example/a/reattr'], 'importer-b', 're-attributed by another registered add-on');
+    assert.equal(view['https://x.example/a/keep'], 'importer-a', 'a bare re-file keeps the stored name');
+    assert.ok(Object.values(view).every(v => v === null || (typeof v === 'string' && v !== '')), 'never an empty string');
+  }
+  assert.deepEqual(Object.keys(dossier.posts.recent[0]).slice(-2), ['addon', 'touches'], 'addon sits before touches, touches stays last');
 });
 
 test('export then import into a fresh database keeps posts.addon', T, async t => {
