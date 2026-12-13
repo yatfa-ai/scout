@@ -119,7 +119,7 @@ LIST_DISPLAY = {
     'People': [
         'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status',
         'turn', 'interaction_count', 'first_seen', 'researched_at', 'job_hunting_state',
-        'created_at',
+        'created_at', 'addon_name',
     ],
     'Leads': [
         'id', 'person', 'person_profile_link', 'stage', 'person_headline', 'pain_preview',
@@ -169,6 +169,8 @@ NEW_COLUMNS = {
         # The person's research columns (`soc person` writes them): `job_hunting` is three-state,
         # and the cell sorts by the column it reads.
         'job_hunting_state': 'job_hunting',
+        # Who filed the person: the row's own add-on column, sorted by what it reads.
+        'addon_name': 'addon',
     },
     'Leads': {
         'person_headline': 'person__headline',

@@ -21,7 +21,7 @@ Two halves, the convention of the sibling modules:
 
   1. metadata, no database — a census of every foreign key on the eleven models,
      with the set pinned *whole*: a future `inspectdb` re-run that re-introduces
-     a `DO_NOTHING` key, or drops one of these fourteen, fails here. ⚠️
+     a `DO_NOTHING` key, or drops one of these sixteen, fails here. ⚠️
      `Leads.person` is a `OneToOneField`, so a census filtering with
      `type(field) is models.ForeignKey` would silently miss it — and it is one
      of the four keys whose column is `NOT NULL` (`person text NOT NULL REFERENCES
@@ -80,19 +80,19 @@ OPERATOR = 'delete-tests-operator'
 # Every foreign key in `social/models.py`, with the target it points at and the
 # declared field class. Pinned as a whole mapping rather than by membership:
 # an added key must be considered here, and a dropped one is a regression too.
-# This is the models' set, not `schema.sql`'s. Of the three `REFERENCES addons
-# (name)` clauses the schema added with the registry, two are modelled: the
-# attribution columns `Interactions.addon` and `Drafts.fail_addon`, nullable
-# and `PROTECT`ed like the rest, so an add-on a report or a failed attempt
-# still names cannot be deleted through a model either. The third,
-# `ledger.addon`, stays unmodelled by the decision of the slice that added the
-# model, and belongs in this census only once it is modelled. (The rendered
-# half below exercises the two new keys through this census alone: the only
+# This is the models' set, not `schema.sql`'s. Every `REFERENCES addons(name)`
+# attribution column is modelled but `ledger.addon`: `Interactions.addon`,
+# `Drafts.fail_addon`, `Posts.addon`, `People.addon` and `ContactPoints.addon`,
+# nullable and `PROTECT`ed like the rest, so an add-on a report, a failed
+# attempt, a post, a person or a contact point still names cannot be deleted
+# through a model either. `ledger.addon` stays unmodelled by an earlier
+# decision, and belongs in this census only once it is modelled. (The rendered
+# half below exercises the add-on keys through this census alone: the only
 # row they protect is an add-on, and `AddonsAdmin` is view-only, so its delete
 # is refused before `PROTECT` is ever consulted.)
 # `Leads.person` is the `OneToOneField` (schema.sql carries the unique index
 # `leads_person_uniq` over `leads(person)`), and with `Templates.campaign` one of
-# the four `NOT NULL` columns of the fourteen (with `ContactPoints.person` and
+# the four `NOT NULL` columns of the sixteen (with `ContactPoints.person` and
 # `Posts.person`).
 FOREIGN_KEYS = {
     'Drafts.target_person': {'target': 'People', 'class': 'ForeignKey', 'null': True},
@@ -130,6 +130,12 @@ FOREIGN_KEYS = {
     # Deleting an add-on that filed a post is refused by the database, so
     # `PROTECT` makes the admin say so too.
     'Posts.addon': {'target': 'Addons', 'class': 'ForeignKey', 'null': True},
+    # `people.addon text REFERENCES addons(name)` and `contact_points.addon text
+    # REFERENCES addons(name)`, nullable: who filed the person / the contact point.
+    # Deleting an add-on that filed one is refused by the database, so `PROTECT`
+    # makes the admin say so too.
+    'People.addon': {'target': 'Addons', 'class': 'ForeignKey', 'null': True},
+    'ContactPoints.addon': {'target': 'Addons', 'class': 'ForeignKey', 'null': True},
 }
 
 # --- fixture ---------------------------------------------------------------
@@ -446,6 +452,8 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
                 'ContactPoints.person': 'person',
                 'Posts.person': 'person',
                 'Posts.addon': 'addon',
+                'People.addon': 'addon',
+                'ContactPoints.addon': 'addon',
             },
         )
 

@@ -127,6 +127,14 @@ LEAD_STAGE_CHOICES = [
 
 
 class People(models.Model):
+    """A person we track: the row `soc person` upserts and the admin edits.
+
+    Besides the form-editable columns, `addon` says which add-on filed the person (`soc person
+    --addon <name>`) and the six research columns say what we learned about them; all seven are
+    written by `soc person` and only READ in the admin (`editable=False`, kept out of the change
+    form's UPDATE by `PeopleAdmin.save_model`).
+    """
+
     id = models.TextField(primary_key=True)
     name = models.TextField(verbose_name='name')
     network = models.TextField(choices=NETWORK_CHOICES, verbose_name='network')
@@ -160,6 +168,19 @@ class People(models.Model):
     )
     researched_at = models.DateTimeField(
         blank=True, null=True, editable=False, verbose_name='researched'
+    )
+    # Who filed the person (`soc person --addon <name>`): a claim the add-on states about
+    # itself, last writer wins, NULL when none was named. `editable=False` as on `Posts.addon`:
+    # a record, read in the changelist and on the change page, on no form; `PROTECT` likewise.
+    # `PeopleAdmin.save_model` keeps it out of the change form's UPDATE (`PERSON_RESEARCH_FIELDS`).
+    addon = models.ForeignKey(
+        'Addons',
+        models.PROTECT,
+        db_column='addon',
+        blank=True,
+        null=True,
+        editable=False,
+        verbose_name='add-on',
     )
     created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
 
@@ -306,6 +327,10 @@ class ContactPoints(models.Model):
     uniqueness is an expression index and is deliberately not declared on the
     model: no form here ever writes a row, and `managed = False` keeps Django
     out of the DDL either way.
+
+    `addon` is who filed the contact point (`soc contact --addon <name>`), as on
+    `Posts.addon`: a claim the add-on states about itself, NULL when none was named,
+    `editable=False` and `PROTECT`.
     """
 
     id = models.BigAutoField(primary_key=True)
@@ -319,6 +344,17 @@ class ContactPoints(models.Model):
         choices=CONTACT_POINT_STATUS_CHOICES, default='active', verbose_name='status'
     )
     status_reason = models.TextField(blank=True, null=True, verbose_name='status reason')
+    # Who filed the contact point (`soc contact --addon <name>`), as `Posts.addon`: NULL when
+    # none was named, a record read in the changelist and on no form, `PROTECT` likewise.
+    addon = models.ForeignKey(
+        'Addons',
+        models.PROTECT,
+        db_column='addon',
+        blank=True,
+        null=True,
+        editable=False,
+        verbose_name='add-on',
+    )
     created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
 
     class Meta:

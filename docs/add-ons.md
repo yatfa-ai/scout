@@ -572,7 +572,10 @@ the stored name. Every row of `soc contacts` ends with an `addon` key (the regis
 and `soc contacts --addon <name>` keeps only that add-on's contact points on the same terms as `soc
 people --addon` (ANDed with `--person`/`--channel`/`--status`/`--address` before `--limit`); there is no
 `--addon` filter on `soc bounced` yet. The name is exported and restored
-with the contact points. This is storage only: `soc post`, `soc person` and `soc contact` are not among
+with the contact points. In the Django admin both attributions are read-only: the people and contact
+points changelists end with an add-on column (empty when none was named) and an add-on filter, the
+person change page shows the add-on beside its history, and the person form's save never rewrites it.
+This is storage only: `soc post`, `soc person` and `soc contact` are not among
 the eight commands, so `contract_version` is untouched.
 
 ## Finding replies to answer
