@@ -20,7 +20,10 @@ from datetime import datetime, timezone
 
 from .imap import FetchError, load_imap_config
 from .message import MessageError, build_message
-from .quota import DEFAULT_WINDOW_SECONDS, format_sent_at, gap_wait, remaining, sent_in_window, undated
+from .quota import (
+    DEFAULT_WINDOW_SECONDS, earliest_sent_at, format_sent_at, gap_wait, ramp_day, ramped_quota, remaining,
+    sent_in_window, undated,
+)
 from .render import render
 from .sendpass import run_send_pass
 from .sent import _same_mailbox, append_sent
@@ -33,7 +36,7 @@ USAGE = (
     '  attachment bodies elided. It opens no network connection and sends nothing.\n'
     '       python3 -m scout_mail send <batch.json|-> [--send] [--limit N]\n'
     '                  [--min-gap-seconds S] [--suppress-file PATH]... [--sent-out PATH] [--append-sent]\n'
-    '                  [--quota N [--quota-window-seconds S]] [--gap-across-passes]\n'
+    '                  [--quota N [--quota-window-seconds S] [--ramp-days D]] [--gap-across-passes]\n'
     '  --suppress-file may be repeated: the suppressed set is the union of all the files (one address\n'
     '  per line, # comments and blank lines skipped, case-insensitive). A file that is missing or\n'
     '  unreadable exits 3 before any connection, naming it.\n'
@@ -48,7 +51,12 @@ USAGE = (
     '  --quota-window-seconds S (positive, default 86400), counted from the sent_at of the --sent-out\n'
     '  records, so it needs --sent-out (else exit 2). The pass sends at most min(--limit, N minus the\n'
     '  sends in the window); a dry run applies it too and only reads the file. The items it holds back\n'
-    '  are "deferred" and their detail names the quota. If --sent-out holds an entry without a\n'
+    '  are "deferred" and their detail names the quota.\n'
+    '  --ramp-days D (a whole number, 1 or more; needs --quota, else exit 2) warms a new mailbox up: the\n'
+    '  quota in force is ceil(N * min(day, D) / D), day being 1 + the whole 24-hour steps since the OLDEST\n'
+    '  sent_at in --sent-out (no record is day 1), so 30 over 5 days allows 6, 12, 18, 24, 30. N stays the\n'
+    '  ceiling. The step is a fixed 24 hours, independent of --quota-window-seconds, and moving the\n'
+    '  --sent-out file aside restarts the ramp. A dry run applies it too. If --sent-out holds an entry without a\n'
     '  parseable sent_at (an old file) the pass exits 3 before any connection: move that file aside,\n'
     '  or add a "sent_at" by hand.\n'
     '  --gap-across-passes makes --min-gap-seconds hold across passes too: before the first real send the\n'
@@ -96,7 +104,7 @@ USAGE = (
 def _parse_send_args(args):
     """Return (options, None) or (None, error text). Values must be non-negative numbers."""
     options = {'source': None, 'send': False, 'limit': None, 'min_gap_seconds': 0, 'suppress_files': [], 'sent_out': None,
-               'append_sent': False, 'quota': None, 'quota_window_seconds': None, 'gap_across_passes': False}
+               'append_sent': False, 'quota': None, 'quota_window_seconds': None, 'ramp_days': None, 'gap_across_passes': False}
     position = 0
     while position < len(args):
         arg = args[position]
@@ -106,7 +114,7 @@ def _parse_send_args(args):
             options['append_sent'] = True
         elif arg == '--gap-across-passes':
             options['gap_across_passes'] = True
-        elif arg in ('--limit', '--min-gap-seconds', '--suppress-file', '--sent-out', '--quota', '--quota-window-seconds'):
+        elif arg in ('--limit', '--min-gap-seconds', '--suppress-file', '--sent-out', '--quota', '--quota-window-seconds', '--ramp-days'):
             position += 1
             if position >= len(args):
                 return None, '%s needs a value' % arg
@@ -119,6 +127,10 @@ def _parse_send_args(args):
                 if not value.isascii() or not value.isdigit():
                     return None, '--quota needs a whole number, 0 or more'
                 options['quota'] = int(value)
+            elif arg == '--ramp-days':
+                if not value.isascii() or not value.isdigit() or int(value) < 1:
+                    return None, '--ramp-days needs a whole number, 1 or more'
+                options['ramp_days'] = int(value)
             elif arg == '--quota-window-seconds':
                 try:
                     number = float(value)
@@ -146,6 +158,8 @@ def _parse_send_args(args):
         return None, 'the batch file (or "-") is required'
     if options['quota_window_seconds'] is not None and options['quota'] is None:
         return None, '--quota-window-seconds needs --quota'
+    if options['ramp_days'] is not None and options['quota'] is None:
+        return None, '--ramp-days needs --quota (the ramp lowers the quota)'
     if options['gap_across_passes']:
         if options['sent_out'] is None:
             return None, '--gap-across-passes needs --sent-out (the gap is measured from its records)'
@@ -431,11 +445,20 @@ def _quota_limit(options, entries, now):
     quota, window = options['quota'], options['quota_window_seconds']
     _require_dated(options, entries, '--quota', 'the sends in the window cannot be counted')
     sent = sent_in_window(entries, now, window)
-    balance = remaining(quota, sent)
+    ramp = options['ramp_days']
+    in_force = quota
+    if ramp is not None:
+        earliest = earliest_sent_at(entries)
+        in_force = ramped_quota(quota, ramp, now, earliest)
+    balance = remaining(in_force, sent)
     limit = options['limit']
     if limit is not None and limit <= balance:
         return limit, None
-    detail = 'over the quota of %d per %s seconds (%d already sent in that window)' % (quota, window, sent)
+    if ramp is None:
+        detail = 'over the quota of %d per %s seconds (%d already sent in that window)' % (quota, window, sent)
+    else:
+        detail = 'over the ramped quota of %d (day %d of %d, ceiling %d) per %s seconds (%d already sent in that window)' % (
+            in_force, min(ramp_day(now, earliest), ramp), ramp, quota, window, sent)
     return balance, detail
 
 

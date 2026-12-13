@@ -216,6 +216,20 @@ records by hand. `scout_mail.quota` (`sent_in_window`, `remaining`, `undated`) i
 The quota is read once at the start of the pass and `--sent-out` has one writer at a time, so two
 overlapping passes can overshoot it (and, with `--gap-across-passes` below, both read the file before either has sent, so they do not wait for each other).
 
+**Warming a new mailbox up.** `--quota N` allows all N from the first pass. `send --quota N --ramp-days D`
+lets the quota rise in 24-hour steps instead: the quota in force is `ceil(N * min(day, D) / D)`, where
+`day` is 1 plus the whole 24-hour steps since the OLDEST `sent_at` in `--sent-out` (no record is day 1; a
+record stamped in the future, a clock that stepped back, is also day 1). 30 over 5 days allows 6, 12, 18,
+24 and 30 on days 1 to 5 and 30 afterwards; 10 over 3 days is 4, 7, 10 (rounded up). `D` is a whole number,
+1 or more, and needs `--quota` (else exit 2). `N` stays the ceiling and the ramp only lowers it, as
+`campaigns.ramp_days` does in the ledger; the sends in the `--quota-window-seconds` window are counted
+against the quota in force. The step is a fixed 24 hours, independent of the window and of any timezone. A
+deferred item says so: `over the ramped quota of 6 (day 1 of 5, ceiling 30) per 86400 seconds (6 already
+sent in that window)`. A dry run applies the same ramp and writes nothing, and an undated record still
+exits 3. Without `--ramp-days` nothing changes. The ramp clock is the oldest record in `--sent-out` (there is
+no separate state file), so moving that file aside restarts the ramp. `scout_mail.quota`
+(`earliest_sent_at`, `ramp_day`, `ramped_quota`) is the pure arithmetic.
+
 **A minimum gap across passes.** `--min-gap-seconds` spaces sends inside one pass only, so two scheduled
 passes can send back to back. `send --gap-across-passes` makes the gap hold across passes as well, from the
 same `--sent-out` records:
@@ -240,7 +254,7 @@ before its first send, so existing schedules do not start sleeping. `scout_mail.
 `run_send_pass(..., on_delivered=callback)` is the hook under it; see "Sent copy".
 
 Not here: reading addresses from the ledger, recording replies or a ledger copy of sends in a database
-(a later slice), making the gap across passes automatic (it is opt-in: `--gap-across-passes`), and ramp and working-hours rules.
+(a later slice), making the gap across passes automatic (it is opt-in: `--gap-across-passes`), and working-hours rules.
 
 ## Templates
 
@@ -407,7 +421,7 @@ file, and deleting it restarts from UID 0 (there is no automatic reset). `--curs
 combined with `--after-uid` or `--uidvalidity` (exit 2). One mailbox per file, one writer at a time (no locking).
 
 Not here: persisting messages, threads or suppressions in the ledger,
-un-suppressing an address, appending a Sent copy, ramp and working-hours rules, and any admin action.
+un-suppressing an address, appending a Sent copy, working-hours rules, and any admin action.
 
 ## Tests
 

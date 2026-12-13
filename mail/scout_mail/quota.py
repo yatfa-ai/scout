@@ -4,7 +4,8 @@ Slice 14 of the email channel. `send --sent-out FILE` records each real send as
 `{"thread", "message_id", "to", "sent_at"}`, `sent_at` being UTC as `YYYY-MM-DDTHH:MM:SSZ`. This module
 reads such a list and says how many sends fall in a trailing window and how many a quota still allows
 (`sent_in_window`, `remaining`), and how long a minimum gap since the newest send still has to run
-(`latest_sent_at`, `gap_wait`; slice 15, `send --gap-across-passes`).
+(`latest_sent_at`, `gap_wait`; slice 15, `send --gap-across-passes`), and how far a new mailbox's quota has
+been warmed up (`earliest_sent_at`, `ramp_day`, `ramped_quota`; slice 19, `send --ramp-days`).
 It reads no file, no clock (the caller passes `now`) and no database, and it raises on nothing:
 an entry that is not an object, or has no `sent_at` of exactly that form, is simply not counted by
 `sent_in_window` and is reported by `undated` so the caller can refuse to guess (the CLI does).
@@ -17,6 +18,7 @@ SENT_AT_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
 _SENT_AT = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z')
 
 DEFAULT_WINDOW_SECONDS = 86400
+RAMP_STEP_SECONDS = 86400  # a ramp day is always 24 hours, whatever the quota window is
 
 
 def format_sent_at(moment):
@@ -87,6 +89,36 @@ def gap_wait(entries, now, min_gap_seconds):
         return 0
     elapsed = _utc(now).timestamp() - newest.timestamp()
     return min(min_gap_seconds, max(0, min_gap_seconds - elapsed))
+
+
+def earliest_sent_at(entries):
+    """The oldest parseable `sent_at` among `entries` as a UTC datetime, or None when there is none.
+
+    Entries without a parseable `sent_at` are ignored here (see `undated`).
+    """
+    moments = [moment for moment in map(_sent_at_of, entries) if moment is not None]
+    return min(moments) if moments else None
+
+
+def ramp_day(now, earliest):
+    """The ramp day at `now`: 1 + whole 24-hour steps since `earliest`, never below 1.
+
+    No `earliest` (nothing sent yet), or one stamped after `now` (a clock that stepped back), is day 1.
+    """
+    if earliest is None:
+        return 1
+    elapsed = _utc(now).timestamp() - earliest.timestamp()
+    return 1 + max(0, int(elapsed // RAMP_STEP_SECONDS))
+
+
+def ramped_quota(quota, ramp_days, now, earliest):
+    """The quota in force while warming up: `ceil(quota * min(day, ramp_days) / ramp_days)`.
+
+    `day` is `ramp_day(now, earliest)`. Integer arithmetic throughout; `quota` is the ceiling and the
+    ramp only lowers it, so 0 stays 0 and the result never exceeds `quota`.
+    """
+    day = min(ramp_day(now, earliest), ramp_days)
+    return -(-quota * day // ramp_days)
 
 
 def remaining(quota, in_window):
