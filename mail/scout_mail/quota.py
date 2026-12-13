@@ -2,7 +2,9 @@
 
 Slice 14 of the email channel. `send --sent-out FILE` records each real send as
 `{"thread", "message_id", "to", "sent_at"}`, `sent_at` being UTC as `YYYY-MM-DDTHH:MM:SSZ`. This module
-reads such a list and says how many sends fall in a trailing window and how many a quota still allows.
+reads such a list and says how many sends fall in a trailing window and how many a quota still allows
+(`sent_in_window`, `remaining`), and how long a minimum gap since the newest send still has to run
+(`latest_sent_at`, `gap_wait`; slice 15, `send --gap-across-passes`).
 It reads no file, no clock (the caller passes `now`) and no database, and it raises on nothing:
 an entry that is not an object, or has no `sent_at` of exactly that form, is simply not counted by
 `sent_in_window` and is reported by `undated` so the caller can refuse to guess (the CLI does).
@@ -62,6 +64,29 @@ def sent_in_window(entries, now, window_seconds):
         if moment is not None and moment.timestamp() > edge:
             count += 1
     return count
+
+
+def latest_sent_at(entries):
+    """The newest parseable `sent_at` among `entries` as a UTC datetime, or None when there is none.
+
+    Entries without a parseable `sent_at` are ignored here (see `undated`).
+    """
+    moments = [moment for moment in map(_sent_at_of, entries) if moment is not None]
+    return max(moments) if moments else None
+
+
+def gap_wait(entries, now, min_gap_seconds):
+    """Seconds still to wait before the next send so that `min_gap_seconds` have passed since the newest send.
+
+    That is `max(0, min_gap_seconds - (now - newest sent_at))`, never more than `min_gap_seconds`: an
+    entry stamped after `now` (a clock that stepped back) waits the full gap, not the gap plus the
+    skew. No entry with a parseable `sent_at` means nothing to wait for: 0.
+    """
+    newest = latest_sent_at(entries)
+    if newest is None:
+        return 0
+    elapsed = _utc(now).timestamp() - newest.timestamp()
+    return min(min_gap_seconds, max(0, min_gap_seconds - elapsed))
 
 
 def remaining(quota, in_window):

@@ -12,7 +12,7 @@ from unittest import mock
 
 from scout_mail import append_sent, build_message, ConfigError, DeliveryError, SmtpConfig, SuppressedRecipient, parse_sent, run_send_pass
 from scout_mail.__main__ import main
-from scout_mail.quota import format_sent_at, parse_sent_at, remaining, sent_in_window, undated
+from scout_mail.quota import format_sent_at, gap_wait, latest_sent_at, parse_sent_at, remaining, sent_in_window, undated
 
 from .fake_imap import FakeImapServer
 from .fake_smtp import FakeSmtpServer
@@ -193,6 +193,75 @@ class SendPassTest(unittest.TestCase):
         run_send_pass([item(1), item(2)], object(), send=True, deliver_fn=lambda *a, **k: {}, sleep=sleeps.append)
         run_send_pass([item(1)], object(), send=True, min_gap_seconds=5, deliver_fn=lambda *a, **k: {}, sleep=sleeps.append)
         self.assertEqual(sleeps, [])
+
+    def test_initial_wait_seconds_sleeps_exactly_once_before_the_first_delivery(self):
+        events = []
+        run_send_pass(
+            [item(1), item(2), item(3)],
+            object(),
+            send=True,
+            initial_wait_seconds=40,
+            deliver_fn=lambda *a, **k: events.append('deliver') or {},
+            sleep=lambda seconds: events.append('sleep %s' % seconds),
+        )
+        self.assertEqual(events, ['sleep 40', 'deliver', 'deliver', 'deliver'])
+
+    def test_initial_wait_comes_before_the_first_delivery_and_adds_to_no_in_pass_gap(self):
+        events = []
+        run_send_pass(
+            [item(1), item(2)],
+            object(),
+            send=True,
+            min_gap_seconds=7,
+            initial_wait_seconds=40,
+            deliver_fn=lambda *a, **k: events.append('deliver') or {},
+            sleep=lambda seconds: events.append('sleep %s' % seconds),
+        )
+        self.assertEqual(events, ['sleep 40', 'deliver', 'sleep 7', 'deliver'])
+
+    def test_initial_wait_is_not_slept_in_a_dry_run(self):
+        sleeps = []
+        results = run_send_pass([item(1), item(2)], initial_wait_seconds=40, sleep=sleeps.append)
+        self.assertEqual((sleeps, statuses(results)), ([], ['dry_run', 'dry_run']))
+
+    def test_initial_wait_is_not_slept_when_every_item_is_refused_or_deferred(self):
+        sleeps = []
+        delivered = mock.Mock(return_value={})
+        run_send_pass(
+            [item(1, approved=False), item(2, approved=False)],
+            object(), send=True, initial_wait_seconds=40, deliver_fn=delivered, sleep=sleeps.append,
+        )
+        results = run_send_pass(
+            [item(1), item(2)], object(), send=True, limit=0, initial_wait_seconds=40,
+            deliver_fn=delivered, sleep=sleeps.append,
+        )
+        self.assertEqual((sleeps, delivered.call_count, statuses(results)), ([], 0, ['deferred', 'deferred']))
+
+    def test_a_first_item_refused_as_suppressed_by_deliver_then_sent_ones_wait_once(self):
+        events = []
+
+        def deliver_fn(message, config, suppressed=()):
+            events.append('deliver')
+            if events.count('deliver') == 1:
+                raise SuppressedRecipient('suppressed: r1@example.net')
+            return {}
+
+        results = run_send_pass(
+            [item(1), item(2), item(3)], object(), send=True, min_gap_seconds=5, initial_wait_seconds=40,
+            deliver_fn=deliver_fn, sleep=lambda seconds: events.append('sleep %s' % seconds),
+        )
+        self.assertEqual(statuses(results), ['refused', 'sent', 'sent'])
+        self.assertEqual(events, ['sleep 40', 'deliver', 'deliver', 'sleep 5', 'deliver'])
+
+    def test_a_zero_initial_wait_sleeps_nothing(self):
+        sleeps = []
+        run_send_pass([item(1)], object(), send=True, initial_wait_seconds=0, deliver_fn=lambda *a, **k: {}, sleep=sleeps.append)
+        self.assertEqual(sleeps, [])
+
+    def test_a_bad_initial_wait_raises_value_error(self):
+        for value in (-1, True, '5', None, float('nan')):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                run_send_pass([item(1)], initial_wait_seconds=value)
 
     def test_a_deferred_or_refused_item_does_not_cost_a_gap(self):
         sleeps = []
@@ -1122,6 +1191,7 @@ class QuotaCliTest(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         self.sent_out = os.path.join(self.dir.name, 'sent.json')
         self.now = NOW
+        self.sleeps = []
 
     def write_sent(self, entries):
         with open(self.sent_out, 'w', encoding='utf-8') as handle:
@@ -1138,7 +1208,8 @@ class QuotaCliTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True):
             code = main(
-                argv, stdin=io.StringIO(json.dumps(items)), stdout=out, stderr=err, clock=lambda: self.now
+                argv, stdin=io.StringIO(json.dumps(items)), stdout=out, stderr=err,
+                clock=lambda: self.now, sleep=self.sleeps.append,
             )
         return code, out.getvalue(), err.getvalue()
 
@@ -1280,6 +1351,111 @@ class QuotaCliTest(unittest.TestCase):
             self.assertEqual(statuses(json.loads(out)), ['sent', 'deferred'])
             self.assertEqual(received(server), 3)
 
+    def gap(self, server, items, *flags):
+        return self.send(server, items, '--min-gap-seconds', '600', '--gap-across-passes', *flags)
+
+    def test_two_passes_wait_out_the_gap_since_the_newest_send(self):
+        with FakeSmtpServer() as server:
+            code, out, err = self.gap(server, [item(1)])
+            self.assertEqual((code, err, self.sleeps, statuses(json.loads(out))), (0, '', [], ['sent']))
+            self.now = NOW + timedelta(seconds=60)
+            code, out, err = self.gap(server, [item(2)])
+            self.assertEqual((code, err, self.sleeps, statuses(json.loads(out))), (0, '', [540], ['sent']))
+            # Two records now: the gap runs from the newest (+60 s), not the oldest (0 s).
+            self.now = NOW + timedelta(seconds=120)
+            self.sleeps.clear()
+            code, out, err = self.gap(server, [item(3)])
+            self.assertEqual((code, err, self.sleeps), (0, '', [540]))
+            self.now = NOW + timedelta(seconds=120 + 600)
+            self.sleeps.clear()
+            code, out, err = self.gap(server, [item(4)])
+            self.assertEqual((code, self.sleeps), (0, []))
+            self.assertEqual(received(server), 4)
+
+    def test_the_wait_is_measured_from_the_newest_record_not_the_oldest(self):
+        self.write_sent([old_entry(1, 5000), old_entry(2, 100), old_entry(3, 3000)])
+        with FakeSmtpServer() as server:
+            code, _, _ = self.gap(server, [item(1)])
+        self.assertEqual((code, self.sleeps), (0, [500]))
+
+    def test_the_wait_comes_before_the_first_send_and_only_once_per_pass(self):
+        self.write_sent([old_entry(1, 100)])
+        with FakeSmtpServer() as server:
+            code, out, _ = self.gap(server, [item(1), item(2)])
+        self.assertEqual((code, self.sleeps, statuses(json.loads(out))), (0, [500, 600], ['sent', 'sent']))
+
+    def test_a_future_stamped_record_waits_the_full_gap(self):
+        self.write_sent([{'thread': 't', 'message_id': '<f@example.org>', 'to': ['x@example.net'],
+                          'sent_at': format_sent_at(NOW + timedelta(hours=2))}])
+        with FakeSmtpServer() as server:
+            self.gap(server, [item(1)])
+        self.assertEqual(self.sleeps, [600])
+
+    def test_nothing_is_slept_when_no_message_reaches_delivery(self):
+        self.write_sent([old_entry(1, 100)])
+        with FakeSmtpServer() as server:
+            code, out, _ = self.gap(server, [item(1, approved=False)])
+            code2, out2, _ = self.gap(server, [item(1)], '--limit', '0')
+            count = received(server)
+        self.assertEqual((code, code2, count, self.sleeps), (0, 0, 0, []))
+
+    def test_a_dry_run_reads_the_file_sleeps_nothing_and_says_how_long_a_real_pass_would_wait(self):
+        self.write_sent([old_entry(1, 100)])
+        with open(self.sent_out, encoding='utf-8') as handle:
+            before = handle.read()
+        with mock.patch.object(socket, 'socket', side_effect=_no_network):
+            code, out, err = self.run_cli(
+                ['send', '-', '--sent-out', self.sent_out, '--min-gap-seconds', '600', '--gap-across-passes'], [item(1)]
+            )
+        self.assertEqual((code, self.sleeps, statuses(json.loads(out))), (0, [], ['dry_run']))
+        self.assertEqual(err, 'scout_mail send: would wait 500 seconds before the first send\n')
+        with open(self.sent_out, encoding='utf-8') as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_without_the_flag_a_pass_never_waits_before_its_first_send(self):
+        self.write_sent([old_entry(1, 10)])
+        with FakeSmtpServer() as server:
+            code, _, _ = self.send(server, [item(1)], '--min-gap-seconds', '600')
+        self.assertEqual((code, self.sleeps), (0, []))
+
+    def test_the_flag_needs_sent_out_and_a_gap_above_zero(self):
+        for argv in (
+            ['send', '-', '--send', '--min-gap-seconds', '600', '--gap-across-passes'],
+            ['send', '-', '--sent-out', self.sent_out, '--gap-across-passes'],
+            ['send', '-', '--sent-out', self.sent_out, '--min-gap-seconds', '0', '--gap-across-passes'],
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = self.run_cli(argv, [item(1)])
+                self.assertEqual((code, out, self.sleeps), (2, '', []))
+                self.assertIn('--gap-across-passes needs', err)
+                self.assertIn('usage:', err)
+
+    def test_an_undated_record_exits_three_and_nothing_is_sent_or_slept(self):
+        legacy = [old_entry(1, 30), old_entry(2)]
+        self.write_sent(legacy)
+        for send in (True, False):
+            with self.subTest(send=send), FakeSmtpServer() as server:
+                if send:
+                    code, out, err = self.gap(server, [item(1)])
+                else:
+                    code, out, err = self.run_cli(
+                        ['send', '-', '--sent-out', self.sent_out, '--min-gap-seconds', '600', '--gap-across-passes'], [item(1)]
+                    )
+                sessions = len(server.sessions)
+            self.assertEqual((code, out, sessions, self.sleeps), (3, '', 0, []))
+            self.assertIn('--gap-across-passes: 1 record', err)
+            self.assertIn('no parseable sent_at', err)
+            self.assertIn('move that file aside', err)
+            self.assertEqual(self.read_sent(), legacy)
+
+    def test_it_works_together_with_a_quota(self):
+        self.write_sent([old_entry(1, 100)])
+        with FakeSmtpServer() as server:
+            code, out, _ = self.gap(server, [item(1), item(2)], '--quota', '2')
+        results = json.loads(out)
+        self.assertEqual((code, self.sleeps, statuses(results)), (0, [500], ['sent', 'deferred']))
+        self.assertIn('quota of 2', results[1]['detail'])
+
 
 class QuotaModuleTest(unittest.TestCase):
     def test_sent_in_window_counts_only_entries_newer_than_the_window(self):
@@ -1302,3 +1478,26 @@ class QuotaModuleTest(unittest.TestCase):
         local = datetime(2026, 12, 13, 14, 0, 0, tzinfo=timezone(timedelta(hours=2)))
         self.assertEqual(format_sent_at(local), '2026-12-13T12:00:00Z')
         self.assertEqual(parse_sent_at('2026-12-13T12:00:00Z'), NOW)
+
+
+class GapWaitTest(unittest.TestCase):
+    def test_nothing_recorded_means_no_wait(self):
+        self.assertEqual([gap_wait([], NOW, 600), gap_wait([old_entry(1)], NOW, 600), gap_wait([None, 'x'], NOW, 600)], [0, 0, 0])
+
+    def test_the_wait_is_what_is_left_of_the_gap_since_the_newest_send(self):
+        self.assertEqual(gap_wait([old_entry(1, 100)], NOW, 600), 500)
+        self.assertEqual(gap_wait([old_entry(1, 5000), old_entry(2, 100), old_entry(3, 3000)], NOW, 600), 500)
+
+    def test_a_send_older_than_the_gap_or_exactly_a_gap_old_waits_nothing(self):
+        self.assertEqual([gap_wait([old_entry(1, age)], NOW, 600) for age in (600, 601, 86400)], [0, 0, 0])
+
+    def test_a_send_stamped_after_now_waits_the_full_gap_not_more(self):
+        future = {'sent_at': format_sent_at(NOW + timedelta(hours=1))}
+        self.assertEqual(gap_wait([future], NOW, 600), 600)
+        self.assertEqual(gap_wait([old_entry(1, 5000), future], NOW, 600), 600)
+
+    def test_latest_sent_at_is_the_newest_parseable_stamp_and_ignores_the_rest(self):
+        entries = [old_entry(1, 900), None, {'sent_at': 'yesterday'}, old_entry(2, 30), old_entry(3, 400), {}]
+        self.assertEqual(latest_sent_at(entries), NOW - timedelta(seconds=30))
+        self.assertIsNone(latest_sent_at([None, {'sent_at': 'x'}, old_entry(1)]))
+        self.assertIsNone(latest_sent_at([]))

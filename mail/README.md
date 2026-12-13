@@ -118,7 +118,7 @@ PYTHONPATH=mail python3 -m scout_mail send batch.json --send --limit 3 --min-gap
 ```
 
 `scout_mail.run_send_pass(items, config=None, *, send=False, suppressed=(), limit=None,
-min_gap_seconds=0, deliver_fn=deliver, sleep=time.sleep, on_sent=None, on_delivered=None)` composes `build_message`, the suppression
+min_gap_seconds=0, initial_wait_seconds=0, deliver_fn=deliver, sleep=time.sleep, on_sent=None, on_delivered=None)` composes `build_message`, the suppression
 check and `deliver` over a batch and returns a list of results, one per item in order. An item is
 `{"id": str|int, "approved": true, "spec": <build_message spec>}` (or a `template` item, see
 [Templates](#templates)): `id` is required and unique in the batch, and `approved` must be the
@@ -192,14 +192,33 @@ changes. The count is conservative on bad history: if `--sent-out` holds a recor
 before any connection or send and names how many; move that file aside, or add a `sent_at` to those
 records by hand. `scout_mail.quota` (`sent_in_window`, `remaining`, `undated`) is the pure counting.
 The quota is read once at the start of the pass and `--sent-out` has one writer at a time, so two
-overlapping passes can overshoot it.
+overlapping passes can overshoot it (and, with `--gap-across-passes` below, both read the file before either has sent, so they do not wait for each other).
+
+**A minimum gap across passes.** `--min-gap-seconds` spaces sends inside one pass only, so two scheduled
+passes can send back to back. `send --gap-across-passes` makes the gap hold across passes as well, from the
+same `--sent-out` records:
+
+```sh
+PYTHONPATH=mail python3 -m scout_mail send batch.json --send --min-gap-seconds 600 --sent-out sent.json --gap-across-passes
+```
+
+Before the first real send the pass sleeps what is left of `--min-gap-seconds` since the newest `sent_at`
+in the file: `max(0, gap - (now - newest))`, never more than the gap, so a record stamped in the future
+(a clock that stepped back) waits the whole gap. No record, or one at least a gap old, means no wait. The
+flag needs `--sent-out` and a `--min-gap-seconds` above 0 (else exit 2), and, like `--quota`, exits 3 before
+any connection when the file holds a record without a parseable `sent_at`. It works with `--quota`. The
+wait is a real sleep of up to `--min-gap-seconds`, so a scheduler's own timeout must allow it. The sleep
+happens once, immediately before the first delivery attempt: not in a dry run, and not when every item is
+refused or deferred. A dry run reads the file, sleeps nothing and prints
+`scout_mail send: would wait N seconds before the first send` on stderr. Without the flag a pass never waits
+before its first send, so existing schedules do not start sleeping. `scout_mail.quota` (`latest_sent_at`,
+`gap_wait`) is the pure arithmetic, and `run_send_pass(..., initial_wait_seconds=N)` the one sleep.
 
 **Filing the Sent copy.** `send ... --send --append-sent` calls `append_sent` for each real send, and
 `run_send_pass(..., on_delivered=callback)` is the hook under it; see "Sent copy".
 
 Not here: reading addresses from the ledger, recording replies or a ledger copy of sends in a database
-(a later slice), a minimum gap across passes (`--min-gap-seconds` still spaces sends inside one pass
-only), and ramp and working-hours rules.
+(a later slice), making the gap across passes automatic (it is opt-in: `--gap-across-passes`), and ramp and working-hours rules.
 
 ## Templates
 
