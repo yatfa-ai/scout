@@ -147,7 +147,7 @@ in `soc approved` (`bin/soc.mjs`), so pass the balance it reports as `--limit`.
 
 The CLI prints the result list as JSON on stdout. Exit 0 when no item failed (refused and deferred
 items do not count), 1 when any item failed, 2 for a usage error, 3 for a refused batch (unreadable
-file, not a JSON list, bad suppress file) or missing SMTP settings, 4 when no item failed but a
+file, not a JSON list, bad suppress file, a `--quota` refusal) or missing SMTP settings, 4 when no item failed but a
 `--append-sent` Sent copy did (see "Sent copy").
 
 **Recording sends for `sync`.** An item may carry `"thread"` (a non-empty string or an integer, not a
@@ -172,11 +172,34 @@ history you feed to `sync --sent`; two passes into one file accumulate. In a dry
 accepted and nothing is written. Use one writer per file: concurrent send passes are last-write-wins.
 The package stores nothing else.
 
+**A quota across passes.** `--limit` is per pass, so two unattended passes of `--limit 20` send 40.
+`--sent-out` records now carry `"sent_at"` (UTC, `YYYY-MM-DDTHH:MM:SSZ`, written by the CLI at each send;
+`sync --sent` ignores it), and `send --quota N [--quota-window-seconds S]` counts them:
+
+```sh
+PYTHONPATH=mail python3 -m scout_mail send batch.json --send --limit 20 --quota 40 --sent-out sent.json
+```
+
+`N` is a whole number, 0 or more, and `S` a positive number (default 86400, a day). `--quota` needs
+`--sent-out` (else exit 2). The pass sends at most `min(--limit, max(0, N - sends in the window))`, the
+window being the trailing `S` seconds: a record exactly `S` seconds old no longer counts, one second
+younger does, and a record stamped in the future counts. The same limit applies in a dry run, which
+only reads the file and writes nothing, so its report predicts the real pass. Items held back by the
+quota are `deferred` with a detail that names the quota and the count already sent in the window (a
+`--limit` that is the smaller of the two keeps its "per-pass limit" detail); without `--quota` nothing
+changes. The count is conservative on bad history: if `--sent-out` holds a record with no parseable
+`sent_at` (a file written before this slice, or any other form than the one above), `--quota` exits 3
+before any connection or send and names how many; move that file aside, or add a `sent_at` to those
+records by hand. `scout_mail.quota` (`sent_in_window`, `remaining`, `undated`) is the pure counting.
+The quota is read once at the start of the pass and `--sent-out` has one writer at a time, so two
+overlapping passes can overshoot it.
+
 **Filing the Sent copy.** `send ... --send --append-sent` calls `append_sent` for each real send, and
 `run_send_pass(..., on_delivered=callback)` is the hook under it; see "Sent copy".
 
 Not here: reading addresses from the ledger, recording replies or a ledger copy of sends in a database
-(a later slice), and ramp and working-hours rules.
+(a later slice), a minimum gap across passes (`--min-gap-seconds` still spaces sends inside one pass
+only), and ramp and working-hours rules.
 
 ## Templates
 
