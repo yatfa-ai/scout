@@ -247,7 +247,10 @@ Contact points (`soc contact`, `soc contacts`) are storage only: one address bel
 nothing reads them to approve or send. The one read is `soc suppressed [--channel <c>]` (default `email`),
 for suppression only: it prints the `bounced` and `opted_out` addresses, lowercase, sorted, one per line,
 the file `scout_mail send --suppress-file` reads (see `mail/README.md`); `soc approved` and the queue are
-unchanged. Collecting addresses stays outside Scout.
+unchanged.
+The reverse is `soc bounced --file <path|-> [--channel <c>] [--reason <text>]`: it sets the matching `active`
+contact points to `bounced` from the file `scout_mail sync --suppress-out` wrote (an `opted_out` one is never
+overwritten, an unknown address is reported and not created); it prints `{channel, count, updated, already, opted_out, unknown}`. Collecting addresses stays outside Scout.
 
 A draft you write yourself has no `id`: it is inserted as a new row unless a draft with the same
 `network`, `kind`, `target_person`, `body` and `campaign_id` already exists (NULL matches NULL), in

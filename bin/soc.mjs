@@ -1778,6 +1778,70 @@ const commands = {
     if (addresses.length) process.stdout.write(addresses.join('\n') + '\n');
   },
 
+  // soc bounced --file <path|-> [--channel <c>] [--reason <text>]
+  //
+  // The way back from `scout_mail sync --suppress-out`: the file that pass appends permanent-bounce
+  // addresses to (one per line; the format scout_mail's `_read_address_file` reads: strip each line,
+  // skip blank lines and lines starting with `#`, here also lowercased and de-duplicated) becomes
+  // `bounced` contact points, so `soc suppressed` prints them afterwards. `--file -` is stdin.
+  // `--channel` defaults to `email`. Not in CONTRACT_FLAGS (operator console, contract_version
+  // untouched). A missing --file, a bad --channel, an unreadable file or an address with whitespace
+  // or a control character is exit 2 naming the line, before any query.
+  // ONE transaction on a dedicated connection (the frame of `soc contact`); each address is locked
+  // and read on (channel, lower(address)) and then: `active` -> bounced with the reason (`updated`);
+  // `bounced` -> untouched (`already`); `opted_out` -> untouched (`opted_out`: a delivery fact never
+  // overwrites the recipient's own choice); no row -> nothing is inserted (a contact point needs a
+  // person), the address is listed in `unknown`. Exit 0 whenever the file was readable, unknowns
+  // included. A re-run of the same file therefore answers `updated: 0` and writes nothing.
+  async bounced() {
+    const channel = rest.includes('--channel') ? need(flag('channel'), '--channel <c>') : 'email';
+    if (!CONTACT_CHANNEL.test(channel)) {
+      console.error(`--channel "${channel}": expected a lowercase token matching [a-z][a-z0-9_-]*`);
+      process.exit(2);
+    }
+    const reason = rest.includes('--reason') ? need(flag('reason'), '--reason <text>') : 'permanent bounce recorded by scout_mail sync';
+    const file = need(flag('file'), '--file <path|->');
+    let raw;
+    try { raw = fs.readFileSync(file === '-' ? 0 : file, 'utf8'); }
+    catch (e) { console.error(`--file ${file === '-' ? '(stdin)' : file}: ${e.message}`); process.exit(2); }
+    const addresses = [];
+    raw.split(/\r?\n/).forEach((line, i) => {
+      const a = line.trim();
+      if (a === '' || a.startsWith('#')) return;
+      if (/[\s\u0000-\u001f\u007f-\u009f]/.test(a)) {
+        console.error(`--file line ${i + 1}: an address must not contain whitespace or a control character`);
+        process.exit(2);
+      }
+      addresses.push(a.toLowerCase());
+    });
+    const list = [...new Set(addresses)];
+    const result = { channel, count: list.length, updated: 0, already: 0, opted_out: 0, unknown: [] };
+    if (!list.length) return out(result);
+    const c = await db.pool.connect();
+    try {
+      await c.query('begin');
+      for (const address of list) {
+        const cur = (await c.query(
+          `select id, status from contact_points where channel = $1 and lower(address) = $2 for update`,
+          [channel, address])).rows[0];
+        if (!cur) result.unknown.push(address);
+        else if (cur.status === 'active') {
+          await c.query(`update contact_points set status = 'bounced', status_reason = $2 where id = $1`, [cur.id, reason]);
+          result.updated++;
+        }
+        else if (cur.status === 'bounced') result.already++;
+        else result.opted_out++;
+      }
+      await c.query('commit');
+    } catch (e) {
+      await c.query('rollback').catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
+    out(result);
+  },
+
   // soc export — JSONL backup into the data directory (SCOUT_DATA_DIR, default ./data)
   async export() {
     const dir = flag('dir', db.dataDir);
@@ -1837,6 +1901,7 @@ const commands = {
   contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>]   store where a person can be reached (storage only: nothing reads it to approve or send); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or a bad status is exit 2
   contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id (--address: case-insensitive exact match; --limit 1..1000, default 100)
   suppressed [--channel <c>]   read-only plain text, not JSON: the bounced and opted_out contact addresses of a channel (default email), lowercase, sorted, one per line, nothing when there are none -- the file for \`scout_mail send --suppress-file\`; an address that file's reader would misread (whitespace, a control character, a leading #) is exit 3 naming the contact point ids, with nothing printed; a bad --channel is exit 2
+  bounced --file <path|-> [--channel <c>] [--reason <text>]   the way back from \`scout_mail sync --suppress-out\`: read that file (one address per line, blank and # lines skipped, lowercased) and set every matching \`active\` contact point of the channel (default email) to bounced with the reason (default "permanent bounce recorded by scout_mail sync"); a bounced one is left as it is, an opted_out one is never overwritten, an address with no contact point is listed and nothing is created; prints JSON {channel, count, updated, already, opted_out, unknown}, exit 0 whenever the file was readable, one transaction, a re-run answers updated 0; a missing --file, a bad --channel, an unreadable file or an address with whitespace or a control character is exit 2 before any query
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);
   },
 };
