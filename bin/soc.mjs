@@ -113,6 +113,11 @@ const limitFlag = name => {
 // The add-on contract's version, the integer in the title of docs/add-ons.md ("version 1").
 const CONTRACT_VERSION = 1;
 
+// `soc contact` vocabularies (schema.sql, contact_points): the channel is a free lowercase token, the
+// status one of three. Checked here before any query so a bad value is exit 2, not a CHECK error.
+const CONTACT_CHANNEL = /^[a-z][a-z0-9_-]*$/;
+const CONTACT_STATUSES = ['active', 'bounced', 'opted_out'];
+
 // THE KEYS OF A `soc approved` ROW, in order. ONE constant, read by the SELECT in commands.approved
 // (both its inner and outer select lists), by `soc help`'s approved line and by `soc contract`, so
 // the list an add-on is told about cannot disagree with the rows it receives. Adding a key means
@@ -1410,11 +1415,113 @@ const commands = {
       [person, kind, since, limit]));
   },
 
+  // soc contact --person <id> --channel <c> --address <a> [--label l] [--status active|bounced|opted_out] [--reason r]
+  // soc contacts [--person <id>] [--channel c] [--status s] [--address a] [--limit n]
+  //
+  // CONTACT POINTS (`contact_points`, schema.sql): where a person can be reached. STORAGE ONLY --
+  // nothing reads a row to render, approve or send, and neither command is in CONTRACT_FLAGS (they
+  // are the operator's console, not the add-on contract, so contract_version is untouched).
+  // `soc contact` upserts on (channel, lower(address)). The address is stored trimmed, otherwise as
+  // given. A re-run refreshes label, status and reason ONLY where the flag is given (coalesce) and
+  // never changes the person: the same address under a DIFFERENT person is refused with exit 3
+  // naming both ids, and so is an unknown person. Usage problems (a missing flag, a bad channel
+  // token or status, --reason without --status) are exit 2 before any query. It prints
+  // {id, inserted}, like `soc inbound`.
+  async contact() {
+    const person = need(flag('person'), '--person <id>');
+    const channel = need(flag('channel'), '--channel <c>');
+    const address = need(flag('address'), '--address <a>').trim();
+    if (address === '') { console.error('--address must not be blank'); process.exit(2); }
+    if (!CONTACT_CHANNEL.test(channel)) {
+      console.error(`--channel "${channel}": expected a lowercase token matching [a-z][a-z0-9_-]*`);
+      process.exit(2);
+    }
+    const label = rest.includes('--label') ? need(flag('label'), '--label <text>') : null;
+    const status = rest.includes('--status') ? need(flag('status'), '--status ' + CONTACT_STATUSES.join('|')) : null;
+    const reason = rest.includes('--reason') ? need(flag('reason'), '--reason <text>') : null;
+    if (status !== null && !CONTACT_STATUSES.includes(status)) {
+      console.error(`--status "${status}": expected ${CONTACT_STATUSES.join(', ')}`);
+      process.exit(2);
+    }
+    if (reason !== null && status === null) {
+      console.error('--reason explains a status: give --status with it');
+      process.exit(2);
+    }
+    const c = await db.pool.connect();
+    try {
+      await c.query('begin');
+      if (!(await c.query(`select 1 from people where id = $1`, [person])).rows.length) {
+        await c.query('rollback');
+        console.error(`no such person ${person}`);
+        process.exit(3);
+      }
+      // The unique index is the arbiter: the row is inserted or the existing one for this
+      // (channel, lower(address)) is locked and read, so two concurrent calls cannot both pass.
+      const ins = await c.query(
+        `insert into contact_points (person, channel, address, label, status, status_reason)
+         values ($1,$2,$3,$4,coalesce($5::text,'active'),$6)
+         on conflict (channel, lower(address)) do nothing returning id`,
+        [person, channel, address, label, status, reason]);
+      let id;
+      let inserted = ins.rows.length === 1;
+      if (inserted) id = ins.rows[0].id;
+      else {
+        const cur = (await c.query(
+          `select id, person from contact_points where channel = $1 and lower(address) = lower($2) for update`,
+          [channel, address])).rows[0];
+        if (cur.person !== person) {
+          await c.query('rollback');
+          console.error(`${channel} address "${address}" already belongs to person ${cur.person}, not ${person}`);
+          process.exit(3);
+        }
+        id = cur.id;
+        await c.query(
+          `update contact_points set label = coalesce($2::text, label), status = coalesce($3::text, status),
+                  status_reason = coalesce($4::text, status_reason)
+            where id = $1`,
+          [id, label, status, reason]);
+      }
+      await c.query('commit');
+      out({ id: Number(id), inserted });
+    } catch (e) {
+      await c.query('rollback').catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
+  },
+
+  // soc contacts [--person <id>] [--channel c] [--status s] [--address a] [--limit n]
+  // Read-only JSON array ordered by person, channel, id. --address is a case-insensitive exact
+  // match. --limit defaults to 100, at most 1000; anything else is exit 2.
+  async contacts() {
+    const where = [];
+    const params = [];
+    for (const [name, col] of [['person', 'person'], ['channel', 'channel'], ['status', 'status']]) {
+      if (rest.includes('--' + name)) { params.push(need(flag(name), `--${name} <value>`)); where.push(`${col} = $${params.length}`); }
+    }
+    if (rest.includes('--address')) { params.push(need(flag('address'), '--address <a>').trim()); where.push(`lower(address) = lower($${params.length})`); }
+    let limit = 100;
+    if (rest.includes('--limit')) {
+      const v = need(flag('limit'), '--limit <n>');
+      if (!/^\d+$/.test(v) || Number(v) < 1 || Number(v) > 1000) {
+        console.error(`--limit "${v}": expected a whole number from 1 to 1000`);
+        process.exit(2);
+      }
+      limit = Number(v);
+    }
+    params.push(limit);
+    const rows = await q(
+      `select id, person, channel, address, label, status, status_reason, created_at from contact_points
+        ${where.length ? 'where ' + where.join(' and ') : ''} order by person, channel, id limit $${params.length}`, params);
+    out(rows.map(r => ({ ...r, id: Number(r.id) })));
+  },
+
   // soc export — JSONL backup into the data directory (SCOUT_DATA_DIR, default ./data)
   async export() {
     const dir = flag('dir', db.dataDir);
     fs.mkdirSync(dir, { recursive: true });
-    for (const [t, order] of [['addons', 'name'], ['people', 'id'], ['posts', 'id'], ['campaigns', 'id'], ['templates', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
+    for (const [t, order] of [['addons', 'name'], ['people', 'id'], ['posts', 'id'], ['contact_points', 'id'], ['campaigns', 'id'], ['templates', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
       const rows = await q(`select * from ${t} order by ${order}`);
       fs.writeFileSync(path.join(dir, t + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
     }
@@ -1464,6 +1571,8 @@ const commands = {
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes are given, which leave the status alone. Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at; --since is inclusive and drops undated rows; --limit defaults to 50, max 500 (exit 2 otherwise)
+  contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>]   store where a person can be reached (storage only: nothing reads it to approve or send); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or a bad status is exit 2
+  contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id (--address: case-insensitive exact match; --limit 1..1000, default 100)
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);
   },
 };
