@@ -27,7 +27,7 @@ stripping surrounding whitespace and are otherwise exact (the local part is case
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 IN_REPLY_TO = 'in_reply_to'
 REFERENCES = 'references'
@@ -37,11 +37,35 @@ AMBIGUOUS = 'ambiguous'
 NONE = 'none'
 
 
+LEDGER_KEYS = ('network', 'person', 'draft', 'url')
+
+
+def check_ledger(value):
+    """Return a copy of a send item's `ledger` passthrough, or raise `ValueError`.
+
+    A JSON object with string values only, keys limited to `network`, `person`, `draft` and `url`
+    (`network` required), no value empty. The message names a key, never a value.
+    """
+    if not isinstance(value, dict):
+        raise ValueError('ledger must be a JSON object')
+    for key, item in value.items():
+        if key not in LEDGER_KEYS:
+            raise ValueError('ledger key %s is not allowed (only %s)' % (key, ', '.join(LEDGER_KEYS)))
+        if not isinstance(item, str):
+            raise ValueError('ledger.%s must be a string' % key)
+        if not item.strip():
+            raise ValueError('ledger.%s must not be empty' % key)
+    if 'network' not in value:
+        raise ValueError('ledger needs a network')
+    return dict(value)
+
+
 @dataclass(frozen=True)
 class SentRecord:
     thread: Any
     message_id: str
     to: List[str] = field(default_factory=list)
+    ledger: Optional[Dict[str, str]] = None
 
 
 @dataclass(frozen=True)

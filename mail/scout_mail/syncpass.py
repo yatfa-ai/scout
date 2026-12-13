@@ -13,11 +13,15 @@ Report (JSON-safe when the caller's thread keys are):
       "after_uid": int,          # the highest UID actually returned; the caller's value when nothing
                                  # new came back. fetch_new drops messages expunged between its
                                  # search and fetch, so this is never inferred from the range asked.
-      "messages": [{uid, kind, reason, message_id, from_addr, subject,
+      "messages": [{uid, kind, reason, message_id, from_addr, subject, text, date,
                     thread, how, candidates, bounced, permanent}],
       "suppress": [addresses]    # sorted, newly suppressed: permanent bounces only, minus
                                  # `already_suppressed`. A delayed bounce adds nothing.
     }
+
+`text` is the first `text/plain` part, decoded, with line endings as LF, and stripped (None when the message has none) and `date`
+the Date header as UTC `YYYY-MM-DD HH:MM` (None when absent or unparseable), both read from the raw
+bytes (slice 20; `sync --replies-out` is what uses them).
 
 `bounced` and `permanent` are only meaningful for a `bounce` (`[]` and `None` otherwise). `thread`
 is None when nothing matched or the match was ambiguous (`candidates` lists the keys then).
@@ -27,10 +31,15 @@ UIDs mean nothing. Nothing is fetched, and `UidValidityMismatch` is raised carry
 (`.uidvalidity`) so the caller can restart from UID 0 deliberately.
 """
 
+from datetime import timezone
+from email import policy
+from email.parser import BytesParser
+from email.utils import parsedate_to_datetime
+
 from .imap import FetchError, UidValidityChanged, fetch_new
 from .inbound import classify
 from .suppress import suppressed_from
-from .threads import SentRecord, match_thread
+from .threads import SentRecord, check_ledger, match_thread
 
 
 class UidValidityMismatch(Exception):
@@ -46,7 +55,9 @@ class UidValidityMismatch(Exception):
 
 
 def parse_sent(items):
-    """Build `SentRecord`s from a JSON-style list of {"thread", "message_id", "to": [...]}.
+    """Build `SentRecord`s from a JSON-style list of {"thread", "message_id", "to": [...], "ledger": {...}}.
+
+`ledger` is optional and checked by `threads.check_ledger`.
 
     Raises `ValueError` naming the first bad entry.
     """
@@ -65,11 +76,55 @@ def parse_sent(items):
         recipients = item.get('to', [])
         if not isinstance(recipients, list) or not all(isinstance(a, str) for a in recipients):
             raise ValueError('%s: to must be a list of address strings' % where)
-        records.append(SentRecord(thread=item['thread'], message_id=message_id, to=list(recipients)))
+        ledger = None
+        if 'ledger' in item:
+            try:
+                ledger = check_ledger(item['ledger'])
+            except ValueError as error:
+                raise ValueError('%s: %s' % (where, error))
+        records.append(SentRecord(thread=item['thread'], message_id=message_id, to=list(recipients), ledger=ledger))
     return records
 
 
-def _entry(uid, inbound, match):
+def _text_of(raw):
+    """The first text/plain part of `raw`, decoded, CRLF turned into LF and stripped; None when there is none or it is unreadable."""
+    try:
+        msg = BytesParser(policy=policy.compat32).parsebytes(bytes(raw))
+        for part in msg.walk():
+            if part.get_content_type() != 'text/plain':
+                continue
+            if (part.get('Content-Disposition') or '').strip().lower().startswith('attachment'):
+                continue
+            payload = part.get_payload(decode=True)
+            if payload is None:
+                continue
+            charset = part.get_content_charset() or 'utf-8'
+            try:
+                text = payload.decode(charset, errors='replace')
+            except LookupError:
+                text = payload.decode('utf-8', errors='replace')
+            return text.replace('\r\n', '\n').replace('\r', '\n').strip()
+    except Exception:
+        return None
+    return None
+
+
+def _date_of(raw):
+    """The Date header of `raw` as UTC `YYYY-MM-DD HH:MM`; None when absent or unparseable."""
+    try:
+        msg = BytesParser(policy=policy.compat32).parsebytes(bytes(raw), headersonly=True)
+        value = msg.get('Date')
+        if value is None:
+            return None
+        moment = parsedate_to_datetime(str(value))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M')
+    except Exception:
+        return None
+
+
+def _entry(uid, inbound, match, raw=b''):
     return {
         'uid': uid,
         'kind': inbound.kind,
@@ -77,6 +132,8 @@ def _entry(uid, inbound, match):
         'message_id': inbound.message_id,
         'from_addr': inbound.from_addr,
         'subject': inbound.subject,
+        'text': _text_of(raw),
+        'date': _date_of(raw),
         'thread': match.thread,
         'how': match.how,
         'candidates': list(match.candidates),
@@ -120,7 +177,7 @@ def run_sync_pass(
     for uid, raw in result.messages:
         inbound = classify(raw)
         inbounds.append(inbound)
-        messages.append(_entry(uid, inbound, match_thread(inbound, sent)))
+        messages.append(_entry(uid, inbound, match_thread(inbound, sent), raw))
     new_cursor = max([after_uid] + [uid for uid, _ in result.messages])
     newly = suppressed_from(inbounds) - suppressed_from((), already_suppressed)
     return {

@@ -1,6 +1,6 @@
 """scout_mail: build, dry-run render, deliver and send-pass email for Scout (stdlib only).
 
-Slices 1 to 15 of the email channel. This package builds an RFC 5322 message from a
+Slices 1 to 20 of the email channel. This package builds an RFC 5322 message from a
 plain spec (`message.build_message`), renders it without touching the network
 (`render.render`, `python3 -m scout_mail render`) and holds an SMTP transport
 (`transport.load_config`, `transport.deliver`). `inbound.classify` reads raw message bytes and says
@@ -18,7 +18,7 @@ caller supplies `SentRecord`s; Message-ID headers first, then an unambiguous add
 `sendpass.run_send_pass` (`python3 -m scout_mail send`) composes build, suppression and `deliver`
 over a batch of approved items: a dry run unless `send=True` / `--send`, with a per-pass limit, a gap
 between sends and a per-item report; its `on_sent` callback (CLI: `send --sent-out FILE`) hands
-the caller one `{thread, message_id, to}` record per real send (the CLI adds `sent_at`), the list `sync --sent` reads.
+the caller one `{thread, message_id, to}` record per real send (plus the item's `ledger` when it had one; the CLI adds `sent_at`), the list `sync --sent` reads.
 `quota` (pure) counts the sends in a trailing window from those timestamped records, for `send --quota N`, and
 says how much of a minimum gap since the newest one is left (`quota.gap_wait`), which `send --gap-across-passes`
 hands to `run_send_pass(initial_wait_seconds=)` as one sleep before the first send.
@@ -26,7 +26,9 @@ hands to `run_send_pass(initial_wait_seconds=)` as one sleep before the first se
 `match_thread` and `suppressed_from` into one read-only pass and returns a report dict (messages with
 their thread, the new UID cursor, newly suppressed addresses); the caller keeps the sent list, `sync --cursor-file PATH` keeps the
 UID cursor in a JSON file between runs, and `sync --suppress-out PATH` appends the newly suppressed
-addresses to the suppress file.
+addresses to the suppress file, and `sync --replies-out PATH` writes the matched replies as `soc inbound --file`
+lines (`replies.reply_lines`, pure; the thread's last `ledger` from the sent list supplies network, person, draft
+and url).
 `template.fill_spec` (pure) fills `{{field}}` placeholders in a spec from one target's fields; a send
 item may carry `template` + `fields` instead of a ready `spec`.
 

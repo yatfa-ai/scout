@@ -6,7 +6,8 @@ RUN unless `send=True`: without it no socket is opened and `config` is not neede
 
 Item contract (a dict, normally loaded from JSON):
 
-    {"id": str | int, "approved": true, "spec": <build_message spec>, "thread": str | int}
+    {"id": str | int, "approved": true, "spec": <build_message spec>, "thread": str | int,
+     "ledger": {"network": str, "person": str, "draft": str, "url": str}}
 
 or, to build many messages from one template (slice 10):
 
@@ -26,6 +27,11 @@ package reads no ledger and cannot check it.
 `approved` must be the literal JSON `true`: missing, "true" and 1 are refused and nothing is built.
 `thread` is optional, the caller's thread key for `on_sent` (same scalar rule as `id`; default: the
 item's `id`). A bad `thread` refuses the item; the detail names the key, never its content.
+`ledger` is optional (slice 20): an object of strings, keys limited to `network` (required when
+`ledger` is present), `person`, `draft` and `url`, none empty. Any other key, a non-string value or an
+empty one refuses the item (`threads.check_ledger`; the detail names the key, never the value). It
+is copied unchanged into the `on_sent` record, which is how `sync --replies-out` later knows which
+ledger network, person and draft a reply belongs to. This package never judges the values.
 
 Each result is `{id, status, message_id, detail}`:
 
@@ -50,7 +56,7 @@ Suppression is `check_recipients` (the dry-run and pre-send check) and `deliver(
 
 `on_sent(record)` is an optional callback, called as soon as `deliver_fn` returns for a sent item
 (before the next item is touched and before the min-gap sleep) with `{"thread", "message_id",
-"to"}`, `to` being the To and Cc addresses (`suppress.recipient_addresses`). That is the record
+"to"}` (plus `"ledger"` when the item carried one), `to` being the To and Cc addresses (`suppress.recipient_addresses`). That is the record
 `python3 -m scout_mail sync --sent` reads. It is never called for a dry run, a refused, failed or
 deferred item. The result list is unchanged. If `on_sent` raises, the exception propagates and the
 pass stops: the message already left, so the caller must treat that as "sent, not recorded".
@@ -70,6 +76,7 @@ import time
 from .message import MessageError, build_message
 from .suppress import SuppressedRecipient, check_recipients, recipient_addresses
 from .template import FIELD_NAME, TemplateError, fill_spec
+from .threads import check_ledger
 from .transport import ConfigError, DeliveryError, deliver
 
 STATUSES = ('refused', 'dry_run', 'sent', 'failed', 'deferred')
@@ -89,34 +96,40 @@ def _scalar_id(value):
 
 
 def _vet(item, suppressed):
-    """Return (id, message, None, thread) for a sendable item, or (id, None, refusal detail, None)."""
+    """Return (id, message, None, thread, ledger) for a sendable item, or (id, None, refusal detail, None, None)."""
     if not isinstance(item, dict):
-        return None, None, 'the item must be a JSON object', None
+        return None, None, 'the item must be a JSON object', None, None
     item_id = _scalar_id(item.get('id'))
     if item_id is None:
-        return None, None, 'the item needs an id that is a non-empty string or an integer', None
+        return None, None, 'the item needs an id that is a non-empty string or an integer', None, None
     if item.get('approved') is not True:
-        return item_id, None, 'not approved: approved must be the literal true', None
+        return item_id, None, 'not approved: approved must be the literal true', None, None
     thread = item_id
     if 'thread' in item:
         thread = _scalar_id(item['thread'])
         if thread is None:
-            return item_id, None, 'thread must be a non-empty string or an integer', None
+            return item_id, None, 'thread must be a non-empty string or an integer', None, None
+    ledger = None
+    if 'ledger' in item:
+        try:
+            ledger = check_ledger(item['ledger'])
+        except ValueError as error:
+            return item_id, None, str(error), None, None
     if 'spec' in item and 'template' in item:
-        return item_id, None, 'give a spec or a template, not both', None
+        return item_id, None, 'give a spec or a template, not both', None, None
     if 'spec' not in item and 'template' not in item:
-        return item_id, None, 'the item needs a spec or a template', None
+        return item_id, None, 'the item needs a spec or a template', None, None
     try:
         spec = item['spec'] if 'spec' in item else _template_spec(item)
         message = build_message(spec)
         check_recipients(message, suppressed)
     except SuppressedRecipient as error:
-        return item_id, None, str(error), None
+        return item_id, None, str(error), None, None
     except TemplateError as error:
-        return item_id, None, 'template refused: %s' % error, None
+        return item_id, None, 'template refused: %s' % error, None, None
     except MessageError as error:
-        return item_id, None, 'message refused: %s' % error, None
-    return item_id, message, None, thread
+        return item_id, None, 'message refused: %s' % error, None, None
+    return item_id, message, None, thread, ledger
 
 
 def _template_spec(item):
@@ -190,16 +203,16 @@ def run_send_pass(
 
     vetted = []
     for item in items:
-        item_id, message, refusal, thread = _vet(item, suppressed)
+        item_id, message, refusal, thread, ledger = _vet(item, suppressed)
         if item_id is not None and counts.get(item_id, 0) > 1:
             message, refusal = None, 'duplicate id in the batch'
-        vetted.append((item_id, message, refusal, thread))
+        vetted.append((item_id, message, refusal, thread, ledger))
 
     results = []
     attempts = 0
     stopped = False
     waited = False
-    for item_id, message, refusal, thread in vetted:
+    for item_id, message, refusal, thread, ledger in vetted:
         if refusal is not None:
             results.append(_result(item_id, 'refused', detail=refusal))
             continue
@@ -232,7 +245,10 @@ def run_send_pass(
             result = _result(item_id, 'sent', message_id, _refused_detail(refused))
             results.append(result)
             if on_sent is not None:
-                on_sent({'thread': thread, 'message_id': message_id, 'to': recipient_addresses(message)})
+                record = {'thread': thread, 'message_id': message_id, 'to': recipient_addresses(message)}
+                if ledger is not None:
+                    record['ledger'] = ledger
+                on_sent(record)
             if on_delivered is not None:
                 try:
                     on_delivered(message)

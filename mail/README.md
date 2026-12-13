@@ -253,7 +253,14 @@ before its first send, so existing schedules do not start sleeping. `scout_mail.
 **Filing the Sent copy.** `send ... --send --append-sent` calls `append_sent` for each real send, and
 `run_send_pass(..., on_delivered=callback)` is the hook under it; see "Sent copy".
 
-Not here: reading addresses from the ledger, recording replies or a ledger copy of sends in a database
+**Ledger passthrough.** An item may carry `"ledger": {"network": "linkedin", "person": "p-ann", "draft": "12",
+"url": "https://…"}`: strings only, keys limited to `network` (required when `ledger` is present), `person`, `draft`
+and `url`, none empty. Any other key, a non-string value or an empty one refuses that item (the detail names the
+key, never the value). `--sent-out` copies it into the item's record as `ledger`, `parse_sent` reads it back into
+`SentRecord.ledger`, and `sync --replies-out` uses it (see "Sync pass"). `scout_mail` never judges the values: the
+network vocabulary belongs to the database, and `soc inbound` is its judge. A record without a `ledger` behaves as before.
+
+Not here: reading addresses from the ledger, recording a ledger copy of sends in a database
 (a later slice), making the gap across passes automatic (it is opt-in: `--gap-across-passes`), and working-hours rules.
 
 ## Templates
@@ -373,7 +380,7 @@ fetch_fn=fetch_new, already_suppressed=())` runs `fetch_new`, then `classify` an
 each message, and returns a plain report dict:
 
     {"uidvalidity": 7, "after_uid": 44,
-     "messages": [{"uid", "kind", "reason", "message_id", "from_addr", "subject",
+     "messages": [{"uid", "kind", "reason", "message_id", "from_addr", "subject", "text", "date",
                    "thread", "how", "candidates", "bounced", "permanent"}],
      "suppress": ["bob@y.example"]}
 
@@ -383,6 +390,8 @@ each message, and returns a plain report dict:
 - `thread`, `how` and `candidates` are `match_thread`'s verdict against `sent`, the caller's list of
   `SentRecord`s (on the command line a JSON list of `{"thread", "message_id", "to": [...]}` in
   `--sent`, `-` for stdin). An ambiguous address gives `thread: null` and the keys in `candidates`.
+- `text` is the first `text/plain` part, decoded, line endings as LF, stripped (`null` when there is none); `date` is
+  the Date header as UTC `YYYY-MM-DD HH:MM` (`null` when absent or unparseable).
 - `bounced` and `permanent` are filled for a `bounce` only (`[]` and `null` otherwise).
 - `suppress` is the sorted list of addresses newly suppressed by this pass: permanent bounces only (a
   delayed bounce adds nothing), minus `already_suppressed` (the union of the `--suppress-file` files, one address per
@@ -395,6 +404,29 @@ each message, and returns a plain report dict:
   without the option.
 - `uidvalidity` given and different from the server's: nothing is fetched (no `UID SEARCH`, no `UID
   FETCH`) and `UidValidityMismatch` is raised with the new value in `.uidvalidity`.
+
+`--replies-out PATH` writes the replies the pass matched as `soc inbound --file` lines, so a reply reaches the
+ledger without being re-typed:
+
+```sh
+PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json --cursor-file cursor.json --replies-out r.jsonl
+soc inbound --file r.jsonl
+```
+
+A message becomes a line when it is a `reply` (not an `auto_reply`, `bounce` or `unrelated` message), matched to
+exactly one thread, has a Message-ID and non-empty `text`, and the LAST `--sent` record of that thread that carries
+a `ledger` exists. The line is `network`, `text`, `ts` (the `date`, left out when null), `kind: "reply"`, `person`,
+`draft` and `url` (from the ledger, when present) and `id`: `mail-` plus the first 16 hex digits of the sha256 of the
+Message-ID, so a replayed message is the same row, and `soc inbound` stores it once. Lines whose `id` PATH already
+holds are not added (other lines are kept as they are); PATH is replaced atomically and only when something is new,
+and a missing PATH is not created for nothing. The printed report is identical with or without the flag. Messages
+left out are counted on one stderr line by reason. Owner calls: mail never picks the network (the operator's
+`ledger.network` is passed through, and the database is the only judge); auto-replies are excluded (a stored inbound
+row would make the person read as awaiting a reply in `soc needs-reply`); bounces are slice 17's; the quoted original
+stays in `text` as received; a thread shared by two sends takes the newest ledger. PATH must be a UTF-8 file in a
+writable directory (else exit 3 before any connection) and must differ from `--sent`, `--suppress-file`,
+`--suppress-out` and `--cursor-file` (else exit 2). A write failure exits 4 with the report printed, stderr naming
+the reply ids, and the cursor NOT advanced, so the next run meets the same messages again. One writer at a time.
 
 The pass is read-only like `fetch_new` (`EXAMINE`, `BODY.PEEK[]`, no `STORE`, `EXPUNGE` or `APPEND`),
 never calls `append_sent` (only `send --append-sent` does), and needs no SMTP settings. The `--sent` file is the one `send --sent-out`
@@ -420,7 +452,7 @@ reports another UIDVALIDITY the pass exits 3 with the file untouched and nothing
 file, and deleting it restarts from UID 0 (there is no automatic reset). `--cursor-file` cannot be
 combined with `--after-uid` or `--uidvalidity` (exit 2). One mailbox per file, one writer at a time (no locking).
 
-Not here: persisting messages, threads or suppressions in the ledger,
+Not here: running `soc inbound` from `scout_mail`, persisting messages, threads or suppressions in a database,
 un-suppressing an address, appending a Sent copy, working-hours rules, and any admin action.
 
 ## Tests
