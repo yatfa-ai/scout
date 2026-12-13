@@ -12,7 +12,10 @@ from unittest import mock
 
 from scout_mail import append_sent, build_message, ConfigError, DeliveryError, SmtpConfig, SuppressedRecipient, parse_sent, run_send_pass
 from scout_mail.__main__ import main
-from scout_mail.quota import format_sent_at, gap_wait, latest_sent_at, parse_sent_at, remaining, sent_in_window, undated
+from scout_mail.quota import (
+    earliest_sent_at, format_sent_at, gap_wait, latest_sent_at, parse_sent_at, ramp_day, ramped_quota, remaining,
+    sent_in_window, undated,
+)
 
 from .fake_imap import FakeImapServer
 from .fake_smtp import FakeSmtpServer
@@ -1483,6 +1486,157 @@ class QuotaCliTest(unittest.TestCase):
         results = json.loads(out)
         self.assertEqual((code, self.sleeps, statuses(results)), (0, [500], ['sent', 'deferred']))
         self.assertIn('quota of 2', results[1]['detail'])
+
+
+class RampCliTest(QuotaCliTest):
+    """`send --quota N --ramp-days D` through the CLI (reuses QuotaCliTest's helpers; its own tests are skipped here)."""
+
+    def day_two_file(self):
+        # The oldest record is 25 hours old (day 2 of the ramp, outside the 24-hour window); 3 are in the window.
+        self.write_sent([old_entry(1, 25 * 3600), old_entry(2, 3600), old_entry(3, 1800), old_entry(4, 60)])
+
+    def test_a_day_two_file_defers_beyond_the_ramped_quota_minus_the_window_count(self):
+        self.day_two_file()
+        items = [item(n) for n in range(10, 22)]
+        with FakeSmtpServer() as server:
+            code, out, err = self.send(server, items, '--quota', '30', '--ramp-days', '5')
+            count = received(server)
+        results = json.loads(out)
+        # ramped quota 12 on day 2, 3 already sent in the window: 9 go, 3 wait.
+        self.assertEqual((code, err, count), (0, '', 9))
+        self.assertEqual(statuses(results), ['sent'] * 9 + ['deferred'] * 3)
+        self.assertEqual(
+            results[9]['detail'],
+            'over the ramped quota of 12 (day 2 of 5, ceiling 30) per 86400 seconds (3 already sent in that window)',
+        )
+
+    def test_a_dry_run_predicts_the_real_pass_and_writes_nothing(self):
+        self.day_two_file()
+        items = [item(n) for n in range(10, 22)]
+        with open(self.sent_out, encoding='utf-8') as handle:
+            before = handle.read()
+        with mock.patch.object(socket, 'socket', side_effect=_no_network):
+            code, out, err = self.run_cli(
+                ['send', '-', '--sent-out', self.sent_out, '--quota', '30', '--ramp-days', '5'], items
+            )
+        results = json.loads(out)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(statuses(results), ['dry_run'] * 9 + ['deferred'] * 3)
+        self.assertIn('ramped quota of 12 (day 2 of 5, ceiling 30)', results[9]['detail'])
+        with open(self.sent_out, encoding='utf-8') as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_no_record_is_day_one_and_the_first_pass_sends_the_first_step_only(self):
+        with FakeSmtpServer() as server:
+            code, out, _ = self.send(server, [item(n) for n in range(1, 10)], '--quota', '30', '--ramp-days', '5')
+            count = received(server)
+        results = json.loads(out)
+        self.assertEqual((code, count), (0, 6))
+        self.assertEqual(statuses(results), ['sent'] * 6 + ['deferred'] * 3)
+        self.assertIn('ramped quota of 6 (day 1 of 5, ceiling 30)', results[6]['detail'])
+        self.assertIn('(0 already sent in that window)', results[6]['detail'])
+
+    def test_after_the_ramp_the_whole_quota_is_in_force_with_the_plain_wording(self):
+        self.write_sent([old_entry(1, 9 * 86400)] + [old_entry(n, 600) for n in range(2, 32)])
+        with FakeSmtpServer() as server:
+            code, out, _ = self.send(server, [item(100)], '--quota', '30', '--ramp-days', '5')
+            count = received(server)
+        self.assertEqual((code, count, statuses(json.loads(out))), (0, 0, ['deferred']))
+        self.assertIn('over the ramped quota of 30 (day 5 of 5, ceiling 30)', json.loads(out)[0]['detail'])
+
+    def test_a_per_pass_limit_below_the_ramped_balance_keeps_its_own_wording(self):
+        with FakeSmtpServer() as server:
+            code, out, _ = self.send(server, [item(1), item(2), item(3)], '--limit', '1', '--quota', '30', '--ramp-days', '5')
+        self.assertEqual(json.loads(out)[1]['detail'], 'over the per-pass limit of 1')
+
+    def test_ramp_days_without_quota_is_a_usage_error(self):
+        for argv in (['send', '-', '--sent-out', self.sent_out, '--ramp-days', '5'],
+                     ['send', '-', '--send', '--sent-out', self.sent_out, '--ramp-days', '5']):
+            with self.subTest(argv=argv):
+                code, out, err = self.run_cli(argv, [item(1)])
+                self.assertEqual((code, out), (2, ''))
+                self.assertIn('--ramp-days needs --quota', err)
+                self.assertIn('usage:', err)
+
+    def test_bad_ramp_days_values_are_usage_errors(self):
+        for value in ('0', 'abc', '-1', '2.5', '', '1e1'):
+            with self.subTest(value=value):
+                code, out, err = self.run_cli(
+                    ['send', '-', '--sent-out', self.sent_out, '--quota', '5', '--ramp-days', value], [item(1)]
+                )
+                self.assertEqual((code, out), (2, ''))
+                self.assertIn('--ramp-days needs a whole number, 1 or more', err)
+                self.assertIn('usage:', err)
+        code, out, err = self.run_cli(['send', '-', '--sent-out', self.sent_out, '--quota', '5', '--ramp-days'], [item(1)])
+        self.assertEqual((code, out), (2, ''))
+
+    def test_an_undated_record_still_exits_three_with_a_ramp(self):
+        self.write_sent([old_entry(1, 100), old_entry(2)])
+        with FakeSmtpServer() as server:
+            code, out, err = self.send(server, [item(1)], '--quota', '5', '--ramp-days', '3')
+            sessions = len(server.sessions)
+        self.assertEqual((code, out, sessions), (3, '', 0))
+        self.assertIn('no parseable sent_at', err)
+
+    def test_the_ramp_step_is_24_hours_whatever_the_quota_window_is(self):
+        # Oldest record 25 h old = day 2 even with a 1-hour window; nothing in that window, so 12 may go.
+        self.write_sent([old_entry(1, 25 * 3600)])
+        with FakeSmtpServer() as server:
+            code, out, _ = self.send(server, [item(n) for n in range(1, 15)], '--quota', '30', '--ramp-days', '5',
+                                     '--quota-window-seconds', '3600')
+            count = received(server)
+        self.assertEqual((code, count), (0, 12))
+        self.assertIn('day 2 of 5', json.loads(out)[12]['detail'])
+
+    def test_without_ramp_days_the_pass_is_unchanged(self):
+        self.day_two_file()
+        with FakeSmtpServer() as server:
+            code, out, _ = self.send(server, [item(n) for n in range(10, 40)], '--quota', '30')
+            count = received(server)
+        results = json.loads(out)
+        self.assertEqual((code, count), (0, 27))
+        self.assertEqual(results[27]['detail'], 'over the quota of 30 per 86400 seconds (3 already sent in that window)')
+
+
+# The inherited QuotaCliTest cases are not repeated for the ramp.
+for _name in [n for n in dir(QuotaCliTest) if n.startswith('test_')]:
+    if _name not in RampCliTest.__dict__:
+        setattr(RampCliTest, _name, None)
+
+
+class RampModuleTest(unittest.TestCase):
+    def test_a_quota_of_30_over_5_days_steps_6_12_18_24_30_and_stays_30(self):
+        earliest = NOW
+        values = [ramped_quota(30, 5, NOW + timedelta(days=d, hours=23), earliest) for d in range(8)]
+        self.assertEqual(values, [6, 12, 18, 24, 30, 30, 30, 30])
+
+    def test_the_step_changes_exactly_at_24_hours(self):
+        self.assertEqual(ramped_quota(30, 5, NOW + timedelta(seconds=86399), NOW), 6)
+        self.assertEqual(ramped_quota(30, 5, NOW + timedelta(seconds=86400), NOW), 12)
+
+    def test_a_quota_of_zero_stays_zero(self):
+        self.assertEqual([ramped_quota(0, 5, NOW + timedelta(days=d), NOW) for d in range(7)], [0] * 7)
+
+    def test_no_record_is_day_one(self):
+        self.assertEqual(ramp_day(NOW, None), 1)
+        self.assertEqual(ramped_quota(30, 5, NOW, None), 6)
+
+    def test_a_future_stamped_earliest_is_day_one(self):
+        future = NOW + timedelta(days=3)
+        self.assertEqual(ramp_day(NOW, future), 1)
+        self.assertEqual(ramped_quota(30, 5, NOW, future), 6)
+
+    def test_rounding_is_up(self):
+        self.assertEqual([ramped_quota(10, 3, NOW + timedelta(days=d), NOW) for d in range(4)], [4, 7, 10, 10])
+
+    def test_a_ramp_of_one_day_is_the_whole_quota(self):
+        self.assertEqual([ramped_quota(7, 1, NOW + timedelta(days=d), NOW) for d in range(3)], [7, 7, 7])
+
+    def test_earliest_sent_at_is_the_oldest_parseable_stamp_and_ignores_the_rest(self):
+        entries = [old_entry(1, 900), None, {'sent_at': 'yesterday'}, old_entry(2, 30), old_entry(3, 4000), {}]
+        self.assertEqual(earliest_sent_at(entries), NOW - timedelta(seconds=4000))
+        self.assertIsNone(earliest_sent_at([None, {'sent_at': 'x'}, old_entry(1)]))
+        self.assertIsNone(earliest_sent_at([]))
 
 
 class QuotaModuleTest(unittest.TestCase):
