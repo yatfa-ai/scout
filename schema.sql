@@ -350,3 +350,36 @@ CREATE UNIQUE INDEX IF NOT EXISTS templates_campaign_name_uniq ON templates(camp
 -- `soc person --attr/--attrs` checks both before it writes. The database itself only requires the
 -- column to be a JSON object (NOT NULL, default `{}`), so an old row reads as `{}`, never NULL.
 ALTER TABLE people ADD COLUMN IF NOT EXISTS attributes jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(attributes) = 'object');
+
+-- Posts: what a person has published, one row per post, comment or repost. STORAGE ONLY. Nothing
+-- reads this table to render, approve or send anything, "one text, one approval" is untouched, and
+-- no credentials live here: how the rows are collected stays in the private add-on, this is only
+-- where they land (`soc post` writes one, `soc posts` reads them, `soc export` / bin/import.mjs
+-- back them up and restore them).
+--
+-- `url` is the post's own address and the key `soc post` upserts on (posts_url_uniq): the same post
+-- seen twice is one row. It is also the join key to `interactions.post_url`, which is plain text with
+-- no foreign key, so a post and a message about it meet on equal strings only. `person` is a real
+-- foreign key to people(id), like every other REFERENCES in this file with no ON DELETE: deleting a
+-- person who still has posts is refused by the database. `kind` is this table's OWN vocabulary
+-- (post, comment, repost), deliberately independent of the kind sets `drafts` and `templates` take;
+-- widening it is one CHECK edit.
+--
+-- `published_at` is nullable ON PURPOSE and is never filled with now(): a post whose date was not
+-- observed has no date, and NULL says so (`collected_at` is when WE stored it, a different fact).
+-- `reactions` and `comments` are the counts as last seen (NULL = not observed, 0 = observed zero).
+-- `parent_url` is what a comment or repost answers or repeats, when known.
+CREATE TABLE IF NOT EXISTS posts (
+  id           bigserial PRIMARY KEY,
+  person       text NOT NULL REFERENCES people(id),
+  url          text NOT NULL,
+  kind         text NOT NULL CHECK (kind IN ('post','comment','repost')),
+  text         text,
+  published_at timestamptz,
+  reactions    integer CHECK (reactions >= 0),
+  comments     integer CHECK (comments >= 0),
+  parent_url   text,
+  collected_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS posts_url_uniq ON posts(url);
+CREATE INDEX IF NOT EXISTS posts_person_published_idx ON posts(person, published_at);

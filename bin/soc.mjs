@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeFlag, makeGuards } from '../lib/cli.mjs';
 import { inboundId } from '../lib/interaction-id.mjs';
+import { POST_KINDS } from '../lib/posts.mjs';
 import { placeholderProblem, renderTemplate, TEMPLATE_NETWORKS, TEMPLATE_KINDS } from '../lib/template.mjs';
 
 // lib/db.mjs opens a connection pool at module load and throws without a DATABASE_URL, so it is
@@ -149,6 +150,61 @@ function unknownFlagMessage(name) {
   }
   return null;
 }
+
+// ---- soc post / soc posts: the parts the two commands share ------------------------------------
+//
+// `posts` (schema.sql) is storage only. The kind vocabulary is the table's own (post, comment,
+// repost) and is NOT drafts' or templates': the CHECK in schema.sql and this list are the two
+// places to edit to widen it (the list lives in lib/posts.mjs, which bin/import.mjs reads too).
+// An ISO 8601 date or date-time is checked HERE, before any query, so a typo is a usage refusal
+// (exit 2) and never a raw database error at exit 1. A value with no zone is read as UTC, so the
+// result does not depend on the database session's timezone; a date alone is midnight UTC. The
+// calendar is checked too (2026-02-30 is refused, not rolled into March).
+const ISO_8601 = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.](\d{1,9}))?)?)?(Z|[+-]\d{2}(?::?\d{2})?)?$/i;
+function parseIso8601(v) {
+  const m = ISO_8601.exec(v);
+  if (!m) return null;
+  const [, y, mo, d, h = '0', mi = '0', s = '0'] = m;
+  if (m[4] === undefined && m[8] !== undefined) return null;      // a zone needs a time
+  const probe = new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +s));
+  if (probe.getUTCFullYear() !== +y || probe.getUTCMonth() !== +mo - 1 || probe.getUTCDate() !== +d
+      || +h > 23 || +mi > 59 || +s > 59) return null;
+  let zone = 'Z';
+  if (m[8] !== undefined && m[8].toUpperCase() !== 'Z') {
+    const z = /^([+-])(\d{2}):?(\d{2})?$/.exec(m[8]);
+    if (!z || +z[2] > 23 || +(z[3] ?? 0) > 59) return null;
+    zone = `${z[1]}${z[2]}:${z[3] ?? '00'}`;
+  }
+  const frac = m[7] ? '.' + m[7] : '';
+  return `${y}-${mo}-${d}T${h.padStart(2, '0')}:${mi.padStart(2, '0')}:${s.padStart(2, '0')}${frac}${zone}`;
+}
+
+// A flag that must carry a value when present. `rest.includes` and not `flag()` alone: makeFlag
+// returns undefined for a trailing flag, which would make a valueless flag look absent.
+const optionalValue = (name, what) => (rest.includes('--' + name) ? need(flag(name), `--${name} ${what}`) : null);
+const usage = msg => { console.error(msg); process.exit(2); };
+
+// A non-negative whole number that fits the `integer` column, or a usage refusal naming the flag.
+const countFlag = name => {
+  const v = optionalValue(name, '<n>');
+  if (v === null) return null;
+  if (!/^\d{1,10}$/.test(v) || Number(v) > 2147483647) usage(`--${name} "${v}": expected a non-negative whole number`);
+  return Number(v);
+};
+
+const isoFlag = name => {
+  const v = optionalValue(name, '<ISO 8601>');
+  if (v === null) return null;
+  const iso = parseIso8601(v);
+  if (iso === null) usage(`--${name} "${v}": expected an ISO 8601 date or date-time, e.g. 2026-12-01 or 2026-12-01T09:30:00Z`);
+  return iso;
+};
+
+const kindFlag = required => {
+  const v = required ? need(flag('kind'), '--kind post|comment|repost') : optionalValue('kind', 'post|comment|repost');
+  if (v !== null && !POST_KINDS.includes(v)) usage(`--kind "${v}": expected ${POST_KINDS.join(', ')}`);
+  return v;
+};
 
 // ---- soc inbound: the parts the single report and the --file batch share ------------------------
 //
@@ -1256,11 +1312,95 @@ const commands = {
     out('ok');
   },
 
+  // soc post --person <id> --url <u> --kind post|comment|repost [--text <t> | --text-file <path>] [--published-at <ISO 8601>] [--reactions <n>] [--comments <n>] [--parent-url <u>]
+  //
+  // Store one thing a person published (`posts`, schema.sql): STORAGE ONLY, nothing reads it to
+  // render, approve or send. An upsert on the url (posts_url_uniq), the shape of `soc inbound`:
+  // it prints {id, url, inserted} and `inserted: false` says the url was already stored.
+  //   * Re-running REFRESHES text, the two counts, published_at and parent_url, each only when the
+  //     flag is given (coalesce(excluded, stored)): a re-run that omits --text keeps the text, and
+  //     there is no flag that clears a column. published_at is never filled with now().
+  //   * It never changes person or kind. The same url under another person or kind is exit 3
+  //     naming both the stored and the given pair, and nothing is written.
+  //   * An unknown --person is exit 3, no row. A missing flag, a bad --kind, a count that is not a
+  //     non-negative whole number, an unparseable --published-at, or --text with --text-file is exit
+  //     2, decided before the first query.
+  // ⚠️ `rest.includes` and not `flag()` alone (see optionalValue): a trailing flag must be a usage
+  // refusal, not "leave it".
+  async post() {
+    const person = need(flag('person'), '--person <id>');
+    const url = need(flag('url'), '--url <url>');
+    const kind = kindFlag(true);
+    if (rest.includes('--text') && rest.includes('--text-file')) usage('give --text or --text-file, not both');
+    let text = optionalValue('text', '<text>');
+    const textFile = optionalValue('text-file', '<path>');
+    if (textFile !== null) {
+      try { text = fs.readFileSync(textFile, 'utf8').trim(); }
+      catch (e) { usage(`--text-file ${textFile}: ${e.message}`); }
+    }
+    const publishedAt = isoFlag('published-at');
+    const reactions = countFlag('reactions');
+    const comments = countFlag('comments');
+    const parentUrl = optionalValue('parent-url', '<url>');
+
+    if (!await one(`select id from people where id = $1`, [person])) {
+      console.error(`no such person "${person}": add them with soc person first`);
+      process.exit(3);
+    }
+    // One statement: the update arm runs only for the SAME person and kind, so a url that is
+    // already stored under another pair returns no row (and is told apart below) instead of
+    // being quietly re-pointed. `xmax = 0` is true for a freshly inserted row only.
+    const rows = await q(
+      `insert into posts (person, url, kind, text, published_at, reactions, comments, parent_url)
+       values ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8)
+       on conflict (url) do update set
+         text         = coalesce(excluded.text, posts.text),
+         published_at = coalesce(excluded.published_at, posts.published_at),
+         reactions    = coalesce(excluded.reactions, posts.reactions),
+         comments     = coalesce(excluded.comments, posts.comments),
+         parent_url   = coalesce(excluded.parent_url, posts.parent_url)
+       where posts.person = excluded.person and posts.kind = excluded.kind
+       returning id, url, (xmax = 0) as inserted`,
+      [person, url, kind, text, publishedAt, reactions, comments, parentUrl]);
+    if (rows.length === 0) {
+      const held = await one(`select person, kind from posts where url = $1`, [url]);
+      console.error(`${url} is already stored as a ${held.kind} by "${held.person}"; refusing to store it as a ${kind} by "${person}": a post's person and kind are never changed`);
+      process.exit(3);
+    }
+    out(rows[0]);
+  },
+
+  // soc posts [--person <id>] [--kind post|comment|repost] [--since <ISO 8601>] [--limit <n>]
+  //
+  // Read-only: a JSON array of stored posts, newest published_at first, undated rows LAST, id
+  // descending as the tiebreak. --since is an INCLUSIVE lower bound on published_at and therefore
+  // leaves out every undated row. Default --limit 50, at most 500; anything else is exit 2.
+  async posts() {
+    const person = optionalValue('person', '<id>');
+    const kind = kindFlag(false);
+    const since = isoFlag('since');
+    let limit = 50;
+    if (rest.includes('--limit')) {
+      const v = need(flag('limit'), '--limit <n>');
+      if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 500) usage(`--limit "${v}": expected a whole number from 1 to 500`);
+      limit = Number(v);
+    }
+    out(await q(
+      `select id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at
+         from posts
+        where ($1::text is null or person = $1)
+          and ($2::text is null or kind = $2)
+          and ($3::timestamptz is null or published_at >= $3::timestamptz)
+        order by published_at desc nulls last, id desc
+        limit $4`,
+      [person, kind, since, limit]));
+  },
+
   // soc export — JSONL backup into the data directory (SCOUT_DATA_DIR, default ./data)
   async export() {
     const dir = flag('dir', db.dataDir);
     fs.mkdirSync(dir, { recursive: true });
-    for (const [t, order] of [['addons', 'name'], ['people', 'id'], ['campaigns', 'id'], ['templates', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
+    for (const [t, order] of [['addons', 'name'], ['people', 'id'], ['posts', 'id'], ['campaigns', 'id'], ['templates', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
       const rows = await q(`select * from ${t} order by ${order}`);
       fs.writeFileSync(path.join(dir, t + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
     }
@@ -1308,6 +1448,8 @@ const commands = {
   inbound --network --text [--id --person --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes are given, which leave the status alone. Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
+  post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
+  posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at; --since is inclusive and drops undated rows; --limit defaults to 50, max 500 (exit 2 otherwise)
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);
   },
 };

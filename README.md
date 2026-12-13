@@ -213,7 +213,7 @@ runs. `npm test` is untouched: `node --test` discovers JS tests only.
 ## Backup and restore
 
 ```sh
-node bin/soc.mjs export         # addons, people, campaigns, templates, interactions, questions, drafts, ledger, leads -> data/*.jsonl
+node bin/soc.mjs export         # addons, people, posts, campaigns, templates, interactions, questions, drafts, ledger, leads -> data/*.jsonl
 node bin/import.mjs             # load them all back, campaigns before the templates and drafts naming them (safe to re-run)
 ```
 
@@ -240,6 +240,7 @@ record rolls back everything and exits 1.
 | `templates.jsonl` | `campaign` (the campaign **name**), `name`, `network`, `kind`, `body` | `id` — carry it only for a dump's own template. `status` → `waiting` (only `draft` or `waiting` without an `id`). `campaign_id` may ride beside `campaign` and must agree with it. `approved_at` → NULL; `created_at` → now |
 | `drafts.jsonl` | `network`, `kind`, `body` | `id` — see below. `campaign` — the campaign **name**, resolved to `campaign_id`: the campaigns file is read first, so the name may be one you import in the same run or one already in the database. `status` → `waiting`; `created_at` → now; every other column → NULL |
 | `interactions.jsonl` | `network` (`linkedin`, `x` or `reddit`), `direction` (`in` or `out`), `kind`, `ts` | `id` — carry it only for a dump's own row. `person` (must already be in `people`), `post_url`, `parent_url`, `text`, `note` → NULL. `campaign` — the campaign **name**, resolved to `campaign_id` exactly as for drafts, so the past contact shows under that campaign; absent → NULL |
+| `posts.jsonl` | `person` (must already be in `people`), `url`, `kind` (`post`, `comment` or `repost`) | `id` — carry it only for a dump's own post. Without it the post is keyed by its `url`, and a re-run keeps the one already in the database. `text`, `published_at`, `reactions`, `comments`, `parent_url` → NULL (a missing date stays missing, it is never filled with now); `collected_at` → now |
 
 A draft you write yourself has no `id`: it is inserted as a new row unless a draft with the same
 `network`, `kind`, `target_person`, `body` and `campaign_id` already exists (NULL matches NULL), in
@@ -287,7 +288,7 @@ a row that carries an `id` is a restore, exactly as before.
 ```
 
 `node bin/import.mjs` prints `imported:` with the row counts per table, then the number of skipped
-duplicate drafts, templates and interactions when there were any.
+duplicate drafts, templates, interactions and posts when there were any.
 
 ## Templates
 
@@ -355,6 +356,29 @@ naming the token, before anything is written. Giving attributes without `--statu
 person's status alone; a bare `soc person` still resets it to `watching`, as before. They are exported
 and restored with everything else (an old dump, or a record you wrote yourself without the key,
 restores as `{}`), and the Django admin shows them on a person's page as a JSON box.
+
+## Posts
+
+What a person has published, one row per post, comment or repost (`posts`). **Storage only:**
+nothing reads it to render, approve or send anything, and collecting posts stays in the private
+add-on — this is just where they land and how you read them back.
+
+```sh
+node bin/soc.mjs post --person ann --url https://example.com/p/1 --kind post \
+  --text "…" --published-at 2026-12-01T09:30:00Z --reactions 12 --comments 3   # or --text-file f.txt, --parent-url u
+node bin/soc.mjs posts [--person ann] [--kind comment] [--since 2026-12-01] [--limit 50]
+```
+
+`soc post` is keyed by `--url`: running it again refreshes `text`, the two counts, `published_at` and
+`parent_url`, each only when you give it, and prints `inserted: false`. It never changes a post's
+person or kind — the same url under another person or kind is refused (exit 3), as is an unknown
+`--person`. A missing flag, a `--kind` other than `post`, `comment` or `repost`, a count that is not a
+non-negative whole number or an unparseable `--published-at` (ISO 8601; no zone means UTC) is a usage
+refusal (exit 2). `published_at` stays empty when you do not know it — it is never filled with now.
+`soc posts` is read-only and prints newest `published_at` first, undated posts last; `--since` is an
+inclusive lower bound and leaves out undated posts; `--limit` defaults to 50 (at most 500). A post's
+`url` is the join key to `interactions.post_url` (plain text, no foreign key). The posts are in
+`soc export` and `bin/import.mjs` restores them; neither command is part of the add-on contract.
 
 ## Lead funnel
 
