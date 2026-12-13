@@ -93,7 +93,10 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
 - **`/` and `/queue/` — the approval queue**, the only surface that writes `drafts`: approve,
   unapprove, edit and skip, each a form POST through the same guarded transitions as the Node
   web app (`web/server.mjs`, the parity reference). `/` redirects there, and for a visitor who
-  is not logged in it ends at the admin login and comes back to the queue afterwards.
+  is not logged in it ends at the admin login and comes back to the queue afterwards. An approved
+  draft is stamped *held* instead of *agent will send* while its campaign is paused or done, and
+  also while an active campaign's send window is closed (judged by the database's own clock with
+  the rule `soc approved` applies, so the stamp and the hand-out agree); Approve stays allowed.
 - **`/queue/templates/` — template approval**, on its own page (the *Templates* link in the
   queue's nav): *Approve* / *Withdraw approval* for a stored message template's text, one guarded
   `UPDATE` of one `templates` row each. It approves the text once, creates no draft and sends
