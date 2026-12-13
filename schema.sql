@@ -383,3 +383,34 @@ CREATE TABLE IF NOT EXISTS posts (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS posts_url_uniq ON posts(url);
 CREATE INDEX IF NOT EXISTS posts_person_published_idx ON posts(person, published_at);
+
+-- Contact points: where a person can be reached, one row per (channel, address). STORAGE ONLY.
+-- Nothing reads this table to render, approve or send anything, it holds no credentials, and
+-- address collection stays outside Scout: a row exists because an operator (or an importer they
+-- wrote) filed it with `soc contact`, never because Scout looked anything up.
+--
+-- `channel` is a free lowercase token on purpose (`email`, `phone`, ...): it is independent of the
+-- `network` CHECK sets on people/drafts/templates/interactions, so adding a channel needs no
+-- schema change and widening people.network stays a separate decision. `address` is stored as
+-- given (trimmed by `soc contact`); the database only refuses a blank one.
+--
+-- ONE ADDRESS BELONGS TO ONE PERSON: contact_points_channel_address_uniq is unique on
+-- (channel, lower(address)), so the same address under another person is refused by the database
+-- and not only by the console (the duplicate-contact guard). Case is folded because an address
+-- differing only in case is the same mailbox for every practical purpose.
+--
+-- `status` is the contact point's own state: `active` (the default), `bounced` or `opted_out`,
+-- with `status_reason` for why. Nothing sets it automatically. No ON DELETE, like every other
+-- REFERENCES in this file: deleting a person who still has contact points is refused.
+CREATE TABLE IF NOT EXISTS contact_points (
+  id            bigserial PRIMARY KEY,
+  person        text NOT NULL REFERENCES people(id),
+  channel       text NOT NULL CHECK (channel ~ '^[a-z][a-z0-9_-]*$'),
+  address       text NOT NULL CHECK (btrim(address) <> ''),
+  label         text,
+  status        text NOT NULL DEFAULT 'active' CHECK (status IN ('active','bounced','opted_out')),
+  status_reason text,
+  created_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS contact_points_channel_address_uniq ON contact_points(channel, lower(address));
+CREATE INDEX IF NOT EXISTS contact_points_person_idx ON contact_points(person);

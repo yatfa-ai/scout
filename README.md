@@ -213,7 +213,7 @@ runs. `npm test` is untouched: `node --test` discovers JS tests only.
 ## Backup and restore
 
 ```sh
-node bin/soc.mjs export         # addons, people, posts, campaigns, templates, interactions, questions, drafts, ledger, leads -> data/*.jsonl
+node bin/soc.mjs export         # addons, people, posts, contact_points, campaigns, templates, interactions, questions, drafts, ledger, leads -> data/*.jsonl
 node bin/import.mjs             # load them all back, campaigns before the templates and drafts naming them (safe to re-run)
 ```
 
@@ -236,11 +236,15 @@ record rolls back everything and exits 1.
 | File | Required | Optional keys, and what an absent one becomes |
 |------|----------|-----------------------------------------------|
 | `people.jsonl` | `id`, `name`, `network` | `status` → `watching`; `attributes` → `{}` (a JSON object of string values, see *Templates*); `profile`, `headline`, `followers`, `segment`, `relevance`, `first_seen` → NULL |
+| `contact_points.jsonl` | `person` (must already be in `people`), `channel` (a lowercase token such as `email`), `address` | `id` — carry it only for a dump's own row. `label`, `status_reason` → NULL; `status` → `active` (or `bounced`, `opted_out`); `created_at` → now. Keyed by (`channel`, address ignoring case): a re-run inserts nothing, and an address already stored for **another** person rolls the whole import back naming both |
 | `campaigns.jsonl` | `name` | `id` — carry it only for a dump's own campaign. Without it the campaign is keyed by its name, and a re-run keeps the one already in the database. `purpose`, `daily_cap`, `min_gap_min`, `ramp_days` → NULL; `status` → `active`; `created_at` → now |
 | `templates.jsonl` | `campaign` (the campaign **name**), `name`, `network`, `kind`, `body` | `id` — carry it only for a dump's own template. `status` → `waiting` (only `draft` or `waiting` without an `id`). `campaign_id` may ride beside `campaign` and must agree with it. `approved_at` → NULL; `created_at` → now |
 | `drafts.jsonl` | `network`, `kind`, `body` | `id` — see below. `campaign` — the campaign **name**, resolved to `campaign_id`: the campaigns file is read first, so the name may be one you import in the same run or one already in the database. `status` → `waiting`; `created_at` → now; every other column → NULL |
 | `interactions.jsonl` | `network` (`linkedin`, `x` or `reddit`), `direction` (`in` or `out`), `kind`, `ts` | `id` — carry it only for a dump's own row. `person` (must already be in `people`), `post_url`, `parent_url`, `text`, `note` → NULL. `campaign` — the campaign **name**, resolved to `campaign_id` exactly as for drafts, so the past contact shows under that campaign; absent → NULL |
 | `posts.jsonl` | `person` (must already be in `people`), `url`, `kind` (`post`, `comment` or `repost`) | `id` — carry it only for a dump's own post. Without it the post is keyed by its `url`, and a re-run keeps the one already in the database. `text`, `published_at`, `reactions`, `comments`, `parent_url` → NULL (a missing date stays missing, it is never filled with now); `collected_at` → now |
+
+Contact points (`soc contact`, `soc contacts`) are storage only: one address belongs to one person, and
+nothing reads them to approve or send. Collecting addresses stays outside Scout.
 
 A draft you write yourself has no `id`: it is inserted as a new row unless a draft with the same
 `network`, `kind`, `target_person`, `body` and `campaign_id` already exists (NULL matches NULL), in

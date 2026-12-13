@@ -1,4 +1,4 @@
-// Restore from JSONL backups (addons, people, posts, campaigns, templates, drafts, interactions, questions, ledger, leads) written by `soc export`,
+// Restore from JSONL backups (addons, people, posts, contact_points, campaigns, templates, drafts, interactions, questions, ledger, leads) written by `soc export`,
 // or load records an operator wrote themselves in the same shape (README: "Importing your own records"):
 // people, posts, campaigns, drafts, templates and interactions may all arrive without an id (an interaction
 // without one is past contact history: its id is derived, see lib/interaction-id.mjs).
@@ -112,6 +112,57 @@ try {
     if (!inserted.rows.length) skippedPosts++;
   }
   await cli.query(`select setval(pg_get_serial_sequence('posts','id'), max(id)) from posts having max(id) is not null`);
+
+  // contact points after people: contact_points.person points at them. A record WITH an id is a
+  // restore: ids are kept, the sequence moves past them, and EVERY column rides in the explicit list
+  // because `soc export` is `select *` -- a column left out here is dropped on restore with exit 0
+  // (the class this file's other legs enumerate; `status_reason` is the one a hand-written leg
+  // forgets). `created_at` is the dump's own. `on conflict (id) do nothing` keeps a re-run harmless.
+  //
+  // A record WITHOUT an id is one the operator wrote (README: "Importing your own records"): `person`,
+  // `channel` and `address` are required, `status` defaults to active, label and reason to NULL. It
+  // is checked BEFORE it is written and names its line: an unknown person (not in people.jsonl and
+  // not in this database) rolls the whole import back, and so does an address (channel plus
+  // lower(address)) already owned by ANOTHER person, naming both. It is inserted by that key with
+  // `do nothing`, so a re-run inserts 0 and a contact point already in this database is kept as the
+  // operator has it. A restore record whose address collides with another person's is refused by
+  // the unique index and rolls the import back, like any other constraint.
+  const CONTACT_STATUSES = ['active', 'bounced', 'opted_out'];
+  let skippedContacts = 0;
+  for (const { line, row: r } of readLines('contact_points')) {
+    if (r.id != null) {
+      await cli.query(
+        `insert into contact_points (id,person,channel,address,label,status,status_reason,created_at)
+         values ($1,$2,$3,$4,$5,$6,$7,coalesce($8::timestamptz,now())) on conflict (id) do nothing`,
+        [r.id, r.person, r.channel, r.address, r.label ?? null, r.status ?? 'active', r.status_reason ?? null, r.created_at ?? null]);
+      continue;
+    }
+    const where = `contact_points.jsonl line ${line}`;
+    for (const k of ['person', 'channel', 'address']) {
+      if (typeof r[k] !== 'string' || r[k].trim() === '') throw new Error(`${where}: a contact point without an id needs a non-empty "${k}"`);
+    }
+    for (const k of ['label', 'status_reason']) {
+      if (r[k] != null && typeof r[k] !== 'string') throw new Error(`${where}: "${k}" must be a string`);
+    }
+    if (!/^[a-z][a-z0-9_-]*$/.test(r.channel)) throw new Error(`${where}: channel "${r.channel}": expected a lowercase token matching [a-z][a-z0-9_-]*`);
+    const status = r.status ?? 'active';
+    if (!CONTACT_STATUSES.includes(status)) throw new Error(`${where}: status "${status}": expected ${CONTACT_STATUSES.join(', ')}`);
+    if (!(await cli.query(`select 1 from people where id = $1`, [r.person])).rows.length) {
+      throw new Error(`${where}: person "${r.person}" is not in people.jsonl and not in this database`);
+    }
+    const address = r.address.trim();
+    const owner = (await cli.query(
+      `select person from contact_points where channel = $1 and lower(address) = lower($2)`, [r.channel, address])).rows[0];
+    if (owner && owner.person !== r.person) {
+      throw new Error(`${where}: ${r.channel} address "${address}" already belongs to person ${owner.person}, not ${r.person}`);
+    }
+    const inserted = await cli.query(
+      `insert into contact_points (person,channel,address,label,status,status_reason,created_at)
+       values ($1,$2,$3,$4,$5,$6,coalesce($7::timestamptz,now())) on conflict (channel, lower(address)) do nothing returning id`,
+      [r.person, r.channel, address, r.label ?? null, status, r.status_reason ?? null, r.created_at ?? null]);
+    if (!inserted.rows.length) skippedContacts++;
+  }
+  await cli.query(`select setval(pg_get_serial_sequence('contact_points','id'), max(id)) from contact_points having max(id) is not null`);
 
   // campaigns before drafts: drafts.campaign_id points at them. Ids are kept (so each draft's
   // campaign_id still names the same campaign), the sequence moves past them. `created_at` is
@@ -388,7 +439,8 @@ try {
                             (select count(*) from drafts) d, (select count(*) from leads) ld,
                             (select count(*) from campaigns) c, (select count(*) from addons) a,
                             (select count(*) from templates) t,
-                            (select count(*) from posts) po`);
+                            (select count(*) from posts) po,
+                            (select count(*) from contact_points) cp`);
   console.log('imported:', JSON.stringify(c[0]));
   if (skippedDuplicates > 0) {
     console.log(`skipped ${skippedDuplicates} duplicate draft${skippedDuplicates === 1 ? '' : 's'} without an id `
@@ -400,6 +452,10 @@ try {
   }
   if (skippedPosts > 0) {
     console.log(`skipped ${skippedPosts} post${skippedPosts === 1 ? '' : 's'} (a post with that url is already stored; the one in the database is kept)`);
+  }
+  if (skippedContacts > 0) {
+    console.log(`skipped ${skippedContacts} contact point${skippedContacts === 1 ? '' : 's'} without an id `
+      + `(that address is already stored for that person)`);
   }
   if (skippedTemplates > 0) {
     console.log(`skipped ${skippedTemplates} template${skippedTemplates === 1 ? '' : 's'} without an id `
