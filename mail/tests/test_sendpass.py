@@ -7,10 +7,12 @@ import os
 import socket
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from scout_mail import append_sent, build_message, ConfigError, DeliveryError, SmtpConfig, SuppressedRecipient, parse_sent, run_send_pass
 from scout_mail.__main__ import main
+from scout_mail.quota import format_sent_at, parse_sent_at, remaining, sent_in_window, undated
 
 from .fake_imap import FakeImapServer
 from .fake_smtp import FakeSmtpServer
@@ -1060,3 +1062,243 @@ class AppendSentCliTest(unittest.TestCase):
         self.assertEqual(code, 4)
         with open(sent_out, encoding='utf-8') as handle:
             self.assertEqual([r['message_id'] for r in json.load(handle)], [json.loads(out)[0]['message_id']])
+
+
+NOW = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def stamp(seconds_ago):
+    return format_sent_at(NOW - timedelta(seconds=seconds_ago))
+
+
+def old_entry(n, seconds_ago=None):
+    value = {'thread': 't%d' % n, 'message_id': '<old-%d@example.org>' % n, 'to': ['x%d@example.net' % n]}
+    if seconds_ago is not None:
+        value['sent_at'] = stamp(seconds_ago)
+    return value
+
+
+class SentAtTest(unittest.TestCase):
+    def test_sent_out_records_carry_a_utc_sent_at_from_the_injected_clock_and_sync_still_reads_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out_path = os.path.join(directory, 'sent.json')
+            ticks = iter([NOW, NOW + timedelta(seconds=7)])
+            with FakeSmtpServer() as server:
+                env = {'SCOUT_SMTP_HOST': '127.0.0.1', 'SCOUT_SMTP_PORT': str(server.port), 'SCOUT_SMTP_SECURITY': 'none'}
+                with mock.patch.dict(os.environ, env, clear=True):
+                    code = main(
+                        ['send', '-', '--send', '--sent-out', out_path],
+                        stdin=io.StringIO(json.dumps([item(1), item(2)])),
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                        clock=lambda: next(ticks),
+                    )
+            self.assertEqual(code, 0)
+            with open(out_path, encoding='utf-8') as handle:
+                records = json.load(handle)
+            self.assertEqual([r['sent_at'] for r in records], ['2026-12-13T12:00:00Z', '2026-12-13T12:00:07Z'])
+            self.assertEqual([r.thread for r in parse_sent(records)], [1, 2])
+            # `sync --sent` and the --sent-out validation keep accepting a file that carries sent_at.
+            from scout_mail.__main__ import _open_sent_out
+
+            self.assertEqual(_open_sent_out(out_path), records)
+            sync_env = {
+                'SCOUT_ENV_FILE': os.path.join(directory, 'empty.env'),
+                'SCOUT_IMAP_HOST': '127.0.0.1',
+                'SCOUT_IMAP_SECURITY': 'none',
+                'SCOUT_IMAP_USER': 'scout',
+                'SCOUT_IMAP_PASSWORD': 'secret',
+            }
+            open(sync_env['SCOUT_ENV_FILE'], 'w').close()
+            with FakeImapServer(messages={}) as imap, mock.patch.dict(os.environ, dict(sync_env, SCOUT_IMAP_PORT=str(imap.port)), clear=True):
+                out, err = io.StringIO(), io.StringIO()
+                code = main(['sync', '--sent', out_path], stdin=io.StringIO(''), stdout=out, stderr=err)
+            self.assertEqual((code, err.getvalue()), (0, ''))
+
+
+class QuotaCliTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.sent_out = os.path.join(self.dir.name, 'sent.json')
+        self.now = NOW
+
+    def write_sent(self, entries):
+        with open(self.sent_out, 'w', encoding='utf-8') as handle:
+            json.dump(entries, handle)
+
+    def read_sent(self):
+        with open(self.sent_out, encoding='utf-8') as handle:
+            return json.load(handle)
+
+    def run_cli(self, argv, items, server=None):
+        env = {}
+        if server is not None:
+            env = {'SCOUT_SMTP_HOST': '127.0.0.1', 'SCOUT_SMTP_PORT': str(server.port), 'SCOUT_SMTP_SECURITY': 'none'}
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True):
+            code = main(
+                argv, stdin=io.StringIO(json.dumps(items)), stdout=out, stderr=err, clock=lambda: self.now
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def send(self, server, items, *flags):
+        return self.run_cli(['send', '-', '--send', '--sent-out', self.sent_out] + list(flags), items, server)
+
+    def test_two_consecutive_passes_with_a_quota_of_three_send_three_then_none(self):
+        items = [item(n) for n in range(1, 6)]
+        with FakeSmtpServer() as server:
+            code, out, err = self.send(server, items, '--limit', '20', '--quota', '3')
+            first = json.loads(out)
+            self.assertEqual((code, err, received(server)), (0, '', 3))
+            self.now = NOW + timedelta(hours=1)
+            code, out, err = self.send(server, items, '--limit', '20', '--quota', '3')
+            second = json.loads(out)
+            self.assertEqual((code, err, received(server)), (0, '', 3))
+        self.assertEqual(statuses(first), ['sent'] * 3 + ['deferred'] * 2)
+        self.assertEqual(statuses(second), ['deferred'] * 5)
+        self.assertEqual(len(self.read_sent()), 3)
+        for result in first[3:]:
+            self.assertIn('quota of 3', result['detail'])
+            self.assertIn('0 already sent', result['detail'])
+            self.assertNotIn('per-pass limit', result['detail'])
+        self.assertIn('3 already sent', second[0]['detail'])
+        self.assertIn('86400 seconds', second[0]['detail'])
+
+    def test_an_entry_just_older_than_the_window_stops_counting_at_the_boundary(self):
+        window = 3600
+        for age, expected in ((window - 1, 0), (window, 1), (window + 1, 1)):
+            with self.subTest(age=age):
+                self.write_sent([old_entry(1, age)])
+                with FakeSmtpServer() as server:
+                    code, out, _ = self.send(server, [item(1)], '--quota', '1', '--quota-window-seconds', str(window))
+                    count = received(server)
+                self.assertEqual((code, count), (0, expected))
+                self.assertEqual(statuses(json.loads(out)), ['sent' if expected else 'deferred'])
+
+    def test_a_per_pass_limit_below_the_quota_balance_still_binds_and_keeps_its_wording(self):
+        with FakeSmtpServer() as server:
+            code, out, err = self.send(server, [item(1), item(2), item(3)], '--limit', '1', '--quota', '5')
+            count = received(server)
+        self.assertEqual((code, err, count), (0, '', 1))
+        results = json.loads(out)
+        self.assertEqual(statuses(results), ['sent', 'deferred', 'deferred'])
+        self.assertEqual(results[1]['detail'], 'over the per-pass limit of 1')
+
+    def test_the_quota_balance_binds_when_it_is_below_the_per_pass_limit(self):
+        self.write_sent([old_entry(1, 60), old_entry(2, 120)])
+        with FakeSmtpServer() as server:
+            code, out, _ = self.send(server, [item(1), item(2), item(3)], '--limit', '3', '--quota', '3')
+            count = received(server)
+        self.assertEqual((code, count), (0, 1))
+        self.assertEqual(statuses(json.loads(out)), ['sent', 'deferred', 'deferred'])
+        self.assertIn('2 already sent', json.loads(out)[1]['detail'])
+
+    def test_a_dry_run_with_the_quota_used_up_reports_deferred_and_writes_nothing(self):
+        self.write_sent([old_entry(1, 10), old_entry(2, 20)])
+        with open(self.sent_out, encoding='utf-8') as handle:
+            before = handle.read()
+        with mock.patch.object(socket, 'socket', side_effect=_no_network):
+            code, out, err = self.run_cli(
+                ['send', '-', '--sent-out', self.sent_out, '--quota', '2'], [item(1), item(2)]
+            )
+        self.assertEqual((code, err), (0, ''))
+        results = json.loads(out)
+        self.assertEqual(statuses(results), ['deferred', 'deferred'])
+        self.assertIn('quota of 2', results[0]['detail'])
+        with open(self.sent_out, encoding='utf-8') as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_a_dry_run_with_room_predicts_the_real_pass_and_does_not_create_the_file(self):
+        code, out, _ = self.run_cli(['send', '-', '--sent-out', self.sent_out, '--quota', '1'], [item(1), item(2)])
+        self.assertEqual((code, statuses(json.loads(out))), (0, ['dry_run', 'deferred']))
+        self.assertFalse(os.path.exists(self.sent_out))
+
+    def test_quota_without_sent_out_is_a_usage_error(self):
+        for argv in (['send', '-', '--quota', '3'], ['send', '-', '--send', '--quota', '3']):
+            with self.subTest(argv=argv):
+                code, out, err = self.run_cli(argv, [item(1)])
+                self.assertEqual((code, out), (2, ''))
+                self.assertIn('--quota needs --sent-out', err)
+                self.assertIn('usage:', err)
+
+    def test_bad_quota_values_are_usage_errors(self):
+        for flags in (
+            ['--quota', '-1'], ['--quota', '2.5'], ['--quota', 'x'], ['--quota', ''], ['--quota'],
+            ['--quota', '1', '--quota-window-seconds', '0'], ['--quota', '1', '--quota-window-seconds', '-5'],
+            ['--quota', '1', '--quota-window-seconds', 'nan'], ['--quota', '1', '--quota-window-seconds', 'inf'],
+            ['--quota', '1', '--quota-window-seconds', 'x'], ['--quota-window-seconds', '60'],
+        ):
+            with self.subTest(flags=flags):
+                code, out, err = self.run_cli(['send', '-', '--sent-out', self.sent_out] + flags, [item(1)])
+                self.assertEqual((code, out), (2, ''))
+                self.assertIn('usage:', err)
+
+    def test_a_quota_of_zero_sends_nothing(self):
+        with FakeSmtpServer() as server:
+            code, out, _ = self.send(server, [item(1)], '--quota', '0')
+            count = received(server)
+        self.assertEqual((code, count, statuses(json.loads(out))), (0, 0, ['deferred']))
+
+    def test_a_legacy_entry_without_sent_at_exits_three_and_nothing_is_sent(self):
+        legacy = [old_entry(1, 30), old_entry(2), old_entry(3)]
+        legacy[2]['sent_at'] = 'yesterday'
+        self.write_sent(legacy)
+        for send in (True, False):
+            with self.subTest(send=send), FakeSmtpServer() as server:
+                if send:
+                    code, out, err = self.send(server, [item(1)], '--quota', '5')
+                else:
+                    code, out, err = self.run_cli(['send', '-', '--sent-out', self.sent_out, '--quota', '5'], [item(1)])
+                sessions = len(server.sessions)
+            self.assertEqual((code, out, sessions), (3, '', 0))
+            self.assertIn('2 records', err)
+            self.assertIn('no parseable sent_at', err)
+            self.assertIn('move that file aside', err)
+            self.assertIn('by hand', err)
+            self.assertEqual(self.read_sent(), legacy)
+
+    def test_without_a_quota_a_legacy_file_is_still_accepted_and_the_pass_is_unchanged(self):
+        self.write_sent([old_entry(1)])
+        with FakeSmtpServer() as server:
+            code, out, err = self.send(server, [item(1), item(2)], '--limit', '1')
+        results = json.loads(out)
+        self.assertEqual((code, err, statuses(results)), (0, '', ['sent', 'deferred']))
+        self.assertEqual(results[1]['detail'], 'over the per-pass limit of 1')
+        self.assertEqual(sorted(results[0]), ['detail', 'id', 'message_id', 'status'])
+
+    def test_a_real_pass_stamps_the_records_it_writes_so_the_next_pass_counts_them(self):
+        with FakeSmtpServer() as server:
+            self.send(server, [item(1)], '--quota', '2')
+            records = self.read_sent()
+            self.assertEqual([r['sent_at'] for r in records], ['2026-12-13T12:00:00Z'])
+            self.now = NOW + timedelta(seconds=86399)
+            code, out, _ = self.send(server, [item(2), item(3)], '--quota', '2')
+            self.assertEqual(statuses(json.loads(out)), ['sent', 'deferred'])
+            self.now = NOW + timedelta(seconds=86400)
+            code, out, _ = self.send(server, [item(4), item(5)], '--quota', '2')
+            self.assertEqual(statuses(json.loads(out)), ['sent', 'deferred'])
+            self.assertEqual(received(server), 3)
+
+
+class QuotaModuleTest(unittest.TestCase):
+    def test_sent_in_window_counts_only_entries_newer_than_the_window(self):
+        entries = [old_entry(1, 0), old_entry(2, 99), old_entry(3, 100), old_entry(4, 101)]
+        self.assertEqual(sent_in_window(entries, NOW, 100), 2)
+
+    def test_odd_entries_never_raise_and_are_not_counted(self):
+        entries = [old_entry(1, 5), None, 'text', 7, [], {'sent_at': 5}, {'sent_at': '2026-12-13 11:59:00'},
+                   {'sent_at': '2026-12-13T11:59:00+00:00'}, {'sent_at': '2026-13-45T99:99:99Z'}, {}]
+        self.assertEqual(sent_in_window(entries, NOW, 3600), 1)
+        self.assertEqual(undated(entries), 9)
+
+    def test_a_record_stamped_in_the_future_counts(self):
+        self.assertEqual(sent_in_window([{'sent_at': format_sent_at(NOW + timedelta(hours=1))}], NOW, 60), 1)
+
+    def test_remaining_never_goes_negative(self):
+        self.assertEqual([remaining(3, 0), remaining(3, 3), remaining(3, 9), remaining(0, 0)], [3, 0, 0, 0])
+
+    def test_sent_at_round_trips_in_utc(self):
+        local = datetime(2026, 12, 13, 14, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+        self.assertEqual(format_sent_at(local), '2026-12-13T12:00:00Z')
+        self.assertEqual(parse_sent_at('2026-12-13T12:00:00Z'), NOW)

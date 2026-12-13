@@ -5,7 +5,8 @@ is a dry run too unless `--send` is given (slices 1 to 7); `--append-sent` files
 real send by IMAP APPEND (slice 11). `sync` reads the mailbox read-only and prints a report (slice 8);
 `sync --suppress-out PATH` appends the newly bounced addresses to the file `send --suppress-file` reads
 (slice 12). `sync --cursor-file PATH` keeps the UID cursor (uidvalidity and after_uid) in a small JSON
-file between unattended runs (slice 13). Those are the only files `sync` writes.
+file between unattended runs (slice 13). Those are the only files `sync` writes. `send --quota N` keeps a
+send quota across passes, counted from the `sent_at` of the `--sent-out` records (slice 14).
 """
 
 import json
@@ -13,9 +14,11 @@ import os
 import stat
 import sys
 import tempfile
+from datetime import datetime, timezone
 
 from .imap import FetchError, load_imap_config
 from .message import MessageError, build_message
+from .quota import DEFAULT_WINDOW_SECONDS, format_sent_at, remaining, sent_in_window, undated
 from .render import render
 from .sendpass import run_send_pass
 from .sent import _same_mailbox, append_sent
@@ -28,12 +31,21 @@ USAGE = (
     '  attachment bodies elided. It opens no network connection and sends nothing.\n'
     '       python3 -m scout_mail send <batch.json|-> [--send] [--limit N]\n'
     '                  [--min-gap-seconds S] [--suppress-file PATH] [--sent-out PATH] [--append-sent]\n'
+    '                  [--quota N [--quota-window-seconds S]]\n'
     '  Runs a send pass over a JSON list of {"id", "approved": true, "spec"} items and prints the\n'
     '  per-item results as JSON. Without --send it is a dry run: no connection, no SMTP settings.\n'
     '  An item may carry "thread" (default: its id). --sent-out PATH records each real send as a\n'
-    '  {"thread", "message_id", "to"} entry in the JSON list at PATH (created if missing, an existing\n'
+    '  {"thread", "message_id", "to", "sent_at"} entry in the JSON list at PATH (created if missing, an existing\n'
     '  file must be such a list, else exit 3 and nothing is sent), rewritten after each send; feed it\n'
     '  to sync --sent. In a dry run it is accepted and nothing is written. One writer at a time.\n'
+    '  `sent_at` is the UTC time of the send as YYYY-MM-DDTHH:MM:SSZ; sync --sent ignores it.\n'
+    '  --quota N keeps a quota across passes: at most N real sends in the trailing window of\n'
+    '  --quota-window-seconds S (positive, default 86400), counted from the sent_at of the --sent-out\n'
+    '  records, so it needs --sent-out (else exit 2). The pass sends at most min(--limit, N minus the\n'
+    '  sends in the window); a dry run applies it too and only reads the file. The items it holds back\n'
+    '  are "deferred" and their detail names the quota. If --sent-out holds an entry without a\n'
+    '  parseable sent_at (an old file) the pass exits 3 before any connection: move that file aside,\n'
+    '  or add a "sent_at" by hand. A minimum gap across passes is not part of it.\n'
     '  --append-sent files a copy of each really sent message in the Sent folder (IMAP APPEND, the\n'
     '  SCOUT_IMAP_* settings; many providers file SMTP mail in Sent themselves, so it is opt-in). The\n'
     '  IMAP settings are read, and SCOUT_IMAP_SENT_MAILBOX must differ from SCOUT_IMAP_MAILBOX, before\n'
@@ -70,7 +82,7 @@ USAGE = (
 def _parse_send_args(args):
     """Return (options, None) or (None, error text). Values must be non-negative numbers."""
     options = {'source': None, 'send': False, 'limit': None, 'min_gap_seconds': 0, 'suppress_file': None, 'sent_out': None,
-               'append_sent': False}
+               'append_sent': False, 'quota': None, 'quota_window_seconds': None}
     position = 0
     while position < len(args):
         arg = args[position]
@@ -78,7 +90,7 @@ def _parse_send_args(args):
             options['send'] = True
         elif arg == '--append-sent':
             options['append_sent'] = True
-        elif arg in ('--limit', '--min-gap-seconds', '--suppress-file', '--sent-out'):
+        elif arg in ('--limit', '--min-gap-seconds', '--suppress-file', '--sent-out', '--quota', '--quota-window-seconds'):
             position += 1
             if position >= len(args):
                 return None, '%s needs a value' % arg
@@ -87,6 +99,18 @@ def _parse_send_args(args):
                 options['suppress_file'] = value
             elif arg == '--sent-out':
                 options['sent_out'] = value
+            elif arg == '--quota':
+                if not value.isascii() or not value.isdigit():
+                    return None, '--quota needs a whole number, 0 or more'
+                options['quota'] = int(value)
+            elif arg == '--quota-window-seconds':
+                try:
+                    number = float(value)
+                except ValueError:
+                    return None, '--quota-window-seconds needs a number'
+                if not 0 < number < float('inf'):
+                    return None, '--quota-window-seconds must be positive'
+                options['quota_window_seconds'] = int(number) if number == int(number) else number
             else:
                 try:
                     number = int(value) if arg == '--limit' else float(value)
@@ -104,6 +128,13 @@ def _parse_send_args(args):
         position += 1
     if options['source'] is None:
         return None, 'the batch file (or "-") is required'
+    if options['quota_window_seconds'] is not None and options['quota'] is None:
+        return None, '--quota-window-seconds needs --quota'
+    if options['quota'] is not None:
+        if options['sent_out'] is None:
+            return None, '--quota needs --sent-out (the quota is counted from its records)'
+        if options['quota_window_seconds'] is None:
+            options['quota_window_seconds'] = DEFAULT_WINDOW_SECONDS
     return options, None
 
 
@@ -312,12 +343,8 @@ def _write_text_atomically(path, text, prefix='.suppress-out-'):
         raise
 
 
-def _open_sent_out(path):
-    """Load (or create) the sent-out list at `path` and return it. Raises OSError or ValueError.
-
-    An existing file must parse with `parse_sent`; the file is rewritten as it stands, which also
-    proves the directory is writable before anything is sent.
-    """
+def _load_sent_out(path):
+    """The sent-out list at `path` ([] when it does not exist). Raises OSError or ValueError. Writes nothing."""
     entries = []
     if os.path.exists(path):
         try:
@@ -326,16 +353,59 @@ def _open_sent_out(path):
             parse_sent(entries)
         except ValueError as error:
             raise ValueError('--sent-out file %s is not a valid sent list: %s' % (path, error))
+    return entries
+
+
+def _open_sent_out(path):
+    """Load (or create) the sent-out list at `path` and return it. Raises OSError or ValueError.
+
+    An existing file must parse with `parse_sent`; the file is rewritten as it stands, which also
+    proves the directory is writable before anything is sent.
+    """
+    entries = _load_sent_out(path)
     _write_json_atomically(path, entries)
     return entries
 
 
-def _sent_recorder(path, entries, stderr):
-    """An `on_sent` callback that merges a record into `entries` and rewrites `path` each time."""
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _quota_limit(options, entries, now):
+    """Return (effective limit, deferred detail or None) for `send --quota`.
+
+    The limit is min(--limit, quota balance). The detail is the quota wording, given only when the
+    quota is what binds (a per-pass --limit that is as small or smaller keeps its own wording).
+    Raises ValueError when `entries` holds a record without a parseable `sent_at`.
+    """
+    quota, window = options['quota'], options['quota_window_seconds']
+    missing = undated(entries)
+    if missing:
+        raise ValueError(
+            '--quota: %d record%s in --sent-out file %s ha%s no parseable sent_at (YYYY-MM-DDTHH:MM:SSZ), so the '
+            'sends in the window cannot be counted; move that file aside, or add a "sent_at" to %s by hand'
+            % (missing, '' if missing == 1 else 's', options['sent_out'], 's' if missing == 1 else 've',
+               'it' if missing == 1 else 'them')
+        )
+    sent = sent_in_window(entries, now, window)
+    balance = remaining(quota, sent)
+    limit = options['limit']
+    if limit is not None and limit <= balance:
+        return limit, None
+    detail = 'over the quota of %d per %s seconds (%d already sent in that window)' % (quota, window, sent)
+    return balance, detail
+
+
+def _sent_recorder(path, entries, stderr, clock=_now):
+    """An `on_sent` callback that merges a record into `entries` and rewrites `path` each time.
+
+    Each new record gets `sent_at`, `clock()` in UTC as YYYY-MM-DDTHH:MM:SSZ.
+    """
 
     def record(entry):
         if any(isinstance(known, dict) and known.get('message_id') == entry['message_id'] for known in entries):
             return
+        entry = dict(entry, sent_at=format_sent_at(clock()))
         entries.append(entry)
         try:
             _write_json_atomically(path, entries)
@@ -346,7 +416,7 @@ def _sent_recorder(path, entries, stderr):
     return record
 
 
-def _send(args, stdin, stdout, stderr):
+def _send(args, stdin, stdout, stderr, clock=_now):
     options, problem = _parse_send_args(args)
     if problem:
         stderr.write('scout_mail send: %s\n' % problem)
@@ -369,8 +439,16 @@ def _send(args, stdin, stdout, stderr):
                 ]
         config = load_config() if options['send'] else None
         on_sent = None
+        sent_entries = None
         if options['sent_out'] and options['send']:
-            on_sent = _sent_recorder(options['sent_out'], _open_sent_out(options['sent_out']), stderr)
+            sent_entries = _open_sent_out(options['sent_out'])
+            on_sent = _sent_recorder(options['sent_out'], sent_entries, stderr, clock)
+        limit, limit_detail = options['limit'], None
+        if options['quota'] is not None:
+            if sent_entries is None:
+                # A dry run only reads the file: it predicts the real pass and writes nothing.
+                sent_entries = _load_sent_out(options['sent_out'])
+            limit, limit_detail = _quota_limit(options, sent_entries, clock())
         on_delivered = None
         if options['append_sent'] and options['send']:
             # Found before the first message leaves: a Sent copy that can only fail is a misconfiguration.
@@ -386,10 +464,11 @@ def _send(args, stdin, stdout, stderr):
             config,
             send=options['send'],
             suppressed=suppressed,
-            limit=options['limit'],
+            limit=limit,
             min_gap_seconds=options['min_gap_seconds'],
             on_sent=on_sent,
             on_delivered=on_delivered,
+            limit_detail=limit_detail,
         )
     except (OSError, ValueError, ConfigError) as error:
         # json.JSONDecodeError is a ValueError; ConfigError is a ValueError too.
@@ -407,13 +486,13 @@ def _send(args, stdin, stdout, stderr):
     return 4 if copy_failures else 0
 
 
-def main(argv=None, stdin=None, stdout=None, stderr=None):
+def main(argv=None, stdin=None, stdout=None, stderr=None, clock=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
     if argv and argv[0] == 'send':
-        return _send(argv[1:], stdin, stdout, stderr)
+        return _send(argv[1:], stdin, stdout, stderr, clock or _now)
     if argv and argv[0] == 'sync':
         return _sync(argv[1:], stdin, stdout, stderr)
     if len(argv) != 2 or argv[0] != 'render':

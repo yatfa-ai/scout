@@ -152,8 +152,12 @@ def run_send_pass(
     sleep=time.sleep,
     on_sent=None,
     on_delivered=None,
+    limit_detail=None,
 ):
     """Run one pass over `items` and return a list of result dicts, one per item, in order.
+
+    `limit_detail` (a string) replaces the default 'over the per-pass limit of N' detail of an item
+    deferred by `limit`, for a caller whose `limit` is a quota balance rather than a per-pass number.
 
     Raises `ConfigError` before any item is touched when `send` is true and `config` is None, and
     `ValueError` for a negative or non-integer `limit` or a negative `min_gap_seconds`.
@@ -191,7 +195,7 @@ def run_send_pass(
             results.append(_result(item_id, 'deferred', detail='not attempted after a failed send'))
             continue
         if limit is not None and attempts >= limit:
-            results.append(_result(item_id, 'deferred', detail='over the per-pass limit of %d' % limit))
+            results.append(_result(item_id, 'deferred', detail=limit_detail or 'over the per-pass limit of %d' % limit))
             continue
         message_id = str(message['Message-ID'])
         attempts += 1
