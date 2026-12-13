@@ -1,0 +1,246 @@
+// Pins `soc dossier <person-id> [--posts <n>]` (bin/soc.mjs): the read-only, one-object readout of
+// everything stored about a person -- the people row, their posts (count, newest-first recent list)
+// and our interactions, with the touches we left under each recent post (interactions.post_url equal
+// to posts.url, exact string equality).
+//
+// Two groups, the convention of test/soc-post.test.mjs:
+//   1. no database. Help, usage refusals and absence from `soc contract` are pinned with a dummy
+//      DATABASE_URL, so every refusal must fire before any query.
+//   2. a real Postgres (a scratch database created from schema.sql and dropped again). DSN search
+//      order: TEST_DATABASE_URL, then the usual local ones; with none live these skip honestly.
+//
+// Mutation checks (recorded on the ticket): dropping the post_url join fails the touches test;
+// max(published_at) replaced by the first row's value fails the last_published_at assertions; dropping
+// `nulls last` fails the undated-last test.
+//
+// Run: npm test   (or: node --test test/soc-dossier.test.mjs)
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import pg from 'pg';
+
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const socPath = path.join(testDir, '..', 'bin', 'soc.mjs');
+
+// --- no database -------------------------------------------------------------
+
+const DUMMY_ENV = { ...process.env, DATABASE_URL: 'postgres://dummy@127.0.0.1:1/dummy' };
+const socDummy = (...args) => spawnSync(process.execPath, [socPath, ...args], { env: DUMMY_ENV, timeout: 10_000 });
+
+test('help carries a dossier line naming --posts, and dossier is not in the add-on contract', () => {
+  const r = socDummy();
+  assert.equal(r.status, 0);
+  const line = r.stdout.toString().split('\n').map(l => l.trim()).find(l => l.startsWith('dossier '));
+  assert.ok(line, 'help should carry a dossier line');
+  assert.ok(line.includes('<person-id>') && line.includes('--posts'));
+  const contract = JSON.parse(socDummy('contract').stdout.toString());
+  assert.equal(contract.contract_version, 1);
+  assert.ok(!('dossier' in contract.commands), 'dossier is not part of the add-on contract');
+});
+
+const REFUSALS = [
+  ['no person id', [], /person-id/],
+  ['only --posts', ['--posts', '5'], /person-id/],
+  ['a second positional', ['ann', 'bob'], /one person id/],
+  ['a --posts of 0', ['ann', '--posts', '0'], /--posts/],
+  ['a --posts above 100', ['ann', '--posts', '101'], /--posts/],
+  ['a negative --posts', ['ann', '--posts', '-1'], /--posts/],
+  ['a text --posts', ['ann', '--posts', 'ten'], /--posts/],
+  ['a trailing --posts with no value', ['ann', '--posts'], /--posts/],
+];
+for (const [what, args, token] of REFUSALS) {
+  test(`soc dossier with ${what} is a usage refusal (exit 2) and never reaches the database`, () => {
+    const r = socDummy('dossier', ...args);
+    assert.equal(r.status, 2, `got ${r.status}:\n${r.stdout}${r.stderr}`);
+    assert.equal(r.stdout.toString(), '');
+    assert.match(r.stderr.toString(), token);
+  });
+}
+
+test('a good dossier call gets past validation (it only fails at the dummy database, exit 1)', () => {
+  assert.equal(socDummy('dossier', 'ann', '--posts', '100').status, 1);
+  assert.equal(socDummy('dossier', '--posts', '1', 'ann').status, 1);
+});
+
+// --- real Postgres -----------------------------------------------------------
+
+const SCRATCH_DB = `scout_soc_dossier_test_${process.pid}`;
+const CANDIDATE_DSN = [
+  process.env.TEST_DATABASE_URL,
+  'postgres://postgres:postgres@127.0.0.1:5432/postgres',
+  'postgres://postgres@127.0.0.1:5432/postgres',
+  'postgres:///postgres',
+].filter(Boolean);
+
+let adminUrl = null;
+let dbUrl = null;
+let adminClient = null;
+
+function connectOnce(connectionString) {
+  const c = new pg.Client({ connectionString });
+  return c.connect().then(() => c).catch(e => { c.end().catch(() => {}); throw e; });
+}
+async function probeDsn() {
+  for (const dsn of CANDIDATE_DSN) {
+    try { const c = await connectOnce(dsn); await c.end(); return dsn; } catch { /* next */ }
+  }
+  return null;
+}
+const dsnFor = db => { const u = new URL(adminUrl); u.pathname = `/${db}`; return u.toString(); };
+
+function soc(args) {
+  return new Promise((resolve, reject) => {
+    const c = spawn(process.execPath, [socPath, ...args], { env: { ...process.env, DATABASE_URL: dbUrl }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    c.stdout.on('data', d => { stdout += d; });
+    c.stderr.on('data', d => { stderr += d; });
+    c.on('exit', code => resolve({ code, stdout, stderr, output: stdout + stderr }));
+    c.on('error', reject);
+  });
+}
+const sql = async (text, params = []) => {
+  const c = new pg.Client({ connectionString: dbUrl });
+  try { await c.connect(); return (await c.query(text, params)).rows; } finally { await c.end(); }
+};
+const dossier = async (...args) => {
+  const r = await soc(['dossier', ...args]);
+  assert.equal(r.code, 0, r.output);
+  return JSON.parse(r.stdout);
+};
+const addPost = (person, url, kind, published) =>
+  soc(['post', '--person', person, '--url', url, '--kind', kind, ...(published ? ['--published-at', published] : [])]).then(r => assert.equal(r.code, 0, r.output));
+const addInteraction = (id, person, direction, ts, postUrl, kind = 'comment', draftId = null) =>
+  sql(`insert into interactions (id, ts, network, direction, kind, person, post_url, draft_id) values ($1,$2,'linkedin',$3,$4,$5,$6,$7)`,
+    [id, ts, direction, kind, person, postUrl, draftId]);
+
+before(async () => {
+  adminUrl = await probeDsn();
+  if (!adminUrl) return;
+  adminClient = await connectOnce(adminUrl);
+  await adminClient.query(`drop database if exists ${SCRATCH_DB} with (force)`);
+  await adminClient.query(`create database ${SCRATCH_DB}`);
+  dbUrl = dsnFor(SCRATCH_DB);
+  const migrated = await soc(['migrate']);
+  assert.equal(migrated.code, 0, `soc migrate failed:\n${migrated.output}`);
+  for (const id of ['empty', 'ann', 'bob']) {
+    const r = await soc(['person', '--id', id, '--name', id.toUpperCase(), '--network', 'linkedin']);
+    assert.equal(r.code, 0, r.output);
+  }
+});
+after(async () => {
+  if (!adminUrl) return;
+  if (adminClient) {
+    await adminClient.query(`drop database if exists ${SCRATCH_DB} with (force)`);
+    await adminClient.end();
+  }
+});
+
+const dbNeeded = 'no live local Postgres (set TEST_DATABASE_URL) — row checks skipped';
+const T = { timeout: 60_000 };
+
+test('a person with no posts and no interactions: count 0, nulls, empty recent, zero counts', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const d = await dossier('empty');
+  assert.equal(d.person.id, 'empty');
+  assert.equal(d.person.name, 'EMPTY');
+  for (const k of ['profile', 'headline', 'followers', 'segment', 'relevance', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at']) {
+    assert.equal(d.person[k], null, `${k} stays null`);
+  }
+  assert.deepEqual(d.person.attributes, {});
+  assert.deepEqual(d.posts, { count: 0, last_published_at: null, last_collected_at: null, recent: [] });
+  assert.deepEqual(d.interactions, { out_count: 0, in_count: 0, last_out_ts: null });
+});
+
+test('the person object carries every people column the dossier names', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const r = await soc(['person', '--id', 'full', '--name', 'Full', '--network', 'x', '--attr', 'tier=a', '--location', 'Berlin', '--timezone', 'Europe/Berlin', '--role', 'CTO', '--company', 'Acme', '--job-hunting', 'false', '--researched-at', '2026-12-01T09:30:00Z']);
+  assert.equal(r.code, 0, r.output);
+  await sql(`update people set profile='https://p.example/full', headline='H', followers='1.2k', segment='founder', relevance='high' where id='full'`);
+  const p = (await dossier('full')).person;
+  assert.deepEqual(Object.keys(p), ['id', 'name', 'network', 'profile', 'headline', 'followers', 'segment', 'relevance', 'first_seen', 'status', 'attributes', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at']);
+  assert.equal(p.headline, 'H');
+  assert.equal(p.followers, '1.2k');
+  assert.equal(p.job_hunting, false);
+  assert.deepEqual(p.attributes, { tier: 'a' });
+  assert.equal(p.researched_at, '2026-12-01T09:30:00.000Z');
+  assert.match(p.first_seen, /^\d{4}-\d{2}-\d{2}$/);
+});
+
+test('undated posts sort last and are excluded from last_published_at; last_published_at is the max over every kind', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await addPost('ann', 'https://x.example/u1', 'post', null);
+  await addPost('ann', 'https://x.example/old', 'post', '2026-11-01T00:00:00Z');
+  await addPost('ann', 'https://x.example/newest-comment', 'comment', '2026-12-05T00:00:00Z');
+  await addPost('ann', 'https://x.example/mid-repost', 'repost', '2026-11-20T00:00:00Z');
+  await addPost('ann', 'https://x.example/u2', 'post', null);
+  await addPost('bob', 'https://x.example/bob-1', 'post', '2026-12-09T00:00:00Z');   // another person's: never counted
+  const d = await dossier('ann');
+  assert.equal(d.posts.count, 5);
+  assert.equal(d.posts.last_published_at, '2026-12-05T00:00:00.000Z', 'the comment counts, bob\'s newer post does not');
+  assert.ok(d.posts.last_collected_at);
+  assert.deepEqual(d.posts.recent.map(p => p.url), [
+    'https://x.example/newest-comment', 'https://x.example/mid-repost', 'https://x.example/old',
+    'https://x.example/u2', 'https://x.example/u1',   // undated last, id descending
+  ]);
+  assert.deepEqual(Object.keys(d.posts.recent[0]), ['id', 'url', 'kind', 'text', 'published_at', 'reactions', 'comments', 'parent_url', 'collected_at', 'touches']);
+  assert.equal(d.posts.recent[3].published_at, null);
+});
+
+test('a post shows the touches whose post_url equals its url; a url differing by a trailing slash shows none', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await addPost('bob', 'https://x.example/b/commented', 'comment', '2026-12-02T00:00:00Z');
+  await addPost('bob', 'https://x.example/b/slash/', 'post', '2026-12-01T00:00:00Z');
+  const [draft] = await sql(`insert into drafts (network, kind, status, body) values ('linkedin','comment','sent','hi') returning id`);
+  await addInteraction('t-out', 'bob', 'out', '2026-12-03 10:00', 'https://x.example/b/commented', 'comment', draft.id);
+  await addInteraction('t-in', 'bob', 'in', '~2026-12-03', 'https://x.example/b/commented', 'reply');
+  await addInteraction('t-early', 'bob', 'out', '2026-12-02 08:00', 'https://x.example/b/commented', 'comment');
+  await addInteraction('t-slash', 'bob', 'out', '2026-12-03 11:00', 'https://x.example/b/slash', 'comment');   // no trailing slash: not equal
+  await addInteraction('t-other', 'ann', 'out', '2026-12-03 12:00', 'https://x.example/elsewhere', 'comment');
+  const d = await dossier('bob');
+  const commented = d.posts.recent.find(p => p.url === 'https://x.example/b/commented');
+  assert.deepEqual(commented.touches, [
+    { id: 't-early', ts: '2026-12-02 08:00', direction: 'out', kind: 'comment', draft_id: null },
+    { id: 't-out', ts: '2026-12-03 10:00', direction: 'out', kind: 'comment', draft_id: String(draft.id) },
+    { id: 't-in', ts: '~2026-12-03', direction: 'in', kind: 'reply', draft_id: null },
+  ], 'both directions, ordered by ts text then id ("~" sorts after digits in the C collation)');
+  assert.deepEqual(d.posts.recent.find(p => p.url === 'https://x.example/b/slash/').touches, [], 'exact equality only');
+});
+
+test('interactions counts both directions of the person and last_out_ts is the max out ts by text', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const d = await dossier('bob');
+  assert.deepEqual(d.interactions, { out_count: 3, in_count: 1, last_out_ts: '2026-12-03 11:00' });
+});
+
+test('--posts limits recent (default 10) without changing the count', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const one = await dossier('ann', '--posts', '1');
+  assert.equal(one.posts.recent.length, 1);
+  assert.equal(one.posts.recent[0].url, 'https://x.example/newest-comment');
+  assert.equal(one.posts.count, 5);
+  for (let i = 0; i < 12; i++) await addPost('empty', `https://x.example/e/${i}`, 'post', `2026-10-${String(i + 1).padStart(2, '0')}T00:00:00Z`);
+  const dflt = await dossier('empty');
+  assert.equal(dflt.posts.count, 12);
+  assert.equal(dflt.posts.recent.length, 10, 'default is 10');
+  assert.equal(dflt.posts.recent[0].url, 'https://x.example/e/11');
+  assert.equal((await dossier('empty', '--posts', '100')).posts.recent.length, 12);
+});
+
+test('an unknown person is exit 3 with "no such person" on stderr and an empty stdout', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const r = await soc(['dossier', 'nobody']);
+  assert.equal(r.code, 3, r.output);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /no such person.*nobody/);
+});
+
+test('dossier writes nothing', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const counts = async () => JSON.stringify(await sql(`select (select count(*) from people) p, (select count(*) from posts) po, (select count(*) from interactions) i, (select count(*) from drafts) d`));
+  const before = await counts();
+  await dossier('ann'); await dossier('bob');
+  assert.equal(await counts(), before);
+});
