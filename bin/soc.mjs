@@ -87,6 +87,30 @@ const CAMPAIGN_EFFECTIVE_CAP_SQL = `case when c.ramp_days is null then c.daily_c
                                            + c.ramp_days - 1) / c.ramp_days
                                 end`;
 
+// The campaign's SEND WINDOW: WHEN it may be handed out, a boolean SQL fragment shared by
+// commands.approved (the hand-out's `where`) and commands.pace (`soc pace --campaign`'s
+// `send_window_open`), so the rule a campaign is held to and the answer an add-on can read are one
+// expression. Like CAMPAIGN_EFFECTIVE_CAP_SQL it reads the campaigns row as `c` and has no alias.
+//
+// THE ZONE IS DATA. A campaign with no `send_tz` has no window: the fragment is true, and so it is
+// for a campaign-less draft (the left join leaves `c.send_tz` NULL). No global default exists.
+// With a zone, the clock is the DATABASE's `now()` read in that zone (`now() at time zone
+// c.send_tz`, a local timestamp), never the add-on host's clock, so two campaigns in different
+// zones are judged against the same instant.
+//   * HOURS: the local hour is in [send_from_hour, send_until_hour) -- until is EXCLUSIVE, so 9-17
+//     is open at 16:59 and shut at 17:00, and `send_until_hour = 24` runs to midnight. A window does
+//     not wrap midnight. A NULL bound reads as the day's own edge (0 / 24); `soc campaign` writes
+//     both or neither, so this only matters for a row written some other way.
+//   * DAYS: the local ISO weekday (1 = Monday) mapped to its three-letter name is in `send_days`;
+//     NULL days = every day, an empty array = no day. The weekday is the CAMPAIGN-local one, which
+//     is not the UTC one for part of every day.
+// Both rules apply when both are set. Nothing is written by a withheld hand-out.
+const CAMPAIGN_SEND_WINDOW_SQL = `(c.send_tz is null
+                                   or ((extract(hour from now() at time zone c.send_tz) >= coalesce(c.send_from_hour, 0)
+                                        and extract(hour from now() at time zone c.send_tz) < coalesce(c.send_until_hour, 24))
+                                       and (c.send_days is null
+                                            or (array['mon','tue','wed','thu','fri','sat','sun'])[extract(isodow from now() at time zone c.send_tz)::int] = any(c.send_days))))`;
+
 // A limit flag on `soc addon`: `--daily-cap 20`, `--min-gap-min 10`, or the literal `none` to
 // clear one. THREE answers, because the column carries three states:
 //   undefined -> the flag was not given: leave whatever is stored ALONE. This is the scout-41 trap
@@ -108,6 +132,53 @@ const limitFlag = name => {
     process.exit(2);
   }
   return Number(v);
+};
+
+// The three SEND-WINDOW flags of `soc campaign` (schema.sql, `campaigns.send_tz` and its three
+// siblings). Each has limitFlag's three answers -- undefined (flag absent: leave the stored value
+// alone), null (`none`: clear it) or a value -- and every malformed value is a usage refusal
+// (exit 2) BEFORE anything is written. `rest.includes` first, for the reason limitFlag states: a
+// TRAILING flag must not read as an absent one.
+const SEND_DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+
+// `--send-hours <from>-<until>|none`: whole local hours, from 0..23 and until 1..24, from < until.
+// The window does not wrap midnight, and `until` is exclusive (9-17 is open until 16:59).
+const sendHoursFlag = () => {
+  if (!rest.includes('--send-hours')) return undefined;
+  const v = need(flag('send-hours'), '--send-hours <from>-<until> or none');
+  if (v === 'none') return null;
+  const m = /^(\d{1,2})-(\d{1,2})$/.exec(v);
+  const from = m ? Number(m[1]) : NaN;
+  const until = m ? Number(m[2]) : NaN;
+  if (!m || from > 23 || until < 1 || until > 24 || from >= until) {
+    console.error(`--send-hours "${v}": expected <from>-<until> in whole hours (from 0-23, until 1-24, from before until, no wrap past midnight), e.g. 9-17, or none`);
+    process.exit(2);
+  }
+  return { from, until };
+};
+
+// `--send-days <list|range>|none`: day names mon..sun, as a comma list (mon,wed,fri), a range
+// (mon-fri; fri-mon wraps through the weekend) or a mix (mon-wed,sat). Stored deduplicated, in week
+// order, so the same set always reads the same.
+const sendDaysFlag = () => {
+  if (!rest.includes('--send-days')) return undefined;
+  const v = need(flag('send-days'), '--send-days <list|range> or none');
+  if (v === 'none') return null;
+  const picked = new Set();
+  for (const raw of v.split(',')) {
+    const part = raw.trim().toLowerCase();
+    const ends = part.split('-');
+    const idx = ends.map(d => SEND_DAYS.indexOf(d));
+    if (ends.length > 2 || idx.some(i => i < 0)) {
+      console.error(`--send-days "${v}": "${raw}" is not a day: expected names from ${SEND_DAYS.join(', ')} as a list (mon,wed), a range (mon-fri) or none`);
+      process.exit(2);
+    }
+    for (let i = idx[0]; ; i = (i + 1) % 7) {
+      picked.add(SEND_DAYS[i]);
+      if (i === idx[idx.length - 1]) break;
+    }
+  }
+  return SEND_DAYS.filter(d => picked.has(d));
 };
 
 // The add-on contract's version, the integer in the title of docs/add-ons.md ("version 1").
@@ -607,7 +678,9 @@ const commands = {
   // (daily_cap, lowered by the ramp), cast to int. null when the campaign has no daily_cap, equal
   // to daily_cap when it has no ramp, 0 stays 0. The hand-out's balance is `effective_cap - sent_24h`. It exists so an
   // add-on handed fewer rows than it expected can tell a campaign at its cap from one inside its
-  // gap (`soc campaigns` has the limits, this has the figures). A campaign with no send prints
+  // gap (`soc campaigns` has the limits, this has the figures). A fifth, TRAILING `send_window_open`
+  // is CAMPAIGN_SEND_WINDOW_SQL, the hand-out's own send-window predicate evaluated now: true or
+  // false for a campaign with a `send_tz`, null for one with no window rule (never a guess of true). A campaign with no send prints
   // `sent_24h: 0` and nulls, never an empty result; a paused or done campaign is still readable.
   // A non-integer id, or `--campaign` with `--addon` or `--network`, is exit 2; an integer naming
   // no campaign is exit 3 (zeros would read as "nothing sent, go ahead").
@@ -624,7 +697,8 @@ const commands = {
       }
       const row = Number.isSafeInteger(Number(ref))
         ? await one(`select c.id, coalesce(p.sent_24h, 0) as sent_24h, p.last_sent_at, p.mins_since_last,
-                            (${CAMPAIGN_EFFECTIVE_CAP_SQL})::int as effective_cap
+                            (${CAMPAIGN_EFFECTIVE_CAP_SQL})::int as effective_cap,
+                            case when c.send_tz is null then null else ${CAMPAIGN_SEND_WINDOW_SQL} end as send_window_open
                        from campaigns c left join (${CAMPAIGN_PACE_SQL}) p on p.campaign_id = c.id
                       where c.id = $1`, [ref])
         : null;
@@ -632,7 +706,7 @@ const commands = {
         console.error(`no campaign ${ref}: run soc campaigns to list them`);
         process.exit(3);
       }
-      return out({ sent_24h: row.sent_24h, last_sent_at: row.last_sent_at, mins_since_last: row.mins_since_last, effective_cap: row.effective_cap });
+      return out({ sent_24h: row.sent_24h, last_sent_at: row.last_sent_at, mins_since_last: row.mins_since_last, effective_cap: row.effective_cap, send_window_open: row.send_window_open });
     }
     const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
     if (addon !== null) {
@@ -812,6 +886,13 @@ const commands = {
     //     the cap exactly as it was, and a NULL daily_cap is still no limit.
     //   * a campaign-less draft is never limited: `c.daily_cap` and `c.min_gap_min` are both NULL
     //     through the left join, so both conditions hold and the row is handed out as before.
+    //   * THE SEND WINDOW: `campaigns.send_tz` / `send_from_hour` / `send_until_hour` / `send_days`
+    //     say WHEN the campaign may send, campaign-local. It is one more predicate in the inner
+    //     select's `where`, next to the lifecycle clause (CAMPAIGN_SEND_WINDOW_SQL): a campaign with
+    //     no `send_tz`, and a campaign-less draft, is unaffected, and outside the window the
+    //     campaign's approved drafts are withheld -- not trimmed, so the balance above is untouched
+    //     and the drafts are handed out at the next open hour. It composes with the add-on gate and
+    //     the limits; none of them releases work another withheld.
     //
     // Nothing is written, and withholding everything is an EMPTY QUEUE at exit 0 -- the same shape
     // as the lifecycle clause above, and the reason the output keys, order and exit code are
@@ -824,7 +905,9 @@ const commands = {
                                 row_number() over (partition by d.campaign_id order by d.approved_at, d.id) as rn
                            from drafts d left join campaigns c on c.id = d.campaign_id
                            left join (${CAMPAIGN_PACE_SQL}) p on p.campaign_id = d.campaign_id
-                          where d.status = 'approved' and (c.id is null or c.status = 'active')) r
+                          where d.status = 'approved' and (c.id is null or c.status = 'active')
+                            -- THE SEND WINDOW: CAMPAIGN_SEND_WINDOW_SQL, shared with soc pace --campaign.
+                            and ${CAMPAIGN_SEND_WINDOW_SQL}) r
                   where (r.daily_cap is null or r.rn <= r.effective_cap - coalesce(r.sent_24h, 0))
                     and (r.min_gap_min is null or r.mins_since_last is null or r.mins_since_last >= r.min_gap_min)
                   order by r.approved_at`));
@@ -907,11 +990,14 @@ const commands = {
   // nobody could list or create from here, so filing a draft under a campaign meant reading an id
   // out of the database by hand.
   async campaigns() {
-    out(await q(`select id, name, purpose, status, daily_cap, min_gap_min, ramp_days, created_at
+    out(await q(`select id, name, purpose, status, daily_cap, min_gap_min, ramp_days, created_at,
+                          send_tz, send_from_hour, send_until_hour, send_days
                    from campaigns order by id`));
   },
 
   // soc campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none] [--ramp-days <n>|none]
+  //                [--send-tz <IANA zone>|none] [--send-hours <from>-<until>|none] [--send-days <list|range>|none]
+  //                [--send-tz <IANA zone>|none] [--send-hours <from>-<until>|none] [--send-days <list|range>|none]
   //
   // Create a campaign, or change what an existing one carries. Upsert on campaigns_name_uniq
   // (schema.sql), modelled line for line on commands.addon: the name is the key the operator
@@ -938,7 +1024,11 @@ const commands = {
   // reaches `--daily-cap` over n 24-hour steps from the campaign's first send. It uses the same
   // omitted / none / n answers, except that 0 is refused (exit 2): a ramp has at least one day.
   //
-  // The command prints the campaign's row — the same eight keys `soc campaigns` prints — so the
+  // `--send-tz`, `--send-hours` and `--send-days` are the campaign's SEND WINDOW (schema.sql,
+  // `campaigns.send_tz` and its three siblings, enforced by CAMPAIGN_SEND_WINDOW_SQL in the
+  // hand-out): the same omitted / none / value answers, validated before the write.
+  //
+  // The command prints the campaign's row — the same twelve keys `soc campaigns` prints — so the
   // operator reads the id they will pass to `soc add --campaign` off the creating call itself.
   // `id` is a bigserial, which node-postgres hands back as a JSON string, the way `id` is on
   // `soc approved`'s rows and `campaign_id` on a draft.
@@ -965,26 +1055,70 @@ const commands = {
     const capGiven = cap !== undefined;
     const gapGiven = gap !== undefined;
     const rampGiven = ramp !== undefined;
+    // THE SEND WINDOW (schema.sql, `campaigns.send_tz` and its siblings). Same three answers per
+    // flag as the limits (omitted leaves the stored value, `none` clears it), all resolved and
+    // validated here, before the write, so a refusal is exit 2 and nothing is stored.
+    //   * a zone must be a name the DATABASE knows (`pg_timezone_names`), because the hand-out
+    //     reads the zone with `at time zone` and a name it does not know would fail that query for
+    //     the whole queue, not just this campaign.
+    //   * hours or days without a zone are refused, judged on what the row would hold AFTER this
+    //     call: `--send-hours 9-17` on a campaign with no zone is refused, and so is `--send-tz
+    //     none` on a campaign that still carries hours or days (clear them in the same call).
+    const tzFlag = rest.includes('--send-tz') ? need(flag('send-tz'), '--send-tz <IANA zone> or none') : undefined;
+    const tz = tzFlag === 'none' ? null : tzFlag;
+    const hours = sendHoursFlag();
+    const days = sendDaysFlag();
+    if (typeof tz === 'string' && !(await one(`select 1 as ok from pg_timezone_names where name = $1`, [tz]))) {
+      console.error(`--send-tz "${tz}": not a time zone the database knows (an IANA name such as Europe/Berlin; pg_timezone_names lists them)`);
+      process.exit(2);
+    }
+    if (hours !== undefined || days !== undefined || tz === null) {
+      const stored = (await one(`select send_tz, send_from_hour, send_until_hour, send_days from campaigns where name = $1`, [name]))
+        ?? { send_tz: null, send_from_hour: null, send_until_hour: null, send_days: null };
+      const zone = tz === undefined ? stored.send_tz : tz;
+      const hasHours = hours === undefined ? stored.send_from_hour !== null : hours !== null;
+      const hasDays = days === undefined ? stored.send_days !== null : days !== null;
+      if (zone === null && (hasHours || hasDays)) {
+        console.error(`the campaign would have send hours or days but no zone: ${tz === null ? 'clear them in the same call (--send-hours none --send-days none)' : 'give --send-tz <IANA zone> as well'}`);
+        process.exit(2);
+      }
+    }
+    const tzGiven = tz !== undefined;
+    const hoursGiven = hours !== undefined;
+    const daysGiven = days !== undefined;
     // Each limit travels as a PAIR of parameters — a "was it given" boolean and the value — for
     // the reason commands.addon states: `coalesce` cannot tell "clear this limit" from "do not
     // touch it", both of which arrive as NULL. `status` needs no pair: a campaign is always in
     // exactly one of its three states, so NULL there means "leave it alone" and `coalesce` is the
-    // whole of it.
+    // whole of it. The four send-window columns are pairs too (hours is one pair for two columns).
     const row = await one(
-      `insert into campaigns (name, purpose, status, daily_cap, min_gap_min, ramp_days)
+      `insert into campaigns (name, purpose, status, daily_cap, min_gap_min, ramp_days,
+                              send_tz, send_from_hour, send_until_hour, send_days)
        values ($1, $2, coalesce($3::text, 'active'),
                case when $4::boolean then $5::int end,
                case when $6::boolean then $7::int end,
-               case when $8::boolean then $9::int end)
+               case when $8::boolean then $9::int end,
+               case when $10::boolean then $11::text end,
+               case when $12::boolean then $13::int end,
+               case when $12::boolean then $14::int end,
+               case when $15::boolean then $16::text[] end)
        on conflict (name) do update set
          purpose     = coalesce($2, campaigns.purpose),
          status      = coalesce($3::text, campaigns.status),
          daily_cap   = case when $4::boolean then $5::int else campaigns.daily_cap end,
          min_gap_min = case when $6::boolean then $7::int else campaigns.min_gap_min end,
-         ramp_days   = case when $8::boolean then $9::int else campaigns.ramp_days end
-       returning id, name, purpose, status, daily_cap, min_gap_min, ramp_days, created_at`,
+         ramp_days   = case when $8::boolean then $9::int else campaigns.ramp_days end,
+         send_tz         = case when $10::boolean then $11::text else campaigns.send_tz end,
+         send_from_hour  = case when $12::boolean then $13::int else campaigns.send_from_hour end,
+         send_until_hour = case when $12::boolean then $14::int else campaigns.send_until_hour end,
+         send_days       = case when $15::boolean then $16::text[] else campaigns.send_days end
+       returning id, name, purpose, status, daily_cap, min_gap_min, ramp_days, created_at,
+                 send_tz, send_from_hour, send_until_hour, send_days`,
       [name, flag('purpose'), status, capGiven, capGiven ? cap : null, gapGiven, gapGiven ? gap : null,
-       rampGiven, rampGiven ? ramp : null]);
+       rampGiven, rampGiven ? ramp : null,
+       tzGiven, tzGiven ? tz : null,
+       hoursGiven, hours ? hours.from : null, hours ? hours.until : null,
+       daysGiven, daysGiven ? days : null]);
     out(row);
   },
 
@@ -2070,12 +2204,12 @@ const commands = {
   contract                      the add-on contract as one JSON object, no database needed: contract_version, commands (each with its accepted flags), handout_keys, exit_codes; takes no flags
   addons                        the add-on registry: name, enabled, note, the per-add-on limits, and why a paused one is paused
   addon --name <name> [--note "..."] [--enabled true|false] [--reason "..."] [--daily-cap <n>|none] [--min-gap-min <n>|none]   register an add-on, pause/resume it or set its limits; --enabled false records the reason, --enabled true clears it; omitting a flag leaves that field unchanged, "none" clears a limit (no limit of that kind)
-  campaigns                     the campaign list: id, name, purpose, status, the per-campaign limits, created_at
-  campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none] [--ramp-days <n>|none]   create a campaign or change its purpose, status or limits; a new campaign is active and unlimited; omitting a flag leaves that field unchanged, "none" clears a limit or the ramp, --ramp-days 0 and an unknown --status are usage refusals
+  campaigns                     the campaign list: id, name, purpose, status, the per-campaign limits, created_at, then the send window (send_tz, send_from_hour, send_until_hour, send_days)
+  campaign --name <name> [--purpose "..."] [--status active|paused|done] [--daily-cap <n>|none] [--min-gap-min <n>|none] [--ramp-days <n>|none] [--send-tz <IANA zone>|none] [--send-hours <from>-<until>|none] [--send-days <list|range>|none]   create a campaign or change its purpose, status, limits or send window; a new campaign is active, unlimited and has no send window; omitting a flag leaves that field unchanged, "none" clears a limit, the ramp or a send-window part; the send window (campaign-local, e.g. --send-tz Europe/Berlin --send-hours 9-17 --send-days mon-fri; until is exclusive, no wrap past midnight) makes soc approved hand out nothing outside it, and with no --send-tz the campaign has no window; --ramp-days 0, an unknown --status, a zone the database does not know, a bad hours or days value, or hours/days without a zone are usage refusals
   templates [--campaign <id|name>]   the template list: id, campaign, name, network, kind, status, approved_at, the body shortened, created_at (a human approves a template's text on /queue/templates/; nothing creates a draft from it)
   template --campaign <id|name> --name <n> --network <n> --kind <k> --body|--body-file <text> [--status draft|waiting]   store a template or revise it by (campaign, name); a {{field}} placeholder is checked for syntax and never filled in by this command; --status draft|waiting only, and revising an approved template puts it back to waiting
   template render --campaign <id|name> --name <n> (--person <id> [--person <id> ...] | --all)   read-only preview, writes nothing: fills the stored template's {{field}} placeholders from each person's attributes and prints one {person, complete, text, missing} per person (text is null unless complete; an unknown person id is error "no such person"); exit 3 if any entry is incomplete or unknown
-  pace [--network <network>] [--addon <name>] [--campaign <id>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network; --campaign: that campaign's own sent_24h, last_sent_at and mins_since_last, counting every send of its drafts whoever reported it, null/0 for a campaign that never sent, plus effective_cap, the daily cap in force after the ramp (null with no daily_cap); a non-integer id or a combination with --addon or --network is exit 2, an unknown campaign exit 3)
+  pace [--network <network>] [--addon <name>] [--campaign <id>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network; --campaign: that campaign's own sent_24h, last_sent_at and mins_since_last, counting every send of its drafts whoever reported it, null/0 for a campaign that never sent, plus effective_cap, the daily cap in force after the ramp (null with no daily_cap) and send_window_open (true or false by the campaign's send window right now, null when it has no send_tz); a non-integer id or a combination with --addon or --network is exit 2, an unknown campaign exit 3)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered; the identical report repeated (same --url and same --addon) answers exit 0 with already: true and the existing receipt)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered; the identical report repeated (same --reason and same --addon) answers exit 0 with already: true and writes nothing)
   inbound --network --text [--id --person --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)

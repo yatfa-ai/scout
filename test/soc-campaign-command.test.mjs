@@ -112,11 +112,14 @@ const sql = async (text, params = []) => {
 // The row `soc campaigns` prints and `soc campaign` returns, read straight from the table so a
 // test compares what the console STORED and not only what it printed.
 const campaignRow = async name => (await sql(
-  `select id, name, purpose, status, daily_cap, min_gap_min, ramp_days, created_at
+  `select id, name, purpose, status, daily_cap, min_gap_min, ramp_days, created_at,
+       send_tz, send_from_hour, send_until_hour, send_days
      from campaigns where name = $1`, [name]))[0] ?? null;
 
-// The eight keys every campaign row carries, in the order both verbs print them.
-const CAMPAIGN_KEYS = ['id', 'name', 'purpose', 'status', 'daily_cap', 'min_gap_min', 'ramp_days', 'created_at'];
+// The twelve keys every campaign row carries, in the order both verbs print them: the eight that
+// existed first, then the four send-window keys TRAILING (scout-286).
+const CAMPAIGN_KEYS = ['id', 'name', 'purpose', 'status', 'daily_cap', 'min_gap_min', 'ramp_days', 'created_at',
+  'send_tz', 'send_from_hour', 'send_until_hour', 'send_days'];
 
 async function socOk(args) {
   const r = await soc(args);
@@ -317,7 +320,7 @@ test('--status paused and --status done each withhold the campaign\'s approved d
       'resuming the campaign must hand its approved draft out again');
   });
 
-test('soc campaigns is ordered by id, carries the eight columns, and soc add --campaign takes the id it prints',
+test('soc campaigns is ordered by id, carries the twelve columns, and soc add --campaign takes the id it prints',
   { timeout: 60_000 }, async t => {
     if (!dbUrl) return t.skip(dbNeeded);
     // `soc add --campaign` was the only place a campaign id appeared before this pair, and it
@@ -396,9 +399,101 @@ test('soc help lists campaigns and campaign with the status and the two limit fl
 
   const campaign = lines.find(l => l.trim().startsWith('campaign '));
   assert.ok(campaign, `the help must carry a "campaign" line:\n${r.stdout}`);
-  for (const f of ['--name', '--purpose', '--status', '--daily-cap', '--min-gap-min', '--ramp-days']) {
+  for (const f of ['--name', '--purpose', '--status', '--daily-cap', '--min-gap-min', '--ramp-days',
+    '--send-tz', '--send-hours', '--send-days']) {
     assert.ok(campaign.includes(f), `the campaign line must name ${f}:\n${campaign}`);
   }
   assert.ok(campaign.includes('none'), `the campaign line must say how a limit is cleared:\n${campaign}`);
   assert.ok(campaign.includes('active'), `the campaign line must name the status values:\n${campaign}`);
+});
+
+// ---- the send window (scout-286): `--send-tz`, `--send-hours`, `--send-days` -------------------
+// What the window DOES at the hand-out is pinned in test/soc-campaign-send-window.test.mjs; here it
+// is the console's half: the three answers per flag, the stored shapes and every usage refusal.
+
+test('--send-tz, --send-hours and --send-days store the window and print it as the four trailing keys; a new campaign has none', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const plain = JSON.parse((await socOk(['campaign', '--name', 'sw-none'])).stdout);
+  assert.deepEqual([plain.send_tz, plain.send_from_hour, plain.send_until_hour, plain.send_days], [null, null, null, null],
+    'a new campaign has no window: no default zone is invented');
+
+  const made = JSON.parse((await socOk(['campaign', '--name', 'sw-set',
+    '--send-tz', 'Europe/Berlin', '--send-hours', '9-17', '--send-days', 'mon-fri'])).stdout);
+  assert.deepEqual(Object.keys(made), CAMPAIGN_KEYS);
+  assert.equal(made.send_tz, 'Europe/Berlin');
+  assert.equal(made.send_from_hour, 9);
+  assert.equal(made.send_until_hour, 17);
+  assert.deepEqual(made.send_days, ['mon', 'tue', 'wed', 'thu', 'fri']);
+  assert.deepEqual(await campaignRow('sw-set'), { ...(await campaignRow('sw-set')), send_tz: 'Europe/Berlin',
+    send_from_hour: 9, send_until_hour: 17, send_days: ['mon', 'tue', 'wed', 'thu', 'fri'] },
+    'the stored row carries what was printed');
+  const listed = JSON.parse((await socOk(['campaigns'])).stdout).find(x => x.name === 'sw-set');
+  assert.deepEqual(listed, made, 'soc campaigns prints the same row the campaign command did');
+});
+
+test('--send-days takes a list, a range, a wrapping range and a mix, stored once each in week order', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const days = async v => JSON.parse((await socOk(['campaign', '--name', 'sw-days', '--send-tz', 'UTC', '--send-days', v])).stdout).send_days;
+  assert.deepEqual(await days('fri,mon,wed'), ['mon', 'wed', 'fri'], 'a list is stored in week order');
+  assert.deepEqual(await days('sat-sun'), ['sat', 'sun']);
+  assert.deepEqual(await days('fri-mon'), ['mon', 'fri', 'sat', 'sun'], 'a range may wrap through the weekend');
+  assert.deepEqual(await days('mon-wed,tue,sat'), ['mon', 'tue', 'wed', 'sat'], 'a mix is deduplicated');
+  assert.deepEqual(await days('MON,Tue'), ['mon', 'tue'], 'day names are case-insensitive');
+  assert.deepEqual(await days('wed'), ['wed'], 'a single day');
+});
+
+test('an omitted send flag leaves the stored value alone and none clears just that part', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await socOk(['campaign', '--name', 'sw-keep', '--send-tz', 'Asia/Tokyo', '--send-hours', '8-20', '--send-days', 'tue,thu']);
+  const edited = JSON.parse((await socOk(['campaign', '--name', 'sw-keep', '--purpose', 'only the purpose'])).stdout);
+  assert.deepEqual([edited.send_tz, edited.send_from_hour, edited.send_until_hour, edited.send_days],
+    ['Asia/Tokyo', 8, 20, ['tue', 'thu']], 'a purpose-only edit must not lift or change the window');
+  const noHours = JSON.parse((await socOk(['campaign', '--name', 'sw-keep', '--send-hours', 'none'])).stdout);
+  assert.deepEqual([noHours.send_tz, noHours.send_from_hour, noHours.send_until_hour, noHours.send_days],
+    ['Asia/Tokyo', null, null, ['tue', 'thu']], '--send-hours none clears both hour columns and nothing else');
+  const noDays = JSON.parse((await socOk(['campaign', '--name', 'sw-keep', '--send-days', 'none'])).stdout);
+  assert.equal(noDays.send_days, null);
+  assert.equal(noDays.send_tz, 'Asia/Tokyo', 'the zone stands: a zone alone is a window with no hour or day rule');
+  const gone = JSON.parse((await socOk(['campaign', '--name', 'sw-keep', '--send-tz', 'none'])).stdout);
+  assert.equal(gone.send_tz, null, '--send-tz none clears the zone once nothing else needs it');
+});
+
+test('send-window refusals exit 2 with the row unchanged: no zone, unknown zone, bad hours, bad days, a trailing flag, and a zone cleared under hours', { timeout: 90_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await socOk(['campaign', '--name', 'sw-ref']);
+  await socOk(['campaign', '--name', 'sw-ref-set', '--send-tz', 'UTC', '--send-hours', '9-17', '--send-days', 'mon']);
+  const refuse = async (args, re, name = 'sw-ref') => {
+    const before = await campaignRow(name);
+    const r = await soc(['campaign', '--name', name, ...args]);
+    assert.equal(r.code, 2, `${args.join(' ')} must exit 2, got ${r.code}:\n${r.output}`);
+    assert.equal(r.stdout, '', 'a refusal prints nothing on stdout');
+    assert.match(r.stderr, re, `${args.join(' ')} must say why`);
+    assert.deepEqual(await campaignRow(name), before, `${args.join(' ')} must change nothing`);
+  };
+  await refuse(['--send-hours', '9-17'], /no zone/);
+  await refuse(['--send-days', 'mon-fri'], /no zone/);
+  await refuse(['--send-tz', 'none', '--send-hours', '9-17'], /no zone/);
+  await refuse(['--send-tz', 'Mars/Olympus'], /--send-tz "Mars\/Olympus"/);
+  await refuse(['--send-tz'], /required: --send-tz/);
+  for (const bad of ['17-9', '9-9', '9-25', '24-25', '-5', '9', 'a-b', '0-0', '9-17-20', '']) {
+    await refuse(['--send-tz', 'UTC', '--send-hours', bad], /--send-hours/);
+  }
+  await refuse(['--send-hours'], /required: --send-hours/);
+  for (const bad of ['funday', 'mon-', 'mon-fri-sun', 'mon,,tue']) {
+    await refuse(['--send-tz', 'UTC', '--send-days', bad], /--send-days/);
+  }
+  await refuse(['--send-days'], /required: --send-days/);
+  await refuse(['--send-tz', 'none'], /clear them in the same call/, 'sw-ref-set');
+  await refuse(['--send-tz', 'none', '--send-hours', 'none'], /clear them in the same call/, 'sw-ref-set');
+  // Clearing all three at once is the one legal way out.
+  const cleared = JSON.parse((await socOk(['campaign', '--name', 'sw-ref-set', '--send-tz', 'none', '--send-hours', 'none', '--send-days', 'none'])).stdout);
+  assert.deepEqual([cleared.send_tz, cleared.send_from_hour, cleared.send_until_hour, cleared.send_days], [null, null, null, null]);
+});
+
+test('--send-hours accepts the edges 0-1, 23-24 and 0-24', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  for (const [v, from, until] of [['0-1', 0, 1], ['23-24', 23, 24], ['0-24', 0, 24]]) {
+    const r = JSON.parse((await socOk(['campaign', '--name', 'sw-edge', '--send-tz', 'UTC', '--send-hours', v])).stdout);
+    assert.deepEqual([r.send_from_hour, r.send_until_hour], [from, until], v);
+  }
 });

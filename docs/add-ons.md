@@ -217,6 +217,19 @@ campaign it names:
   `daily_cap` it does nothing, a `daily_cap` of `0` stays `0`, and `null` is no ramp. An add-on that
   works out `daily_cap - sent_24h` for itself therefore just receives fewer rows than it computed;
   `soc pace --campaign` reports the cap in force as `effective_cap`.
+- **Send window** (`campaigns.send_tz`, `send_from_hour`, `send_until_hour`, `send_days`). WHEN the
+  campaign may send, in the campaign's own time zone: `soc campaign --send-tz Europe/Berlin
+  --send-hours 9-17 --send-days mon-fri`, each flag `none` to clear and omitted to leave alone. A
+  campaign with no `send_tz` has no window and behaves exactly as before; there is no default zone,
+  and hours or days without a zone are a usage refusal. Outside the window none of the campaign's
+  approved drafts is handed out (an empty queue, exit 0, nothing written), and they come out again
+  once it opens. The hours are whole local hours with the end **exclusive** (`9-17` is open from
+  09:00 to 16:59, `0-24` is all day) and the window does not wrap past midnight; the days are the
+  campaign-local weekday (`mon-fri`, `mon,wed,fri`, or a range that wraps such as `fri-mon`). The
+  clock is the database's `now()` read in the campaign's zone, never the add-on host's. It composes
+  with the add-on gate, the cap and the gap: none of them releases work another withheld. The
+  reports (`soc sent`, `soc failed`, `soc inbound`) are never gated by it.
+  `soc pace --campaign` reports whether the window is open as `send_window_open`.
 - **Minimum gap** (`campaigns.min_gap_min`). That many whole minutes must pass between two of the
   campaign's sends. Inside the gap none of its approved drafts is handed out. A campaign that has
   never sent is not held by a gap.
@@ -311,22 +324,27 @@ every add-on and by hand — for one network when asked:
 unregistered name is exit 3. A paused add-on can still read its pace.
 
 `soc pace --campaign <id>` is one campaign's own figures, the ones the campaign's `daily_cap` and
-`min_gap_min` are enforced against in the hand-out, in the same three keys as `--addon` plus a
-fourth, trailing one:
+`min_gap_min` are enforced against in the hand-out, in the same three keys as `--addon` plus two
+trailing ones:
 
 ```json
 {
   "sent_24h": 2,
   "last_sent_at": "2026-12-10T09:14:56.928Z",
   "mins_since_last": 0,
-  "effective_cap": 30
+  "effective_cap": 30,
+  "send_window_open": null
 }
 ```
 
 `effective_cap` is the daily cap the hand-out trims on right now, an integer computed by the same SQL
 expression the hand-out uses: `daily_cap` for a campaign with no ramp, the ramped figure (see
 **Ramp** above) for one with a `ramp_days`, `0` for a `daily_cap` of `0`, and `null` when the
-campaign has no `daily_cap`. A campaign that has never sent is on ramp day 1. Read it as you read the
+campaign has no `daily_cap`. A campaign that has never sent is on ramp day 1.
+
+`send_window_open` is the send window (see **Send window** above) evaluated now by the same SQL
+fragment the hand-out uses: `true` or `false` for a campaign with a `send_tz`, `null` for one with no
+window rule. A `false` explains an empty hand-out for a campaign with approved drafts. Read it as you read the
 other keys: a program that parses this output must ignore keys it does not know.
 
 It counts every send of that campaign's drafts, whichever add-on (or hand) reported it. A campaign

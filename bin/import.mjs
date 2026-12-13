@@ -194,7 +194,8 @@ try {
   // carried from the dump rather than left to the column default, like the other restore legs:
   // a restored campaign keeps the day it was started.
   //
-  // `daily_cap`, `min_gap_min` and `ramp_days` ride in this explicit column list for the same reason the two
+  // `daily_cap`, `min_gap_min`, `ramp_days` and the four send-window columns (`send_tz`, `send_from_hour`,
+  // `send_until_hour`, `send_days`) ride in this explicit column list for the same reason the two
   // limit columns ride in the addons leg above: `soc export` is `select *`, so both are in every
   // dump, and a restore that left them out answered exit 0 with every campaign back to UNLIMITED
   // -- the direction that loses the operator's own ceiling. A dump written before the columns
@@ -209,15 +210,17 @@ try {
   for (const r of read('campaigns')) {
     if (r.id == null) {
       await cli.query(
-        `insert into campaigns (name,purpose,status,created_at,daily_cap,min_gap_min,ramp_days)
-         values ($1,$2,coalesce($3::text,'active'),coalesce($4::timestamptz,now()),$5,$6,$7)
+        `insert into campaigns (name,purpose,status,created_at,daily_cap,min_gap_min,ramp_days,send_tz,send_from_hour,send_until_hour,send_days)
+         values ($1,$2,coalesce($3::text,'active'),coalesce($4::timestamptz,now()),$5,$6,$7,$8,$9,$10,$11)
          on conflict (name) do nothing`,
-        [r.name, r.purpose ?? null, r.status ?? null, r.created_at ?? null, r.daily_cap ?? null, r.min_gap_min ?? null, r.ramp_days ?? null]);
+        [r.name, r.purpose ?? null, r.status ?? null, r.created_at ?? null, r.daily_cap ?? null, r.min_gap_min ?? null, r.ramp_days ?? null,
+         r.send_tz ?? null, r.send_from_hour ?? null, r.send_until_hour ?? null, r.send_days ?? null]);
     } else {
       await cli.query(
-        `insert into campaigns (id,name,purpose,status,created_at,daily_cap,min_gap_min,ramp_days)
-         values ($1,$2,$3,coalesce($4::text,'active'),coalesce($5::timestamptz,now()),$6,$7,$8) on conflict (id) do nothing`,
-        [r.id, r.name, r.purpose ?? null, r.status ?? null, r.created_at ?? null, r.daily_cap ?? null, r.min_gap_min ?? null, r.ramp_days ?? null]);
+        `insert into campaigns (id,name,purpose,status,created_at,daily_cap,min_gap_min,ramp_days,send_tz,send_from_hour,send_until_hour,send_days)
+         values ($1,$2,$3,coalesce($4::text,'active'),coalesce($5::timestamptz,now()),$6,$7,$8,$9,$10,$11,$12) on conflict (id) do nothing`,
+        [r.id, r.name, r.purpose ?? null, r.status ?? null, r.created_at ?? null, r.daily_cap ?? null, r.min_gap_min ?? null, r.ramp_days ?? null,
+         r.send_tz ?? null, r.send_from_hour ?? null, r.send_until_hour ?? null, r.send_days ?? null]);
     }
   }
   await cli.query(`select setval(pg_get_serial_sequence('campaigns','id'), max(id)) from campaigns having max(id) is not null`);
