@@ -414,6 +414,8 @@ observed* — `job_hunting` NULL (never looked) and `false` (looked, not job hun
 `researched_at` is when *we* last researched the person, not when they published anything (that is
 `posts.published_at`; activity freshness stays derived from posts).
 
+Research is written by `soc person` and only read in the Django admin (shown read-only, with `researched` and `job hunting` filters; saving the person form never rewrites it).
+
 ```sh
 node bin/soc.mjs person --id ann --name Ann --network linkedin \
   --location "Berlin, DE" --timezone Europe/Berlin --role CTO --company Acme --job-hunting false

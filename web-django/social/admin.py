@@ -41,7 +41,9 @@ carries the roadmap's headline question: opening a person asks "what happened
 with them, in which campaign?" (`PeopleAdmin.history`). A person's own columns
 answer none of it — the drafts addressed to them live in `drafts.target_person`
 and the messages in `interactions.person`, which is plain text with no relation
-to lean on — so the change page shows both as read-only tables under the form.
+to lean on — so the change page shows both as read-only tables under the form. What we
+learned about the person (`PERSON_RESEARCH_FIELDS`, written by `soc person`) is read-only
+there too, above the history.
 
 Long text is shown as one truncated line (`_preview`): a changelist cell is a
 scanning surface, and the full value is one click away on the detail page.
@@ -708,6 +710,68 @@ class CampaignFilter(admin.SimpleListFilter):
         return queryset.filter(_contacted_in(int(value), OuterRef('pk')))
 
 
+# The six `people` columns `soc person` writes (`People`'s comment names them). The admin shows
+# them and never writes them: `PeopleAdmin.get_readonly_fields` lays them out beside `history`,
+# and `PeopleAdmin.save_model` keeps them out of the change form's UPDATE.
+PERSON_RESEARCH_FIELDS = (
+    'location',
+    'timezone',
+    'role',
+    'company',
+    'job_hunting',
+    'researched_at',
+)
+
+
+class ResearchedFilter(admin.SimpleListFilter):
+    """People we have researched, or never have: `researched_at IS [NOT] NULL`.
+
+    `researched_at` NULL is the column's one "never researched" state (`soc people
+    --unresearched` selects the same rows), so this is the operator's worklist of who
+    still needs looking at. An unknown value narrows nothing and the changelist still
+    renders, the rule `WhoseTurnFilter` documents.
+    """
+
+    title = 'researched'
+    parameter_name = 'researched'
+
+    def lookups(self, request, model_admin):
+        return (('yes', 'researched'), ('never', 'never researched'))
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value == 'yes':
+            return queryset.filter(researched_at__isnull=False)
+        if value == 'never':
+            return queryset.filter(researched_at__isnull=True)
+        return queryset
+
+
+class JobHuntingFilter(admin.SimpleListFilter):
+    """Three states, because the column has three: hunting, looked and not hunting, never looked.
+
+    `job_hunting` NULL means nobody has looked, which is a different fact from False
+    ("looked, not job hunting"). The stock boolean filter would offer them too, but the
+    choices here say what each one means; an unknown value narrows nothing.
+    """
+
+    title = 'job hunting'
+    parameter_name = 'hunting'
+
+    def lookups(self, request, model_admin):
+        return (('yes', 'job hunting'), ('no', 'not job hunting'), ('unknown', 'not looked'))
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value == 'yes':
+            return queryset.filter(job_hunting=True)
+        if value == 'no':
+            return queryset.filter(job_hunting=False)
+        if value == 'unknown':
+            return queryset.filter(job_hunting__isnull=True)
+        return queryset
+
+
 @admin.register(People)
 class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     list_display = (
@@ -721,6 +785,8 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'turn',
         'interaction_count',
         'first_seen',
+        'researched_at',
+        'job_hunting_state',
         'created_at',
     )
     # 'whose turn' first: "who is waiting on me" is the question the outreach
@@ -728,10 +794,20 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     # descriptive filters beside it. `WhoseTurnFilter` carries the states;
     # `CampaignFilter` narrows to the people contacted in one campaign, and the two
     # together are a campaign's reply worklist.
-    list_filter = (WhoseTurnFilter, CampaignFilter, 'network', 'status', 'segment')
+    list_filter = (
+        WhoseTurnFilter,
+        CampaignFilter,
+        'network',
+        'status',
+        'segment',
+        ResearchedFilter,
+        JobHuntingFilter,
+    )
     # `profile` is here as well as in the listing: an operator who has the
     # LinkedIn URL and wants the person behind it had no way to search for it.
-    search_fields = ('id', 'name', 'headline', 'relevance', 'profile')
+    # `location`, `company` and `role` are the research columns an operator searches by
+    # ("who do we know at Acme"); `timezone` is an IANA name, not a thing one looks up by.
+    search_fields = ('id', 'name', 'headline', 'relevance', 'profile', 'location', 'company', 'role')
     ordering = ('-created_at',)
 
     def formfield_for_dbfield(self, db_field, request, **kwargs):
@@ -756,7 +832,34 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         readonly = super().get_readonly_fields(request, obj)
         if obj is None:
             return readonly
-        return readonly + ('history',)
+        return readonly + PERSON_RESEARCH_FIELDS + ('history',)
+
+    def save_model(self, request, obj, form, change):
+        """On change, UPDATE only the columns the form can set, never the research columns.
+
+        `Model.save()` UPDATEs every concrete column from the instance the form loaded
+        when the page was opened. `editable=False` keeps the six research columns out of
+        the form but not out of that UPDATE, so a `soc person --location ...` that landed
+        between opening the page and pressing Save would be overwritten with the stale
+        values and the research lost. `update_fields` names every concrete column except
+        the six and the primary key (which `update_fields` refuses, and which the change
+        form freezes anyway), so those are simply not in the statement. The add path is
+        unchanged: a new row has nothing to lose, and its six columns are born NULL.
+
+        The list is read off the model, so a column added later is saved by default
+        rather than silently dropped; one that must also be kept out joins
+        `PERSON_RESEARCH_FIELDS`.
+        """
+        if not change:
+            super().save_model(request, obj, form, change)
+            return
+        obj.save(
+            update_fields=[
+                field.name
+                for field in obj._meta.concrete_fields
+                if not field.primary_key and field.name not in PERSON_RESEARCH_FIELDS
+            ]
+        )
 
     @admin.display(description='history')
     def history(self, obj):
@@ -895,6 +998,19 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     @admin.display(description='headline', ordering='headline')
     def headline_preview(self, obj):
         return _preview(obj.headline)
+
+    @admin.display(description='job hunting', ordering='job_hunting')
+    def job_hunting_state(self, obj):
+        """Three states, none of them borrowed from another: yes, no, and not looked.
+
+        `job_hunting` NULL is "nobody has looked" and False is "looked, not job
+        hunting", so a cell that collapsed NULL into No would read an unresearched
+        person as not hunting. NULL gets the admin's empty marker, the way every other
+        unset column reads.
+        """
+        if obj.job_hunting is None:
+            return self.get_empty_value_display()
+        return 'yes' if obj.job_hunting else 'no'
 
     @admin.display(description='messages', ordering='interaction_total')
     def interaction_count(self, obj):

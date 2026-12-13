@@ -143,6 +143,24 @@ class People(models.Model):
     # the template placeholder syntax `[a-z][a-z0-9_]*` and values are strings;
     # `soc person --attr` and the admin form (`social.admin.AttributesField`) check it.
     attributes = models.JSONField(default=dict, blank=True, verbose_name='attributes')
+    # Person research: what WE learned about them, written by `soc person` (and restored by
+    # `bin/import.mjs`), READ in the admin. All six are `editable=False` and nullable with no
+    # default, exactly as in `schema.sql`: NULL is "not researched / not observed", and
+    # `job_hunting` NULL (never looked) is a different fact from False (looked, not hunting).
+    # `researched_at` is when we last researched the person, never filled with now() here.
+    # `editable=False` keeps them out of every form; `PeopleAdmin.save_model` keeps them out of
+    # the change form's UPDATE, which is the half `editable=False` alone does not give
+    # (`Model.save()` writes every concrete column from the loaded instance).
+    location = models.TextField(blank=True, null=True, editable=False, verbose_name='location')
+    timezone = models.TextField(blank=True, null=True, editable=False, verbose_name='timezone')
+    role = models.TextField(blank=True, null=True, editable=False, verbose_name='role')
+    company = models.TextField(blank=True, null=True, editable=False, verbose_name='company')
+    job_hunting = models.BooleanField(
+        blank=True, null=True, editable=False, verbose_name='job hunting'
+    )
+    researched_at = models.DateTimeField(
+        blank=True, null=True, editable=False, verbose_name='researched'
+    )
     created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
 
     class Meta:

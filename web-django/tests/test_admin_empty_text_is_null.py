@@ -313,11 +313,15 @@ def read(model, model_admin):
         ),
         'add': {name: verdict(field) for name, field in add.fields.items()},
         'change': {name: verdict(field) for name, field in change.fields.items()},
-        # The reconciliation half: what `social/models.py` actually declares.
+        # The reconciliation half: what `social/models.py` actually declares AND a
+        # form can carry. `editable=False` columns (`People`'s four research text
+        # columns, written by `soc person` and shown readonly) reach no form, so
+        # there is no empty submission for the guard to clean and they are not
+        # part of the census.
         'nullable_text_columns': sorted(
             field.name
             for field in model._meta.get_fields()
-            if isinstance(field, models.TextField) and field.null
+            if isinstance(field, models.TextField) and field.null and field.editable
         ),
         'column_types': {
             field.name: [type(field).__name__, bool(field.null)]
