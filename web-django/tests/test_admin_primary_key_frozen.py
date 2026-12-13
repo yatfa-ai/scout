@@ -34,12 +34,12 @@ Two halves, the convention of the sibling modules:
      does not inherit the mixin at all. `addons` is a second control of
      another kind: its key is `text` and so reaches a form by *type*, but
      `AddonsAdmin` is view-only, renders no form, and inherits nothing
-     either. `templates` and `contact_points` are the fourth kind: a
+     either. `templates`, `contact_points` and `posts` are the fourth kind: a
      database-generated key (`bigserial`, so it reaches no form, like the
      control) on a view-only admin that nonetheless declares a readonly field
-     of its own (`created_at`), which is why they have their own category
+     of its own (its created or collected stamp), which is why they have their own category
      rather than a place in the control's loop. That half also pins *why* the
-     guard reads `pk.formfield() is None` — `pk.editable` is `True` on all ten models
+     guard reads `pk.formfield() is None` — `pk.editable` is `True` on all eleven models
      and discriminates nothing.
   2. rendered writes, against a scratch database built from `schema.sql` by
      `tests/_db.py` — the change page's own HTML, both destructive arms, both
@@ -91,15 +91,15 @@ DATABASE_GENERATED_KEY = ('Drafts', 'Ledger', 'Leads', 'Campaigns')
 # frozen, and it never reaches a *rendered* form because there is none.
 VIEW_ONLY_TEXT_KEY = 'Addons'
 
-# The fourth kind: a database-generated key (`templates.id` and
-# `contact_points.id`, `bigserial`) on a view-only admin (`TemplatesAdmin`,
-# `ContactPointsAdmin`). It belongs in neither loop above:
+# The fourth kind: a database-generated key (`templates.id`, `contact_points.id`
+# and `posts.id`, `bigserial`) on a view-only admin (`TemplatesAdmin`,
+# `ContactPointsAdmin`, `PostsAdmin`). It belongs in neither loop above:
 # `DATABASE_GENERATED_KEY` asserts `readonly_on_change == []` ("nothing to
-# freeze"), and both admins declare `created_at` readonly for display, so
+# freeze"), and each of these admins declares its stamp readonly for display, so
 # they would fail that assertion for a reason unrelated to the key. Their claim
 # is the same as the control's, made about the KEY only: it reaches no form, it
 # is not frozen, and it is not laid out as a row the page never had.
-VIEW_ONLY_GENERATED_KEY = ('Templates', 'ContactPoints')
+VIEW_ONLY_GENERATED_KEY = ('Templates', 'ContactPoints', 'Posts')
 
 # --- fixture ---------------------------------------------------------------
 
@@ -142,8 +142,8 @@ import django
 django.setup()
 from django.contrib import admin
 from social.models import (
-    Addons, Campaigns, ContactPoints, Drafts, Interactions, Leads, Ledger, People, Questions,
-    Templates,
+    Addons, Campaigns, ContactPoints, Drafts, Interactions, Leads, Ledger, People, Posts,
+    Questions, Templates,
 )
 
 
@@ -200,7 +200,7 @@ print(json.dumps({
     m.__name__: read(m)
     for m in (
         People, Drafts, Interactions, Questions, Ledger, Leads, Campaigns, Addons,
-        Templates, ContactPoints,
+        Templates, ContactPoints, Posts,
     )
 }))
 """
@@ -474,9 +474,9 @@ class AdminKeyDeclarationTest(unittest.TestCase):
     def test_a_database_generated_key_is_left_alone(self):
         # The control, and the reason the guard asks whether the key reaches a
         # form rather than whether it is `editable`: `editable` is True on all
-        # ten keys, `BigAutoField` included (`AutoFieldMixin.formfield`
+        # eleven keys, `BigAutoField` included (`AutoFieldMixin.formfield`
         # returns None instead), so freezing on it would put a readonly `id`
-        # row on these six detail pages, which never had one.
+        # row on these seven detail pages, which never had one.
         for model in self.admins:
             with self.subTest(model=model):
                 self.assertTrue(
@@ -486,9 +486,9 @@ class AdminKeyDeclarationTest(unittest.TestCase):
         self.assertEqual(
             sorted(m for m, d in self.admins.items() if d['pk_reaches_a_form']),
             sorted(list(OPERATOR_SUPPLIED_KEY) + [VIEW_ONLY_TEXT_KEY]),
-            '`formfield() is None` is what splits the ten keys, four to six: '
+            '`formfield() is None` is what splits the eleven keys, four to seven: '
             'the three writable text keys and the view-only one that a later '
-            'example keeps unfrozen reach a form, the six generated ones do not',
+            'example keeps unfrozen reach a form, the seven generated ones do not',
         )
         for model in DATABASE_GENERATED_KEY:
             with self.subTest(model=model):
@@ -502,9 +502,9 @@ class AdminKeyDeclarationTest(unittest.TestCase):
                 self.assertNotIn(declared['pk'], declared['change_fieldset_fields'])
 
     def test_a_view_only_database_generated_key_is_left_alone(self):
-        # `Templates.id` and `ContactPoints.id` are `bigserial`, so like the
+        # `Templates.id`, `ContactPoints.id` and `Posts.id` are `bigserial`, so like the
         # control they reach no form and the guard has nothing to freeze. They
-        # are separate from that loop because their admins declare `created_at`
+        # are separate from that loop because their admins declare a timestamp
         # readonly for display: the claim here is about the KEY, not about the
         # whole list.
         for model in VIEW_ONLY_GENERATED_KEY:

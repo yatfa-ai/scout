@@ -2,11 +2,12 @@
 
 Per the v2 conventions (knowledge scout-3) the admin is how people, leads,
 questions, campaigns and the send log are maintained; only the approval queue
-gets a custom UI, and it has one: `/queue/`. All ten tables are registered
+gets a custom UI, and it has one: `/queue/`. All eleven tables are registered
 here: `drafts` view-only because that queue owns its writes (see
 `DraftsAdmin`), `templates` view-only because their text is written by `soc template` and
 approved on `/queue/templates/` (see `TemplatesAdmin`), `contact_points` view-only because
-`soc contact` owns their rules (see `ContactPointsAdmin`), and `addons` view-only because its
+`soc contact` owns their rules (see `ContactPointsAdmin`), `posts` view-only because
+`soc post` owns the upsert-on-url and add-on attribution rules (see `PostsAdmin`), and `addons` view-only because its
 registrations belong to `soc addon` and its pause/resume lever and limits form to `/queue/addons/` —
 though its health and last report, which no CLI command shows, are read here (see
 `AddonsAdmin`).
@@ -86,6 +87,7 @@ from .models import (
     Leads,
     Ledger,
     People,
+    Posts,
     Questions,
     Templates,
 )
@@ -391,12 +393,12 @@ class FrozenPrimaryKeyAdmin(admin.ModelAdmin):
     untouched, including its duplicate-key error.
 
     ⚠️ The discriminator is `pk.formfield() is None`, not `pk.editable`. Every
-    one of this project's ten models reports `editable = True` on its
+    one of this project's eleven models reports `editable = True` on its
     primary key, `BigAutoField` included — `AutoFieldMixin.formfield` returns
     None instead, which is how a generated id stays out of forms. Freezing on
     `editable` would therefore add a readonly `id` row to the `campaigns`,
-    `drafts`, `leads`, `ledger`, `templates` and `contact_points` detail pages,
-    which never showed one; `formfield() is None` splits the ten cleanly 4/6. Of the four
+    `drafts`, `leads`, `ledger`, `templates`, `contact_points` and `posts` detail pages,
+    which never showed one; `formfield() is None` splits the eleven cleanly 4/7. Of the four
     on the text side, three are the writable admins that inherit this and the fourth
     is `addons`, whose admin is view-only and inherits nothing: it renders no
     form, so there is no key to freeze. Both halves — the split, and the
@@ -1292,6 +1294,81 @@ class ContactPointsAdmin(admin.ModelAdmin):
     @admin.display(description='status reason', ordering='status_reason')
     def status_reason_preview(self, obj):
         return _preview(obj.status_reason)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(Posts)
+class PostsAdmin(admin.ModelAdmin):
+    """View-only: a person's stored posts are read here and written by `soc post`.
+
+    A post is a post, comment or repost stored for one person
+    (`social.models.Posts`). `soc post` owns the rules that go with writing
+    one — the upsert on `url` and the add-on last-writer rule (a re-run naming
+    another registered add-on re-attributes, one naming none keeps the stored
+    name) — and a generic change form would write neither, so this pane has no
+    add, change or delete, on the `ContactPointsAdmin` precedent. The model's
+    `PROTECT` is what makes deleting a person who still has a post a refusal
+    that names the rows instead of a database error.
+
+    The changelist is the operator's scan. `published` is blank when the date
+    was not observed (never "now": `collected` is when WE stored the row, a
+    different fact) and `reactions` / `comments` are blank when the count was
+    not observed, while a measured zero renders `0`; the admin's own empty
+    marker does the blanking because the columns are plain nullable fields.
+    `link` is the post's address as a click-through (http/https only, see
+    `_link`). `person` renders the related row's own label, so it is loaded
+    with the post (`list_select_related`) instead of costing a query per row;
+    the add-on column reads `addon_id`, which already is the add-on's name, so
+    it needs no join.
+
+    Ordering is `-id` (newest stored first), not `-published_at`: Postgres
+    sorts NULLs first on a descending order, so every post whose date was not
+    observed would crowd the top of the list. The column header still sorts by
+    `published_at` for an operator who asks for it.
+    """
+
+    list_display = (
+        'id',
+        'person',
+        'kind',
+        'published_at',
+        'link',
+        'text_preview',
+        'reactions',
+        'comments',
+        'addon_name',
+        'collected_at',
+    )
+    list_filter = ('kind', 'addon')
+    search_fields = ('url', 'text', 'person__name')
+    list_select_related = ('person',)
+    # `collected_at` is `editable=False`, so it is in no default fieldset; it is
+    # also a changelist column, and this puts it on the detail page too.
+    readonly_fields = ('collected_at',)
+    ordering = ('-id',)
+
+    @admin.display(description='link', ordering='url')
+    def link(self, obj):
+        return _link(obj.url, 'link')
+
+    @admin.display(description='text', ordering='text')
+    def text_preview(self, obj):
+        return _preview(obj.text)
+
+    @admin.display(description='add-on', ordering='addon')
+    def addon_name(self, obj):
+        # `addons.name` IS the primary key, so the raw column already reads as
+        # the name. None (a post filed without `--addon`, or stored before
+        # attribution existed) renders the admin's empty marker.
+        return obj.addon_id
 
     def has_add_permission(self, request):
         return False

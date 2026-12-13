@@ -1,9 +1,10 @@
 """The `DEFAULT now()` columns of `schema.sql`, mirrored in the models.
 
-`schema.sql` gives eight columns a database-side default — `people.created_at`,
+`schema.sql` gives nine columns a database-side default — `people.created_at`,
 `drafts.created_at`, `campaigns.created_at`, `leads.created_at`, `leads
-.updated_at`, `addons.created_at`, `templates.created_at` and
-`contact_points.created_at`, each `timestamptz NOT NULL DEFAULT now()`. `inspectdb` cannot see a DB-side default, so the four adopted models
+.updated_at`, `addons.created_at`, `templates.created_at`,
+`contact_points.created_at` and `posts.collected_at`, each `timestamptz NOT NULL
+DEFAULT now()`. `inspectdb` cannot see a DB-side default, so the four adopted models
 declared theirs as a bare `DateTimeField()`, and a `NOT NULL` field with no
 default is a *required*
 admin form field whose value Django always sends. Two consequences, both of
@@ -19,7 +20,7 @@ surface:
      its write paths.
 
 `models.py` now carries `db_default=Now()` + `editable=False` on the seven
-`created_at` columns and `auto_now=True` on `leads.updated_at`. These examples
+`created_at` columns and on `posts.collected_at`, and `auto_now=True` on `leads.updated_at`. These examples
 pin the three behaviours a future `inspectdb` re-run — or a field edit that
 drops one of those arguments — would silently undo. Nothing here is a claim
 about a configuration tuple alone: an add that "works" is a row in the
@@ -81,6 +82,10 @@ DB_DEFAULTED = {
     # The people's contact points: written by hand, on a VIEW-ONLY admin, so
     # again the declaration alone is what this pins.
     'ContactPoints': {'created_at': 'db_default'},
+    # A person's stored posts: written by hand, on a VIEW-ONLY admin, and the only
+    # stamp here that is not called `created_at`: `collected_at` is when WE stored
+    # the row (`published_at` is the post's own date, nullable and never defaulted).
+    'Posts': {'collected_at': 'db_default'},
 }
 
 # The `NOT NULL` time columns `schema.sql` gives no default: operator-supplied by
@@ -122,6 +127,8 @@ CHANGELIST_TIMESTAMPS = {
     'Drafts': ['created_at'],
     'Campaigns': ['created_at'],
     'Leads': ['created_at', 'updated_at'],
+    # View-only, but the changelist has a 'collected' column of its own.
+    'Posts': ['collected_at'],
 }
 
 # The two stamps scanned on a DETAIL page instead. `AddonsAdmin` gives
@@ -170,8 +177,8 @@ from django.contrib import admin
 from django.db.models import NOT_PROVIDED
 from django.db.models.functions import Now
 from social.models import (
-    Addons, Campaigns, ContactPoints, Drafts, Interactions, Leads, Ledger, People, Questions,
-    Templates,
+    Addons, Campaigns, ContactPoints, Drafts, Interactions, Leads, Ledger, People, Posts,
+    Questions, Templates,
 )
 
 
@@ -224,7 +231,7 @@ print(json.dumps({
     m.__name__: read(m)
     for m in (
         People, Drafts, Campaigns, Leads, Interactions, Questions, Ledger, Addons, Templates,
-        ContactPoints,
+        ContactPoints, Posts,
     )
 }))
 """
