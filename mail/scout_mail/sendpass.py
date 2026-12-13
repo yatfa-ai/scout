@@ -41,7 +41,11 @@ Every item is vetted first, so a refused item is `refused` wherever it sits and 
 others. `limit` bounds the real sends in a pass (the caller supplies the balance it read from the
 campaign pace; this module knows no campaign rules). A dry run applies the same `limit`, so its
 report predicts the real pass. `min_gap_seconds` sleeps between consecutive real sends through the
-injectable `sleep`. The first `DeliveryError` stops the pass and defers every later vetted item.
+injectable `sleep`. `initial_wait_seconds` (slice 15, the caller's number: what is left of a minimum gap
+since an earlier pass) is slept once through the same `sleep`, immediately before the first
+`deliver_fn` call, so it is never slept in a dry run or when no item reaches delivery; a first item
+that `deliver_fn` itself refuses as suppressed has already cost the wait, and the next item does not
+pay it again. The first `DeliveryError` stops the pass and defers every later vetted item.
 Suppression is `check_recipients` (the dry-run and pre-send check) and `deliver(suppressed=)`.
 
 `on_sent(record)` is an optional callback, called as soon as `deliver_fn` returns for a sent item
@@ -148,6 +152,7 @@ def run_send_pass(
     suppressed=(),
     limit=None,
     min_gap_seconds=0,
+    initial_wait_seconds=0,
     deliver_fn=deliver,
     sleep=time.sleep,
     on_sent=None,
@@ -160,12 +165,18 @@ def run_send_pass(
     deferred by `limit`, for a caller whose `limit` is a quota balance rather than a per-pass number.
 
     Raises `ConfigError` before any item is touched when `send` is true and `config` is None, and
-    `ValueError` for a negative or non-integer `limit` or a negative `min_gap_seconds`.
+    `ValueError` for a negative or non-integer `limit` or a negative `min_gap_seconds` or `initial_wait_seconds`.
     """
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
         raise ValueError('limit must be a non-negative integer')
     if isinstance(min_gap_seconds, bool) or not isinstance(min_gap_seconds, (int, float)) or min_gap_seconds < 0:
         raise ValueError('min_gap_seconds must be a non-negative number')
+    if (
+        isinstance(initial_wait_seconds, bool)
+        or not isinstance(initial_wait_seconds, (int, float))
+        or not initial_wait_seconds >= 0
+    ):
+        raise ValueError('initial_wait_seconds must be a non-negative number')
     if send and config is None:
         raise ConfigError('send=True needs an SMTP config')
     items = list(items)
@@ -187,6 +198,7 @@ def run_send_pass(
     results = []
     attempts = 0
     stopped = False
+    waited = False
     for item_id, message, refusal, thread in vetted:
         if refusal is not None:
             results.append(_result(item_id, 'refused', detail=refusal))
@@ -204,6 +216,10 @@ def run_send_pass(
             continue
         if attempts > 1 and min_gap_seconds > 0:
             sleep(min_gap_seconds)
+        if not waited:
+            waited = True
+            if initial_wait_seconds > 0:
+                sleep(initial_wait_seconds)
         try:
             refused = deliver_fn(message, config, suppressed=suppressed)
         except SuppressedRecipient as error:
