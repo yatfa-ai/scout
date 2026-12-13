@@ -14,7 +14,7 @@
 //   * refusals: non-integer (exit 2), combined with --addon or --network (exit 2), missing value
 //     (exit 2), an integer naming no campaign (exit 3); one line on stderr, nothing on stdout.
 //   * the hand-out for a campaign under its cap is unchanged.
-//   * `effective_cap`, the fourth and trailing key, is the same expression the hand-out trims on
+//   * `effective_cap`, the fourth key (`send_window_open`, the fifth and last, is pinned in test/soc-campaign-send-window.test.mjs), is the same expression the hand-out trims on
 //     (bin/soc.mjs CAMPAIGN_EFFECTIVE_CAP_SQL): daily_cap with no ramp, null with no daily_cap, 0
 //     stays 0, 30 over 5 days reads 6 / 18 / 30 with the first send 0h / 49h / 100h ago, and the
 //     number it implies agrees with the rows the hand-out actually returns.
@@ -186,7 +186,7 @@ test('pace --campaign reports the same sent_24h the hand-out trimmed on: cap 2 w
   assert.deepEqual(handout, [], 'the campaign is at its cap, so the hand-out withholds its approved draft');
 
   const p = await paceOf(c);
-  assert.deepEqual(Object.keys(p), ['sent_24h', 'last_sent_at', 'mins_since_last', 'effective_cap'], 'the three --addon keys in the same order, then effective_cap trailing');
+  assert.deepEqual(Object.keys(p), ['sent_24h', 'last_sent_at', 'mins_since_last', 'effective_cap', 'send_window_open'], 'the three --addon keys in the same order, then effective_cap and send_window_open trailing');
   assert.equal(p.effective_cap, 2, 'no ramp: the effective cap is the daily cap');
   assert.equal(p.sent_24h, 2, 'the figure the trim used');
   assert.equal(typeof p.last_sent_at, 'string');
@@ -232,11 +232,11 @@ test('pace --campaign for a campaign that never sent prints sent_24h 0 and null 
   const fresh = await campaign('Never sent');
   const paused = await campaign('Paused', 'paused');
   const done = await campaign('Done', 'done');
-  assert.deepEqual(await paceOf(fresh), { sent_24h: 0, last_sent_at: null, mins_since_last: null, effective_cap: null });
+  assert.deepEqual(await paceOf(fresh), { sent_24h: 0, last_sent_at: null, mins_since_last: null, effective_cap: null, send_window_open: null });
   await sendIn(paused, 'sent before the pause', 5);
   await sql(`update campaigns set status = 'paused' where id = $1`, [paused]);
   assert.equal((await paceOf(paused)).sent_24h, 1);
-  assert.deepEqual(await paceOf(done), { sent_24h: 0, last_sent_at: null, mins_since_last: null, effective_cap: null });
+  assert.deepEqual(await paceOf(done), { sent_24h: 0, last_sent_at: null, mins_since_last: null, effective_cap: null, send_window_open: null });
 });
 
 test('pace --campaign refuses a non-integer, a missing value and a combination with --addon or --network at exit 2, and an unknown campaign at exit 3', { timeout: 60_000 }, async t => {
@@ -307,7 +307,7 @@ test('pace --campaign effective_cap on a 30-over-5-days ramp reads 6, 18 and 30 
     await sendIn(c, `first send ${minutesAgo} minutes ago`, minutesAgo);
     const p = await paceOf(c);
     assert.strictEqual(p.effective_cap, cap, `first send ${minutesAgo / 60}h ago`);
-    assert.deepEqual(Object.keys(p), ['sent_24h', 'last_sent_at', 'mins_since_last', 'effective_cap']);
+    assert.deepEqual(Object.keys(p), ['sent_24h', 'last_sent_at', 'mins_since_last', 'effective_cap', 'send_window_open']);
   }
 });
 

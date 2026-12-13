@@ -314,6 +314,25 @@ ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS min_gap_min int CHECK (min_gap_mi
 -- in integer arithmetic (a cap of 30 over 5 days is 6, 12, 18, 24, 30). `daily_cap = 0` stays 0.
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS ramp_days int CHECK (ramp_days >= 1);
 
+-- The campaign's SEND WINDOW: WHEN it may be handed out, in the campaign's own zone. All four are
+-- nullable with no default, and NULL everywhere is no rule (what every campaign created before this
+-- reads as): no global default zone is invented, so a campaign with no `send_tz` sends at any hour
+-- on any day exactly as before. `send_tz` is an IANA name (the CLI checks it against
+-- pg_timezone_names; a CHECK cannot read a view); `send_from_hour` / `send_until_hour` are whole
+-- LOCAL hours, [from, until) with until EXCLUSIVE (9 and 17 is open 09:00-16:59, until = 24 runs to
+-- midnight); the window does not wrap midnight, which `soc campaign` enforces with from < until;
+-- `send_days` is a subset of mon..sun, NULL = every day. Hours and days mean nothing without a zone
+-- and `soc campaign` refuses to store them without one.
+--
+-- Enforced at bin/soc.mjs#commands.approved (CAMPAIGN_SEND_WINDOW_SQL), on the DATABASE clock read
+-- in this zone: outside the window the campaign's approved drafts are withheld (an empty queue at
+-- exit 0, nothing written); the reports are never gated. `soc pace --campaign` reports the same
+-- predicate as send_window_open.
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS send_tz         text;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS send_from_hour  int CHECK (send_from_hour BETWEEN 0 AND 23);
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS send_until_hour int CHECK (send_until_hour BETWEEN 1 AND 24);
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS send_days       text[];
+
 -- Templates: a place to STORE the text of an outreach message that is written once for a
 -- campaign and meant for many targets. Nothing reads this table to build a draft and nothing
 -- substitutes a placeholder. A human approves a template's TEXT, once, on the web page

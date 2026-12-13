@@ -240,8 +240,10 @@ test('export -> clean database -> import restores the campaigns with their ids, 
   // is inserted the way that surface does; the draft then names it through `soc add`,
   // which is the only writer of the column outside the restore leg this test exercises.
   const campaignId = (await sql(
-    `insert into campaigns (name, purpose, daily_cap, min_gap_min, ramp_days)
-     values ('Design partners, December', 'find teams that live in approvals', 7, 15, 4) returning id`
+    `insert into campaigns (name, purpose, daily_cap, min_gap_min, ramp_days,
+                            send_tz, send_from_hour, send_until_hour, send_days)
+     values ('Design partners, December', 'find teams that live in approvals', 7, 15, 4,
+             'Europe/Berlin', 9, 17, '{mon,tue,wed,thu,fri}') returning id`
   ))[0].id;
   // A second campaign with ONE limit set, so the restore is pinned to carry a NULL limit as
   // NULL rather than as the other campaign's number or as 0. Measured without the two columns
@@ -254,7 +256,8 @@ test('export -> clean database -> import restores the campaigns with their ids, 
   assert.equal(added.code, 0, `soc add --campaign failed:\n${added.output}`);
 
   const snap = async () => ({
-    campaigns: await sql(`select id, name, purpose, status, created_at, daily_cap, min_gap_min, ramp_days
+    campaigns: await sql(`select id, name, purpose, status, created_at, daily_cap, min_gap_min, ramp_days,
+                                 send_tz, send_from_hour, send_until_hour, send_days
                             from campaigns order by id`),
     filed: await sql('select id, campaign_id from drafts where campaign_id is not null order by id'),
   });
@@ -271,6 +274,8 @@ test('export -> clean database -> import restores the campaigns with their ids, 
   assert.equal(dumped.daily_cap, 7, 'soc export did not carry the cap out');
   assert.equal(dumped.min_gap_min, 15, 'soc export did not carry the gap out');
   assert.equal(dumped.ramp_days, 4, 'soc export did not carry the ramp out');
+  assert.deepEqual([dumped.send_tz, dumped.send_from_hour, dumped.send_until_hour, dumped.send_days],
+    ['Europe/Berlin', 9, 17, ['mon', 'tue', 'wed', 'thu', 'fri']], 'soc export did not carry the send window out');
 
   await sql('truncate people, campaigns, drafts, interactions, questions, ledger, leads restart identity cascade');
   const imported = await runCli(importPath, []);
@@ -279,9 +284,10 @@ test('export -> clean database -> import restores the campaigns with their ids, 
   assert.deepEqual(await snap(), before,
     'the campaigns (limits included), or the drafts.campaign_id pointing at them, were not restored the way they were exported');
   assert.deepEqual(
-    (await sql(`select daily_cap, min_gap_min, ramp_days from campaigns where name = 'Conference follow-ups'`))[0],
-    { daily_cap: 3, min_gap_min: null, ramp_days: null },
-    'a limit or ramp that was never set must come back NULL, not 0 and not another campaign\'s number');
+    (await sql(`select daily_cap, min_gap_min, ramp_days, send_tz, send_from_hour, send_until_hour, send_days
+                  from campaigns where name = 'Conference follow-ups'`))[0],
+    { daily_cap: 3, min_gap_min: null, ramp_days: null, send_tz: null, send_from_hour: null, send_until_hour: null, send_days: null },
+    'a limit, ramp or send window that was never set must come back NULL, not 0 and not another campaign\'s number');
 
   // The restore is re-runnable: `on conflict (id) do nothing` keeps a campaign already in this
   // database exactly as the operator has it here, limits included.
@@ -298,15 +304,18 @@ test('export -> clean database -> import restores the campaigns with their ids, 
   // The name-keyed arm (a record without an id, an operator's own campaign) carries the ramp too,
   // and a re-run keeps the campaign as it is.
   fs.appendFileSync(path.join(seedDir, 'campaigns.jsonl'),
-    JSON.stringify({ name: 'Name keyed ramp', daily_cap: 10, ramp_days: 2 }) + '\n');
+    JSON.stringify({ name: 'Name keyed ramp', daily_cap: 10, ramp_days: 2,
+      send_tz: 'Asia/Tokyo', send_from_hour: 8, send_until_hour: 20, send_days: ['sat', 'sun'] }) + '\n');
   const keyed = await runCli(importPath, []);
   assert.equal(keyed.code, 0, `import of a name-keyed campaign failed:\n${keyed.output}`);
-  const keyedRows = () => sql(`select daily_cap, min_gap_min, ramp_days from campaigns where name = 'Name keyed ramp'`);
-  assert.deepEqual(await keyedRows(), [{ daily_cap: 10, min_gap_min: null, ramp_days: 2 }],
-    'a name-keyed campaign must carry ramp_days in');
+  const keyedRows = () => sql(`select daily_cap, min_gap_min, ramp_days, send_tz, send_from_hour, send_until_hour, send_days
+                                 from campaigns where name = 'Name keyed ramp'`);
+  const keyedWindow = { send_tz: 'Asia/Tokyo', send_from_hour: 8, send_until_hour: 20, send_days: ['sat', 'sun'] };
+  assert.deepEqual(await keyedRows(), [{ daily_cap: 10, min_gap_min: null, ramp_days: 2, ...keyedWindow }],
+    'a name-keyed campaign must carry ramp_days and the send window in');
   await sql(`update campaigns set ramp_days = 5 where name = 'Name keyed ramp'`);
   assert.equal((await runCli(importPath, [])).code, 0);
-  assert.deepEqual(await keyedRows(), [{ daily_cap: 10, min_gap_min: null, ramp_days: 5 }],
+  assert.deepEqual(await keyedRows(), [{ daily_cap: 10, min_gap_min: null, ramp_days: 5, ...keyedWindow }],
     'a re-run must keep the campaign as the operator has it');
 });
 
