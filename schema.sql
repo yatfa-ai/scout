@@ -351,6 +351,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS templates_campaign_name_uniq ON templates(camp
 -- column to be a JSON object (NOT NULL, default `{}`), so an old row reads as `{}`, never NULL.
 ALTER TABLE people ADD COLUMN IF NOT EXISTS attributes jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(attributes) = 'object');
 
+-- Person research: what WE learned about a person, one nullable column each. STORAGE ONLY, like
+-- `attributes` above: nothing reads these to render, approve or send, and collecting them stays in
+-- the private add-on (`soc person --location/--timezone/--role/--company/--job-hunting/--researched-at`
+-- writes them, `soc people` reads them, `soc export` / bin/import.mjs back them up and restore them).
+-- All are NULL-able with no default: NULL means "not researched / not observed", and `job_hunting`
+-- NULL (never looked) is a different fact from false (looked, not job hunting). `timezone` is an IANA
+-- name as typed. `researched_at` is when WE last researched the person, a different fact from
+-- posts.published_at (when they published something); a person's activity freshness stays derived
+-- from posts.
+ALTER TABLE people ADD COLUMN IF NOT EXISTS location text;
+ALTER TABLE people ADD COLUMN IF NOT EXISTS timezone text;
+ALTER TABLE people ADD COLUMN IF NOT EXISTS role text;
+ALTER TABLE people ADD COLUMN IF NOT EXISTS company text;
+ALTER TABLE people ADD COLUMN IF NOT EXISTS job_hunting boolean;
+ALTER TABLE people ADD COLUMN IF NOT EXISTS researched_at timestamptz;
+
 -- Posts: what a person has published, one row per post, comment or repost. STORAGE ONLY. Nothing
 -- reads this table to render, approve or send anything, "one text, one approval" is untouched, and
 -- no credentials live here: how the rows are collected stays in the private add-on, this is only

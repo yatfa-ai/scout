@@ -235,7 +235,7 @@ record rolls back everything and exits 1.
 
 | File | Required | Optional keys, and what an absent one becomes |
 |------|----------|-----------------------------------------------|
-| `people.jsonl` | `id`, `name`, `network` | `status` → `watching`; `attributes` → `{}` (a JSON object of string values, see *Templates*); `profile`, `headline`, `followers`, `segment`, `relevance`, `first_seen` → NULL |
+| `people.jsonl` | `id`, `name`, `network` | `status` → `watching`; `attributes` → `{}` (a JSON object of string values, see *Templates*); `profile`, `headline`, `followers`, `segment`, `relevance`, `first_seen` → NULL; `location`, `timezone`, `role`, `company` (text), `job_hunting` (boolean), `researched_at` (timestamp) → NULL (*not researched*; a dump's `researched_at` is restored as it was, never filled with now; a value of the wrong JSON type, e.g. `"job_hunting":"maybe"`, is refused by Postgres and rolls the whole import back) |
 | `contact_points.jsonl` | `person` (must already be in `people`), `channel` (a lowercase token such as `email`), `address` | `id` — carry it only for a dump's own row. `label`, `status_reason` → NULL; `status` → `active` (or `bounced`, `opted_out`); `created_at` → now. Keyed by (`channel`, address ignoring case): a re-run inserts nothing, and an address already stored for **another** person rolls the whole import back naming both |
 | `campaigns.jsonl` | `name` | `id` — carry it only for a dump's own campaign. Without it the campaign is keyed by its name, and a re-run keeps the one already in the database. `purpose`, `daily_cap`, `min_gap_min`, `ramp_days` → NULL; `status` → `active`; `created_at` → now |
 | `templates.jsonl` | `campaign` (the campaign **name**), `name`, `network`, `kind`, `body` | `id` — carry it only for a dump's own template. `status` → `waiting` (only `draft` or `waiting` without an `id`). `campaign_id` may ride beside `campaign` and must agree with it. `approved_at` → NULL; `created_at` → now |
@@ -383,6 +383,38 @@ refusal (exit 2). `published_at` stays empty when you do not know it — it is n
 inclusive lower bound and leaves out undated posts; `--limit` defaults to 50 (at most 500). A post's
 `url` is the join key to `interactions.post_url` (plain text, no foreign key). The posts are in
 `soc export` and `bin/import.mjs` restores them; neither command is part of the add-on contract.
+
+## Person research
+
+What we learned about a person, one optional column each on `people`: `location`, `timezone`, `role`,
+`company`, `job_hunting` and `researched_at`. **Storage only:** nothing reads them to render, approve or
+send anything, and collecting them stays in the private add-on. NULL means *not researched / not
+observed* — `job_hunting` NULL (never looked) and `false` (looked, not job hunting) are different facts.
+`researched_at` is when *we* last researched the person, not when they published anything (that is
+`posts.published_at`; activity freshness stays derived from posts).
+
+```sh
+node bin/soc.mjs person --id ann --name Ann --network linkedin \
+  --location "Berlin, DE" --timezone Europe/Berlin --role CTO --company Acme --job-hunting false
+node bin/soc.mjs person --id ann --name Ann --network linkedin --researched-at 2026-12-01T09:30:00Z   # looked, found nothing
+node bin/soc.mjs people [--network linkedin] [--status watching] [--unresearched | --researched-before 2026-12-01] [--limit 50]
+```
+
+On an existing person each flag you give refreshes only its own column; there is no flag that clears
+one. Giving any of the six without `--status` leaves an existing person's status alone (a bare
+`soc person` still resets it to `watching`; a new person is created `watching`). If you give any of the
+five value flags and no `--researched-at`, `researched_at` is set to now; `--researched-at` alone stamps
+just that column. `--timezone` must be an IANA name such as `Europe/Berlin` (stored as typed; a numeric
+offset such as `+03:00` is refused). An empty value, a flag with no value, an unknown timezone, a
+`--job-hunting` other than `true` or `false` or an unparseable `--researched-at` (ISO 8601; no zone means
+UTC) is a usage refusal (exit 2) before anything is written.
+
+`soc people` is read-only and prints a JSON array (`id`, `name`, `network`, `status`, `segment`, the six
+columns), least recently researched first: never-researched people come first, then by `researched_at`
+ascending. `--unresearched` keeps only the never-researched; `--researched-before` is an exclusive upper
+bound on `researched_at` and therefore leaves them out; giving both is exit 2. `--limit` defaults to 50
+(at most 500). The columns are in `soc export` and `bin/import.mjs` restores them; neither command is part
+of the add-on contract.
 
 ## Lead funnel
 

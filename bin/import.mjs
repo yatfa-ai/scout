@@ -64,10 +64,15 @@ try {
   // can actually take it; a record that carries a status is inserted exactly as before.
   for (const p of read('people')) {
     await cli.query(
-      `insert into people (id,name,network,profile,headline,followers,segment,relevance,first_seen,status,attributes)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb) on conflict (id) do nothing`,
+      `insert into people (id,name,network,profile,headline,followers,segment,relevance,first_seen,status,attributes,
+                           location,timezone,role,company,job_hunting,researched_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16,$17) on conflict (id) do nothing`,
       [p.id, p.name, p.network, p.profile, p.headline, p.followers, p.segment, p.relevance, p.first_seen,
-       p.status ?? 'watching', JSON.stringify(p.attributes ?? {})]);
+       p.status ?? 'watching', JSON.stringify(p.attributes ?? {}),
+       // Person research (schema.sql): an absent key is NULL ("not researched"), and researched_at is
+       // the dump's own value, never now(). A wrong JSON type (job_hunting "yes") is refused by
+       // Postgres and rolls the whole import back.
+       p.location, p.timezone, p.role, p.company, p.job_hunting, p.researched_at]);
   }
 
   // posts after people: posts.person points at them. STORAGE ONLY, like the table (schema.sql).
