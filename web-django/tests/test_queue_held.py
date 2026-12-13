@@ -727,12 +727,18 @@ class TemplateMarkupTest(unittest.TestCase):
             'the warning must be placed before the action row it warns about',
         )
         # And nothing else is said between them: the warning is the last thing
-        # before the buttons, not one notice among several.
+        # before the buttons, not one notice among several. The one allowed
+        # companion is the send-window notice, the `{% elif %}` of the SAME tag
+        # (`tests/test_queue_send_window.py` pins that it is an elif, so a card
+        # still renders exactly one of the two).
+        between = self.markup[warning_at:actions_at]
         self.assertEqual(
-            self.markup[warning_at:actions_at].count('<div class="ask">'),
-            1,
-            'exactly one notice may sit between the warning and the action row',
+            between.count('<div class="ask">'),
+            2,
+            'only the warning and the send-window elif of its own tag may sit before the action row',
         )
+        self.assertEqual(between.count('{% elif '), 1)
+        self.assertEqual(between.count('{% endif %}'), 1)
 
 
 class HandOutPredicateTest(unittest.TestCase):

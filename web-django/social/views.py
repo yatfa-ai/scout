@@ -54,7 +54,7 @@ from collections import Counter
 from django.contrib import messages
 from django.contrib.admin.utils import quote
 from django.contrib.admin.views.decorators import staff_member_required
-from django.db.models import Count, Max
+from django.db.models import Count, F, Max
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_POST
@@ -63,6 +63,7 @@ from . import queue
 from .addon_figures import annotate_figures, handout_now, unattributed_figures
 from .links import web_href
 from .models import Addons, Drafts, Interactions, Templates
+from .send_window import SendWindowClosed
 
 # The query string's whole vocabulary. `?needs=me` is the only recognised
 # value of `needs`, and anything else — a mistyped `?needs=mine`, an unknown
@@ -441,8 +442,22 @@ def queue_page(request):
     # `tests/test_queue_prior_contact.py` measures the whole card on a queue
     # of 8 open drafts naming 6 people and on one of 60 naming 58: the same
     # statements, the person included in the one that reads the drafts.
+    #
+    # `send_window_closed` is the third thing the same statement carries: whether
+    # the draft's campaign has a send window that is shut right now, computed by
+    # the database on its own clock with the hand-out's own rule
+    # (`social/send_window.py`). An annotation on the join already made for the
+    # campaign, so it is no statement of its own and does not grow with the page.
     drafts = list(
         Drafts.objects.select_related('campaign', 'target_person')
+        .annotate(
+            send_window_closed=SendWindowClosed(
+                F('campaign__send_tz'),
+                F('campaign__send_from_hour'),
+                F('campaign__send_until_hour'),
+                F('campaign__send_days'),
+            )
+        )
         .filter(status__in=queue.OPEN_STATUSES)
         .order_by('id')
     )
