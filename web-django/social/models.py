@@ -15,7 +15,8 @@ Every model is `managed = False`. Django owns no DDL here: `schema.sql` plus
 can never alter or drop anything in `social`.
 """
 
-from django.core.validators import MinValueValidator
+from django.contrib.postgres.fields import ArrayField
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models.functions import Now
 
@@ -222,6 +223,21 @@ class Campaigns(models.Model):
     effective cap; it does nothing while `daily_cap` is NULL).
     `MinValueValidator(1)` is the form's half of the CHECK `ramp_days >= 1`,
     so 0 is a form error, not an `IntegrityError` page.
+
+    The last four columns are the campaign's SEND WINDOW, WHEN it may be handed
+    out (`bin/soc.mjs`, `CAMPAIGN_SEND_WINDOW_SQL`, enforced by
+    `soc approved`): `send_tz` is the IANA zone the window is read in,
+    `send_from_hour` / `send_until_hour` are whole LOCAL hours with `until`
+    exclusive (`9` and `17` is open 09:00-16:59; the CHECKs are 0..23 and
+    1..24, and the window does not wrap midnight), `send_days` is a subset of
+    `mon`..`sun`. NULL in all four is "no rule", what every older campaign
+    reads as: there is NO default zone, so a campaign without `send_tz` sends
+    at any hour on any day. NULL in `send_days` is every day, while an EMPTY
+    array would match no day (`= any('{}')` is false) and the campaign would
+    never send — the form stores NULL for an empty selection
+    (`CampaignAdminForm`). The validators are the form's half of the CHECKs;
+    "the zone exists", the hours pair and "hours and days need a zone" are
+    cross-field rules the model cannot state and the admin form carries.
     """
 
     id = models.BigAutoField(primary_key=True)
@@ -242,6 +258,20 @@ class Campaigns(models.Model):
     ramp_days = models.IntegerField(
         null=True, blank=True, validators=[MinValueValidator(1)], verbose_name='ramp (days)'
     )
+    send_tz = models.TextField(null=True, blank=True, verbose_name='send time zone')
+    send_from_hour = models.IntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(0), MaxValueValidator(23)],
+        verbose_name='send from (hour)',
+    )
+    send_until_hour = models.IntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(24)],
+        verbose_name='send until (hour)',
+    )
+    send_days = ArrayField(models.TextField(), null=True, blank=True, verbose_name='send days')
     created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
 
     class Meta:

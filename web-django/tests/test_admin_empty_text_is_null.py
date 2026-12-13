@@ -33,7 +33,7 @@ The cause is a framework asymmetry: `CharField.formfield` passes
 `empty_value=None` for a nullable column and `TextField.formfield` does not
 (Django 5.2.19). `inspectdb` emits `TextField` for every `text` column, which
 is why this project meets the gap on 22 columns at once (23 since
-`campaigns.purpose` joined the census).
+`campaigns.purpose` joined the census, 24 with `campaigns.send_tz`).
 `social.admin.EmptyTextIsNullAdmin` passes for `TextField` what Django already
 passes for `CharField`.
 
@@ -90,7 +90,7 @@ OPERATOR = 'empty-text-tests-operator'
 
 # --- the census this change is about --------------------------------------
 
-# The 23 nullable `text` columns reachable from a writable admin form, by
+# The 24 nullable `text` columns reachable from a writable admin form, by
 # table. Written out rather than derived, so the census is a claim and not a
 # restatement of the code it checks; `test_the_census_is_still_the_whole_set`
 # reconciles it against `social/models.py` so a new nullable column cannot go
@@ -104,10 +104,10 @@ NULLABLE_TEXT_COLUMNS = {
     'Questions': ('asker_role', 'context', 'url', 'topic', 'yatfa_answer', 'status'),
     'Ledger': ('url', 'outcome'),
     'Leads': ('source_url', 'pain', 'next_step'),
-    'Campaigns': ('purpose',),
+    'Campaigns': ('purpose', 'send_tz'),
 }
 
-CENSUS_TOTAL = 23
+CENSUS_TOTAL = 24
 
 # Control: these cleaned an empty submission to None before this change, and a
 # guard aimed at `TextField` must leave them exactly as they were.
@@ -633,7 +633,7 @@ class EmptySubmissionCensusTest(unittest.TestCase):
                         )
 
     def test_the_census_is_still_the_whole_set(self):
-        # The reconciliation: the 23 columns above are what `social/models.py`
+        # The reconciliation: the 24 columns above are what `social/models.py`
         # declares as nullable `TextField` on the six writable admins. A new
         # one must be added here rather than silently going unguarded.
         for model, columns in NULLABLE_TEXT_COLUMNS.items():
@@ -646,8 +646,8 @@ class EmptySubmissionCensusTest(unittest.TestCase):
         self.assertEqual(
             sum(len(columns) for columns in NULLABLE_TEXT_COLUMNS.values()),
             CENSUS_TOTAL,
-            'the census is 23 columns: People 5, Interactions 6, Questions 6, '
-            'Ledger 2, Leads 3, Campaigns 1',
+            'the census is 24 columns: People 5, Interactions 6, Questions 6, '
+            'Ledger 2, Leads 3, Campaigns 2',
         )
 
     def test_the_columns_that_already_stored_null_are_untouched(self):
@@ -773,8 +773,9 @@ class EmptySubmissionCensusTest(unittest.TestCase):
         # over-match from being "fixed": after this change the only writable
         # admin fields still cleaning an empty submission to `''` are those
         # three `auth.User` columns — 25 before, three after, and the 22 in
-        # between were the census as it stood when the guard shipped (23
-        # today: `campaigns.purpose` joined it with the campaign spine).
+        # between were the census as it stood when the guard shipped (24
+        # today: `campaigns.purpose` joined it with the campaign spine and
+        # `campaigns.send_tz` with the send window).
         self.assertEqual(
             self.empty_string_cleaners,
             sorted(f'auth.User.{column}' for column in AUTH_USER_EMPTY_STRING_FIELDS),

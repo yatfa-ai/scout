@@ -219,7 +219,9 @@ campaign it names:
   `soc pace --campaign` reports the cap in force as `effective_cap`.
 - **Send window** (`campaigns.send_tz`, `send_from_hour`, `send_until_hour`, `send_days`). WHEN the
   campaign may send, in the campaign's own time zone: `soc campaign --send-tz Europe/Berlin
-  --send-hours 9-17 --send-days mon-fri`, each flag `none` to clear and omitted to leave alone. A
+  --send-hours 9-17 --send-days mon-fri`, each flag `none` to clear and omitted to leave alone, or
+  the same four columns on the campaign's form in the Django admin (the `send window` column reads
+  them back). A
   campaign with no `send_tz` has no window and behaves exactly as before; there is no default zone,
   and hours or days without a zone are a usage refusal. Outside the window none of the campaign's
   approved drafts is handed out (an empty queue, exit 0, nothing written), and they come out again
