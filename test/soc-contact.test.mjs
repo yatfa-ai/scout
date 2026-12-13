@@ -260,7 +260,7 @@ test('soc contacts lists as a JSON array with the documented keys, filters, orde
   if (!dbUrl) return t.skip(dbNeeded);
   assert.equal((await contact('ann', 'phone', '+10000000000')).code, 0);
   const all = json(await soc(['contacts']));
-  assert.deepEqual(Object.keys(all[0]), ['id', 'person', 'channel', 'address', 'label', 'status', 'status_reason', 'created_at']);
+  assert.deepEqual(Object.keys(all[0]), ['id', 'person', 'channel', 'address', 'label', 'status', 'status_reason', 'created_at', 'addon']);
   const keys = all.map(r => [r.person, r.channel, r.id]);
   assert.deepEqual(keys, [...keys].sort((a, b) => a[0].localeCompare(b[0], 'en') || a[1].localeCompare(b[1], 'en') || a[2] - b[2]));
   const byAddr = json(await soc(['contacts', '--address', 'ANN@EXAMPLE.ORG']));

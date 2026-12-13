@@ -142,16 +142,20 @@ try {
   // not in this database) rolls the whole import back, and so does an address (channel plus
   // lower(address)) already owned by ANOTHER person, naming both. It is inserted by that key with
   // `do nothing`, so a re-run inserts 0 and a contact point already in this database is kept as the
-  // operator has it. A restore record whose address collides with another person's is refused by
+  // operator has it. `addon` (an add-on name) must be in addons.jsonl (the first leg) or already
+  // registered here, else the import rolls back naming the line, as the people and posts legs do.
+  // A restore record whose address collides with another person's is refused by
   // the unique index and rolls the import back, like any other constraint.
   const CONTACT_STATUSES = ['active', 'bounced', 'opted_out'];
   let skippedContacts = 0;
   for (const { line, row: r } of readLines('contact_points')) {
     if (r.id != null) {
       await cli.query(
-        `insert into contact_points (id,person,channel,address,label,status,status_reason,created_at)
-         values ($1,$2,$3,$4,$5,$6,$7,coalesce($8::timestamptz,now())) on conflict (id) do nothing`,
-        [r.id, r.person, r.channel, r.address, r.label ?? null, r.status ?? 'active', r.status_reason ?? null, r.created_at ?? null]);
+        `insert into contact_points (id,person,channel,address,label,status,status_reason,created_at,addon)
+         values ($1,$2,$3,$4,$5,$6,$7,coalesce($8::timestamptz,now()),$9) on conflict (id) do nothing`,
+        [r.id, r.person, r.channel, r.address, r.label ?? null, r.status ?? 'active', r.status_reason ?? null, r.created_at ?? null,
+         // `addon` rides in the explicit list (`soc export` is `select *`); an unknown name is refused by the FK.
+         r.addon ?? null]);
       continue;
     }
     const where = `contact_points.jsonl line ${line}`;
@@ -160,6 +164,10 @@ try {
     }
     for (const k of ['label', 'status_reason']) {
       if (r[k] != null && typeof r[k] !== 'string') throw new Error(`${where}: "${k}" must be a string`);
+    }
+    if (r.addon != null && typeof r.addon !== 'string') throw new Error(`${where}: "addon" must be a string`);
+    if (r.addon != null && !(await cli.query(`select 1 from addons where name = $1`, [r.addon])).rows.length) {
+      throw new Error(`${where}: add-on "${r.addon}" is not in addons.jsonl and not in this database`);
     }
     if (!/^[a-z][a-z0-9_-]*$/.test(r.channel)) throw new Error(`${where}: channel "${r.channel}": expected a lowercase token matching [a-z][a-z0-9_-]*`);
     const status = r.status ?? 'active';
@@ -174,9 +182,9 @@ try {
       throw new Error(`${where}: ${r.channel} address "${address}" already belongs to person ${owner.person}, not ${r.person}`);
     }
     const inserted = await cli.query(
-      `insert into contact_points (person,channel,address,label,status,status_reason,created_at)
-       values ($1,$2,$3,$4,$5,$6,coalesce($7::timestamptz,now())) on conflict (channel, lower(address)) do nothing returning id`,
-      [r.person, r.channel, address, r.label ?? null, status, r.status_reason ?? null, r.created_at ?? null]);
+      `insert into contact_points (person,channel,address,label,status,status_reason,created_at,addon)
+       values ($1,$2,$3,$4,$5,$6,coalesce($7::timestamptz,now()),$8) on conflict (channel, lower(address)) do nothing returning id`,
+      [r.person, r.channel, address, r.label ?? null, status, r.status_reason ?? null, r.created_at ?? null, r.addon ?? null]);
     if (!inserted.rows.length) skippedContacts++;
   }
   await cli.query(`select setval(pg_get_serial_sequence('contact_points','id'), max(id)) from contact_points having max(id) is not null`);
