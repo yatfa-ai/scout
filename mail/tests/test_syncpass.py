@@ -465,6 +465,52 @@ class SyncCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['suppress'], [])
 
+    def test_two_suppress_files_are_both_already_suppressed_and_suppress_out_appends_nothing(self):
+        # The bounced address is in the first file, then in the second: neither position may be dropped.
+        for position in (0, 1):
+            with self.subTest(bounced_address_in_file=position + 1):
+                contents = ['bob@y.example\n', 'carol@y.example\n']
+                paths = [
+                    self.path('first.txt', contents[position]),
+                    self.path('second.txt', contents[1 - position]),
+                ]
+                out_path = os.path.join(self.dir.name, 'out.txt')
+                with FakeImapServer(messages=MAILBOX) as server:
+                    code, out, _ = self.run_cli(
+                        ['sync', '--sent', self.sent, '--suppress-file', paths[0], '--suppress-file', paths[1],
+                         '--suppress-out', out_path],
+                        environ=self.env(server),
+                    )
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out)['suppress'], [])
+                self.assertFalse(os.path.exists(out_path))
+
+    def test_a_bounce_in_neither_of_two_suppress_files_is_reported_and_appended(self):
+        first = self.path('first.txt', 'carol@y.example\n')
+        second = self.path('second.txt', 'dave@y.example\n')
+        with FakeImapServer(messages=MAILBOX) as server:
+            code, out, _ = self.run_cli(
+                ['sync', '--sent', self.sent, '--suppress-file', first, '--suppress-file', second,
+                 '--suppress-out', second],
+                environ=self.env(server),
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['suppress'], ['bob@y.example'])
+        self.assertEqual(self.read('second.txt'), 'dave@y.example\nbob@y.example\n')
+        self.assertEqual(self.read('first.txt'), 'carol@y.example\n')
+
+    def test_a_missing_second_suppress_file_exits_three_naming_it_with_no_imap_session(self):
+        first = self.path('first.txt', 'bob@y.example\n')
+        missing = os.path.join(self.dir.name, 'absent-second.txt')
+        with FakeImapServer(messages=MAILBOX) as server:
+            code, out, err = self.run_cli(
+                ['sync', '--sent', self.sent, '--suppress-file', first, '--suppress-file', missing],
+                environ=self.env(server),
+            )
+            sessions = len(server.sessions)
+        self.assertEqual((code, out, sessions), (3, '', 0))
+        self.assertIn(missing, err)
+
     def test_a_uidvalidity_mismatch_exits_three_with_the_new_value_and_fetches_nothing(self):
         with FakeImapServer(messages=MAILBOX, uidvalidity=42) as server:
             code, out, err = self.run_cli(
