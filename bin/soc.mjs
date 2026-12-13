@@ -231,6 +231,27 @@ const kindFlag = required => {
   return v;
 };
 
+// ---- soc person: the research flags ---------------------------------------------------------------
+//
+// `--timezone` must be an IANA zone name. Node's Intl.DateTimeFormat throws RangeError on a zone it
+// does not know, and (newer Node) also ACCEPTS a numeric offset such as +03:00, which is not a zone
+// name, so the shape check refuses those first. The value is stored as typed, not canonicalised.
+function timezoneFlag() {
+  const v = optionalValue('timezone', '<IANA name>');
+  if (v === null) return null;
+  if (/^[+-]/.test(v) || /^\d/.test(v)) usage(`--timezone "${v}": expected an IANA zone name such as Europe/Berlin, not a numeric offset`);
+  try { new Intl.DateTimeFormat('en', { timeZone: v }); }
+  catch { usage(`--timezone "${v}": not a known IANA zone name (e.g. Europe/Berlin)`); }
+  return v;
+}
+
+function jobHuntingFlag() {
+  const v = optionalValue('job-hunting', 'true|false');
+  if (v === null) return null;
+  if (v !== 'true' && v !== 'false') usage(`--job-hunting "${v}": expected true or false`);
+  return v === 'true';
+}
+
 // ---- soc inbound: the parts the single report and the --file batch share ------------------------
 //
 // The default id of a reply is derived in lib/interaction-id.mjs (`inboundId`), used by both doors,
@@ -1334,20 +1355,81 @@ const commands = {
   //   * When attributes are supplied (or unset) WITHOUT --status, an EXISTING person's status is
   //     left untouched -- the status reset above is the behaviour of a bare `soc person` only, which
   //     stays byte for byte what it was. A NEW person is still created as "watching".
+  //
+  // PERSON RESEARCH (`people.location/timezone/role/company/job_hunting/researched_at`, schema.sql):
+  // storage only; collection stays in the private add-on. `--location`, `--timezone` (an IANA name,
+  // stored as typed), `--role`, `--company`, `--job-hunting true|false` and `--researched-at <ISO 8601>`.
+  //   * On an existing person each given flag refreshes only its own column (coalesce(excluded,
+  //     stored), like `soc post`); no flag clears a column.
+  //   * Any of the six WITHOUT --status leaves an existing person's status alone, exactly like the
+  //     attribute flags. A new person is still created `watching`.
+  //   * If any of the five value flags is given and --researched-at is not, researched_at = now();
+  //     --researched-at alone is allowed ("looked, found nothing") and stamps only that column.
+  //   * An empty value, a trailing valueless flag, an unknown or offset --timezone, a bad
+  //     --job-hunting and an unparseable --researched-at are exit 2, decided before the first query.
   async person() {
     const { set, unset } = attributeFlags();
-    const attrsGiven = Object.keys(set).length > 0 || unset.length > 0;
+    const location = optionalValue('location', '<text>');
+    const timezone = timezoneFlag();
+    const role = optionalValue('role', '<text>');
+    const company = optionalValue('company', '<text>');
+    const jobHunting = jobHuntingFlag();
+    const researchedAt = isoFlag('researched-at');
+    const valuesGiven = [location, timezone, role, company, jobHunting].some(v => v !== null);
+    const researchGiven = valuesGiven || researchedAt !== null;
+    const attrsGiven = Object.keys(set).length > 0 || unset.length > 0 || researchGiven;
     const statusGiven = rest.includes('--status');
-    await q(`insert into people (id, name, network, profile, headline, followers, segment, relevance, first_seen, status, attributes)
-             values ($1,$2,$3,$4,$5,$6,$7,$8, current_date, $9, $10::jsonb)
+    await q(`insert into people (id, name, network, profile, headline, followers, segment, relevance, first_seen, status, attributes,
+                                 location, timezone, role, company, job_hunting, researched_at)
+             values ($1,$2,$3,$4,$5,$6,$7,$8, current_date, $9, $10::jsonb,
+                     $14, $15, $16, $17, $18::boolean,
+                     coalesce($19::timestamptz, case when $20::boolean then now() end))
              on conflict (id) do update set
                status = case when $11::boolean or not $12::boolean then excluded.status else people.status end,
                relevance = coalesce(excluded.relevance, people.relevance),
-               attributes = (people.attributes - $13::text[]) || $10::jsonb`,
+               attributes = (people.attributes - $13::text[]) || $10::jsonb,
+               location = coalesce(excluded.location, people.location),
+               timezone = coalesce(excluded.timezone, people.timezone),
+               role = coalesce(excluded.role, people.role),
+               company = coalesce(excluded.company, people.company),
+               job_hunting = coalesce(excluded.job_hunting, people.job_hunting),
+               researched_at = coalesce(excluded.researched_at, people.researched_at)`,
       [need(flag('id'), '--id'), need(flag('name'), '--name'), need(flag('network'), '--network'), flag('profile'),
        flag('headline'), flag('followers'), flag('segment'), flag('relevance'), flag('status', 'watching'),
-       JSON.stringify(set), statusGiven, attrsGiven, unset]);
+       JSON.stringify(set), statusGiven, attrsGiven, unset,
+       location, timezone, role, company, jobHunting, researchedAt, valuesGiven]);
     out('ok');
+  },
+
+  // soc people [--network <n>] [--status <s>] [--unresearched | --researched-before <ISO 8601>] [--limit <n>]
+  //
+  // Read-only: a JSON array of people with their research columns, least recently researched first:
+  // researched_at ascending, never-researched (NULL) rows FIRST, id as the tiebreak. --unresearched
+  // is researched_at IS NULL. --researched-before is an EXCLUSIVE upper bound on researched_at and
+  // therefore leaves out never-researched rows (--unresearched asks for those); giving both is exit
+  // 2. Default --limit 50, at most 500; anything else is exit 2.
+  async people() {
+    const network = optionalValue('network', '<network>');
+    const status = optionalValue('status', '<status>');
+    const unresearched = rest.includes('--unresearched');
+    const before = isoFlag('researched-before');
+    if (unresearched && before !== null) usage('--unresearched and --researched-before cannot be combined: --unresearched is researched_at IS NULL, --researched-before excludes those rows');
+    let limit = 50;
+    if (rest.includes('--limit')) {
+      const v = need(flag('limit'), '--limit <n>');
+      if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 500) usage(`--limit "${v}": expected a whole number from 1 to 500`);
+      limit = Number(v);
+    }
+    out(await q(
+      `select id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at
+         from people
+        where ($1::text is null or network = $1)
+          and ($2::text is null or status = $2)
+          and (not $3::boolean or researched_at is null)
+          and ($4::timestamptz is null or researched_at < $4::timestamptz)
+        order by researched_at asc nulls first, id
+        limit $5`,
+      [network, status, unresearched, before, limit]));
   },
 
   // soc post --person <id> --url <u> --kind post|comment|repost [--text <t> | --text-file <path>] [--published-at <ISO 8601>] [--reactions <n>] [--comments <n>] [--parent-url <u>]
@@ -1587,7 +1669,8 @@ const commands = {
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)
   inbound --network --text [--id --person --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
-  person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes are given, which leave the status alone. Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
+  person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
+  people [--network <n>] [--status <s>] [--unresearched | --researched-before <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at; --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --limit defaults to 50, max 500 (exit 2 otherwise)
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at; --since is inclusive and drops undated rows; --limit defaults to 50, max 500 (exit 2 otherwise)
   contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>]   store where a person can be reached (storage only: nothing reads it to approve or send); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or a bad status is exit 2
