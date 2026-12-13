@@ -110,9 +110,12 @@ that did go out as failed**: that puts a published message back in front of the 
 had not been sent. A report is never gated by a stop — a paused add-on can still report a send it
 already made, and must, or the send log loses it for good.
 
-**5. Know which reports are retry-safe.** `soc sent` and `soc failed` are not: a second call exits 3,
-because the draft is no longer `approved`. When the first report's output was lost, the draft's
-status is the truth — read it with `soc show <id>`, and report again only if it is still `approved`.
+**5. Know which reports are retry-safe.** `soc sent` is retry-safe for the identical report only: if the
+first receipt was lost, call it again with the same `--url` and the same `--addon` and you get exit 0, the
+existing receipt and `"already": true`, with nothing written twice. A `soc sent` that differs in url or
+add-on, or has no `--url`, exits 3 because the draft is no longer `approved`. `soc failed` is not
+retry-safe: a second call exits 3 for the same reason. When a report's output was lost and a retry exits 3,
+the draft's status is the truth — read it with `soc show <id>`, and report again only if it is still `approved`.
 `soc inbound` is retry-safe: the same report twice stores one row and answers `"inserted": false`.
 Its default id carries the minute, so that holds for a retry inside the same minute; pass your own
 `--id` to make it safe for good.
@@ -127,7 +130,9 @@ good (docs/add-ons.md has the line format).
 
 **6. Run one instance per add-on name.** Two instances are handed the same rows. The only thing that
 stops a message being sent twice is `soc sent` refusing a draft that is no longer `approved` — and
-that refusal is noticed after the second send has already happened.
+that refusal is noticed after the second send has already happened. The refusal is lifted only for the
+identical report (same `--url`, same `--addon`), which is indistinguishable from a retry; two instances
+that publish to different urls, or report under different names, are still refused with exit 3.
 
 **7. Bound your own batch.** The add-on's cap and gap withhold the **whole call**, not a balance: they
 are checked once per call, before the rows are handed out. Measured: with a cap of two and nothing sent,

@@ -1041,6 +1041,25 @@ const commands = {
       const d = (await cli.query(`select * from drafts where id = $1 for update`, [id])).rows[0] ?? null;
       if (!d) { await cli.query('rollback'); return out('no such draft'); }
       if (d.status !== 'approved') {
+        // The ONE non-approved case that is not a refusal: the identical report, repeated. An add-on that
+        // lost the first receipt retries `soc sent <id> --url <same> [--addon <same>]` and gets the
+        // existing receipt back with `already: true`, exit 0, nothing written. BOTH halves must match:
+        // exit 3 on a second `soc sent` is also the only detector of two instances sending one draft
+        // (docs/writing-an-add-on.md step 6), so a different url, a different add-on, bare-vs-named in
+        // either direction, or no --url at all stays the status refusal below. Bare equals bare (null
+        // == null). A malformed trailing `--addon` reads as undefined and so matches nothing.
+        if (d.status === 'sent') {
+          const url = flag('url');
+          const addon = rest.includes('--addon') ? flag('addon') : null;
+          if (url != null && url !== '' && url === d.sent_url && addon !== undefined && addon !== '') {
+            const prior = (await cli.query(
+              `select id, addon from interactions where draft_id = $1 and direction = 'out' order by ts, id limit 1`, [id])).rows[0] ?? null;
+            if (prior && (prior.addon ?? null) === addon) {
+              await cli.query('rollback');
+              return out({ id: Number(id), status: 'sent', interaction: prior.id, already: true });
+            }
+          }
+        }
         await cli.query('rollback');
         console.error(`draft ${id} has status "${d.status}", not approved: it cannot be marked as sent`);
         process.exit(3);
@@ -1317,7 +1336,7 @@ const commands = {
   template --campaign <id|name> --name <n> --network <n> --kind <k> --body|--body-file <text> [--status draft|waiting]   store a template or revise it by (campaign, name); a {{field}} placeholder is checked for syntax and never filled in by this command; --status draft|waiting only, and revising an approved template puts it back to waiting
   template render --campaign <id|name> --name <n> (--person <id> [--person <id> ...] | --all)   read-only preview, writes nothing: fills the stored template's {{field}} placeholders from each person's attributes and prints one {person, complete, text, missing} per person (text is null unless complete; an unknown person id is error "no such person"); exit 3 if any entry is incomplete or unknown
   pace [--network <network>] [--addon <name>] [--campaign <id>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network; --campaign: that campaign's own sent_24h, last_sent_at and mins_since_last, counting every send of its drafts whoever reported it, null/0 for a campaign that never sent, plus effective_cap, the daily cap in force after the ramp (null with no daily_cap); a non-integer id or a combination with --addon or --network is exit 2, an unknown campaign exit 3)
-  sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered)
+  sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered; the identical report repeated (same --url and same --addon) answers exit 0 with already: true and the existing receipt)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)
   inbound --network --text [--id --person --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]

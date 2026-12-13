@@ -276,7 +276,7 @@ test('a report blocked by another reporter re-reads the draft after it commits: 
       'one approval is one send: the losing report must add no ledger row (ledger has no unique index to dedupe on)');
   });
 
-test('two reports started at once record the send once: one exits 0, the other is refused with exit 3',
+test('two identical reports started at once record the send once: one gets the receipt, the other the same receipt marked already',
   { timeout: 60_000 }, async t => {
     if (!dbUrl) return t.skip(dbNeeded);
     const body = 'two reporters at once';
@@ -285,19 +285,23 @@ test('two reports started at once record the send once: one exits 0, the other i
     // End to end, with two real processes — the operator's manual `soc sent` against scout-ext's
     // runner. Which of the two reaches the row first is up to the scheduler, and so is whether they
     // overlap at all: this asserts the outcome rather than the interleaving, and the test above is
-    // the one that pins the guard against a commit landing between its read and its write.
+    // the one that pins the guard against a commit landing between its read and its write. Both
+    // reports are IDENTICAL (same url, bare), so the loser is not refused: it re-reads `sent` after
+    // the winner commits and answers the winner's receipt with `already: true` (scout-244). The
+    // different-url loser is the test above, and stays exit 3.
     const [a, b] = await Promise.all([
       soc(['sent', String(id), '--url', SENT_URL]),
       soc(['sent', String(id), '--url', SENT_URL]),
     ]);
 
-    const codes = [a.code, b.code].sort();
-    assert.deepEqual(codes, [0, 3],
-      `exactly one report may be recorded and the other refused, got ${codes}:\n${a.output}\n---\n${b.output}`);
-
-    const refused = a.code === 3 ? a : b;
-    assert.match(refused.stderr, /not approved/,
-      'the losing report must be refused by the status guard, naming the status the draft is actually in');
+    assert.deepEqual([a.code, b.code], [0, 0],
+      `both identical reports must exit 0, got ${a.code}/${b.code}:\n${a.output}\n---\n${b.output}`);
+    const receipts = [JSON.parse(a.stdout), JSON.parse(b.stdout)];
+    const firsts = receipts.filter(r => !('already' in r));
+    const repeats = receipts.filter(r => r.already === true);
+    assert.equal(firsts.length, 1, 'exactly one report is the first report, with no `already` key');
+    assert.equal(repeats.length, 1, 'exactly one report is the repeat, with already: true');
+    assert.deepEqual(repeats[0], { ...firsts[0], already: true }, 'the repeat carries the first report\'s receipt');
 
     assert.equal((await draft(id)).status, 'sent');
     assert.deepEqual(await counts(id, body), { ledger: 1, interactions: 1 },
