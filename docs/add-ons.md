@@ -531,9 +531,17 @@ Naming a **paused** add-on is still accepted: the registry's stop sits on the ha
 same url filed again by another registered add-on is re-attributed to it; filed again with no
 `--addon` it keeps the stored name. `soc posts --addon <name>` lists only that add-on's posts, a post's
 `addon` key in `soc posts` and `soc dossier` is the registered name or `null`, and
-the name is exported and restored with the posts. `soc person` and `soc contact` do not take
-`--addon` yet; they are the next slices. This is storage only: `soc post` is not one of the eight
-commands, so `contract_version` is untouched.
+the name is exported and restored with the posts.
+
+`soc person --addon <name>` works the same way for the people an importer or enricher creates or
+researches: the same exit codes (a trailing flag is 2, an unregistered name is 3 with nothing written, a
+paused add-on is accepted), the name stored in `people.addon`, output still `ok`. The last add-on to name
+a person re-attributes them; a run with no `--addon` (a research-flag-only refresh included) keeps the
+stored name, and a research-flag-only run that does name an add-on attributes an existing person. Every
+row of `soc people` ends with an `addon` key (the registered name, or `null`); there is no `--addon`
+filter on `soc people` yet and `soc dossier` carries no person `addon`. The name is exported and restored
+with the people. `soc contact` does not take `--addon` yet; it is the next slice. This is storage only:
+`soc post` and `soc person` are not among the eight commands, so `contract_version` is untouched.
 
 ## Exit codes and streams
 

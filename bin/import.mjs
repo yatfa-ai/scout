@@ -62,17 +62,24 @@ try {
   // records"), and it is NOT NULL: an absent key arrives as an explicit NULL, which overrides the
   // column default and rolls the whole import back. So the default is written here, where the record
   // can actually take it; a record that carries a status is inserted exactly as before.
-  for (const p of read('people')) {
+  for (const { line, row: p } of readLines('people')) {
+    if (p.addon != null && !(await cli.query(`select 1 from addons where name = $1`, [p.addon])).rows.length) {
+      throw new Error(`people.jsonl line ${line}: add-on "${p.addon}" is not in addons.jsonl and not in this database`);
+    }
     await cli.query(
       `insert into people (id,name,network,profile,headline,followers,segment,relevance,first_seen,status,attributes,
-                           location,timezone,role,company,job_hunting,researched_at)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16,$17) on conflict (id) do nothing`,
+                           location,timezone,role,company,job_hunting,researched_at,addon)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16,$17,$18) on conflict (id) do nothing`,
       [p.id, p.name, p.network, p.profile, p.headline, p.followers, p.segment, p.relevance, p.first_seen,
        p.status ?? 'watching', JSON.stringify(p.attributes ?? {}),
        // Person research (schema.sql): an absent key is NULL ("not researched"), and researched_at is
        // the dump's own value, never now(). A wrong JSON type (job_hunting "yes") is refused by
        // Postgres and rolls the whole import back.
-       p.location, p.timezone, p.role, p.company, p.job_hunting, p.researched_at]);
+       p.location, p.timezone, p.role, p.company, p.job_hunting, p.researched_at,
+       // Add-on attribution (`people.addon`): in the explicit list because `soc export` is `select *`.
+       // It must name an add-on from addons.jsonl (the first leg) or already registered here (checked
+       // above), else the import rolls back naming the line, as the posts leg does for `posts.addon`.
+       p.addon ?? null]);
   }
 
   // posts after people: posts.person points at them. STORAGE ONLY, like the table (schema.sql).

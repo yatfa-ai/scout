@@ -244,7 +244,7 @@ record rolls back everything and exits 1.
 
 | File | Required | Optional keys, and what an absent one becomes |
 |------|----------|-----------------------------------------------|
-| `people.jsonl` | `id`, `name`, `network` | `status` → `watching`; `attributes` → `{}` (a JSON object of string values, see *Templates*); `profile`, `headline`, `followers`, `segment`, `relevance`, `first_seen` → NULL; `location`, `timezone`, `role`, `company` (text), `job_hunting` (boolean), `researched_at` (timestamp) → NULL (*not researched*; a dump's `researched_at` is restored as it was, never filled with now; a value of the wrong JSON type, e.g. `"job_hunting":"maybe"`, is refused by Postgres and rolls the whole import back) |
+| `people.jsonl` | `id`, `name`, `network` | `status` → `watching`; `attributes` → `{}` (a JSON object of string values, see *Templates*); `profile`, `headline`, `followers`, `segment`, `relevance`, `first_seen` → NULL; `location`, `timezone`, `role`, `company` (text), `job_hunting` (boolean), `researched_at` (timestamp) → NULL (*not researched*; a dump's `researched_at` is restored as it was, never filled with now; a value of the wrong JSON type, e.g. `"job_hunting":"maybe"`, is refused by Postgres and rolls the whole import back); `addon` → NULL (an add-on name; must be in `addons.jsonl` or already registered, else the import rolls back naming the line) |
 | `contact_points.jsonl` | `person` (must already be in `people`), `channel` (a lowercase token such as `email`), `address` | `id` — carry it only for a dump's own row. `label`, `status_reason` → NULL; `status` → `active` (or `bounced`, `opted_out`); `created_at` → now. Keyed by (`channel`, address ignoring case): a re-run inserts nothing, and an address already stored for **another** person rolls the whole import back naming both |
 | `campaigns.jsonl` | `name` | `id` — carry it only for a dump's own campaign. Without it the campaign is keyed by its name, and a re-run keeps the one already in the database. `purpose`, `daily_cap`, `min_gap_min`, `ramp_days` → NULL; `status` → `active`; `created_at` → now |
 | `templates.jsonl` | `campaign` (the campaign **name**), `name`, `network`, `kind`, `body` | `id` — carry it only for a dump's own template. `status` → `waiting` (only `draft` or `waiting` without an `id`). `campaign_id` may ride beside `campaign` and must agree with it. `approved_at` → NULL; `created_at` → now |
@@ -430,8 +430,13 @@ offset such as `+03:00` is refused). An empty value, a flag with no value, an un
 `--job-hunting` other than `true` or `false` or an unparseable `--researched-at` (ISO 8601; no zone means
 UTC) is a usage refusal (exit 2) before anything is written.
 
+An importer or enricher names itself with `soc person --addon <name>` (a registered name, else exit 3 with
+nothing written; a trailing `--addon` is exit 2; a paused add-on is still accepted). The last add-on to name
+a person re-attributes them, and a run with no `--addon` keeps the stored name. See `docs/add-ons.md`,
+"Importers and enrichers".
+
 `soc people` is read-only and prints a JSON array (`id`, `name`, `network`, `status`, `segment`, the six
-columns, then `last_published_at`), least recently researched first: never-researched people come first,
+columns, `last_published_at`, then `addon`: the add-on that attributed the person, or `null`), least recently researched first: never-researched people come first,
 then by `researched_at` ascending. `--unresearched` keeps only the never-researched; `--researched-before` is an exclusive upper
 bound on `researched_at` and therefore leaves them out; giving both is exit 2. `last_published_at` is the
 newest `published_at` over all of the person's stored posts, comments and reposts included (as `soc dossier`
