@@ -16,6 +16,9 @@
 // Mutation checks (each was run and must fail the named test):
 //   * dropping researched_at from the people leg of bin/import.mjs   -> the round-trip test
 //   * `nulls first` -> `nulls last` in commands.people               -> the order test
+//   * `>=` -> `>` on --published-since                               -> the last_published_at inclusive-bound test
+//   * restricting the posts aggregate to `kind = 'post'`             -> the same test (a newer comment counts)
+//   * dropping the posts aggregate's `group by person`               -> the same test (one row per person)
 //   * removing researchGiven from the status-keeping condition       -> the status test
 //
 // Run: npm test   (or: node --test test/soc-person-research.test.mjs)
@@ -93,6 +96,8 @@ const PEOPLE_REFUSALS = [
   ['--limit 501', ['--limit', '501'], /--limit/],
   ['a non-numeric --limit', ['--limit', 'ten'], /ten/],
   ['a trailing --limit with no value', ['--limit'], /--limit/],
+  ['an unparseable --published-since', ['--published-since', 'lately'], /lately/],
+  ['a trailing --published-since with no value', ['--published-since'], /--published-since/],
   ['a trailing --network with no value', ['--network'], /--network/],
   ['an empty --status', ['--status', ''], /--status/],
 ];
@@ -113,6 +118,16 @@ test('good research flags and good people flags get past validation (they only f
   assert.equal(b.status, 1, b.stderr.toString());
   const c = socDummy('people', '--unresearched', '--limit', '1');
   assert.equal(c.status, 1, c.stderr.toString());
+  const d = socDummy('people', '--published-since', '2026-12-01T00:00:00Z', '--network', 'x');
+  assert.equal(d.status, 1, d.stderr.toString());
+});
+
+test('soc help documents --published-since and the last_published_at key of soc people', () => {
+  const r = socDummy();
+  const line = r.stdout.toString().split('\n').find(l => /^\s*people\b/.test(l));
+  assert.ok(line, 'help has a people line');
+  assert.match(line, /--published-since <ISO 8601>/);
+  assert.match(line, /last_published_at/);
 });
 
 // --- real Postgres -----------------------------------------------------------
@@ -318,7 +333,8 @@ test('soc people lists never-researched first, then oldest researched_at, id as 
   await sql(`update people set status = 'replied' where id = 'p-old'`);
   assert.deepEqual(await ids([]), ['p-a', 'p-b', 'p-old', 'p-mid', 'p-new']);
   const row = JSON.parse((await soc(['people'])).stdout)[2];
-  assert.deepEqual(Object.keys(row), ['id', 'name', 'network', 'status', 'segment', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at']);
+  assert.deepEqual(Object.keys(row), ['id', 'name', 'network', 'status', 'segment', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at', 'last_published_at']);
+  assert.equal(row.last_published_at, null, 'no posts: null');
   assert.equal(row.researched_at, '2026-01-01T00:00:00.000Z');
 });
 
@@ -332,6 +348,60 @@ test('soc people --unresearched, --researched-before (exclusive, drops NULL), --
   assert.deepEqual(await ids(['--network', 'linkedin', '--unresearched']), ['p-b']);
   assert.deepEqual(await ids(['--limit', '2']), ['p-a', 'p-b']);
   assert.deepEqual(await ids(['--network', 'reddit']), [], 'no match is an empty array, exit 0');
+});
+
+test('soc people last_published_at is the max over every kind, null without a dated post, one row per person; --published-since is inclusive and ANDs with the other filters', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const addPerson = async (id, ts) => {
+    const r = await soc(['person', '--id', id, '--name', id, '--network', 'reddit', ...(ts ? ['--researched-at', ts] : [])]);
+    assert.equal(r.code, 0, r.output);
+  };
+  const addPost = async (person, url, kind, publishedAt) => {
+    const r = await soc(['post', '--person', person, '--url', url, '--kind', kind, ...(publishedAt ? ['--published-at', publishedAt] : [])]);
+    assert.equal(r.code, 0, r.output);
+  };
+  // All on the reddit network (no other test leaves people there), so --network reddit isolates them.
+  await addPerson('lp-f', null);          // never researched; one post on 12-03
+  await addPerson('lp-b', '2026-01-01');  // one post exactly at the 12-01 bound
+  await addPerson('lp-c', '2026-02-01');  // only an undated post
+  await addPerson('lp-d', '2026-03-01');  // one recent repost, and no other
+  await addPerson('lp-e', '2026-04-01');  // an old post only
+  await addPerson('lp-a', '2026-05-01');  // post (old) + comment (newest) + undated repost
+  await addPerson('lp-g', '2026-06-01');  // no posts at all
+  await addPost('lp-a', 'https://x.test/a1', 'post', '2026-11-01T00:00:00Z');
+  await addPost('lp-a', 'https://x.test/a2', 'comment', '2026-12-10T08:00:00Z');
+  await addPost('lp-a', 'https://x.test/a3', 'repost', null);
+  await addPost('lp-b', 'https://x.test/b1', 'post', '2026-12-01T00:00:00Z');
+  await addPost('lp-c', 'https://x.test/c1', 'post', null);
+  await addPost('lp-d', 'https://x.test/d1', 'repost', '2026-12-05T00:00:00Z');
+  await addPost('lp-e', 'https://x.test/e1', 'post', '2026-10-01T00:00:00Z');
+  await addPost('lp-f', 'https://x.test/f1', 'post', '2026-12-03T00:00:00Z');
+
+  const r = await soc(['people', '--network', 'reddit']);
+  assert.equal(r.code, 0, r.output);
+  const all = JSON.parse(r.stdout);
+  assert.deepEqual(all.map(x => x.id), ['lp-f', 'lp-b', 'lp-c', 'lp-d', 'lp-e', 'lp-a', 'lp-g'], 'one row per person, order unchanged');
+  assert.deepEqual(Object.fromEntries(all.map(x => [x.id, x.last_published_at])), {
+    'lp-a': '2026-12-10T08:00:00.000Z', // a newer comment counts
+    'lp-b': '2026-12-01T00:00:00.000Z',
+    'lp-c': null, // only an undated post
+    'lp-d': '2026-12-05T00:00:00.000Z',
+    'lp-e': '2026-10-01T00:00:00.000Z',
+    'lp-f': '2026-12-03T00:00:00.000Z',
+    'lp-g': null, // no posts
+  });
+  for (const x of all) assert.equal(Object.keys(x).at(-1), 'last_published_at', 'the LAST key');
+
+  const since = (...extra) => ids(['--network', 'reddit', ...extra]);
+  assert.deepEqual(await since('--published-since', '2026-12-01T00:00:00Z'), ['lp-f', 'lp-b', 'lp-d', 'lp-a'], 'inclusive at the bound; undated-only and no-post people never match');
+  assert.deepEqual(await since('--published-since', '2026-12-01T00:00:01Z'), ['lp-f', 'lp-d', 'lp-a']);
+  assert.deepEqual(await ids(['--published-since', '2026-12-01', '--network', 'linkedin']), [], 'AND with --network');
+  assert.deepEqual(await since('--published-since', '2026-12-01', '--unresearched'), ['lp-f'], 'AND with --unresearched');
+  assert.deepEqual(await since('--published-since', '2026-12-01', '--researched-before', '2026-04-01'), ['lp-b', 'lp-d'], 'AND with --researched-before');
+  assert.deepEqual(await since('--published-since', '2026-12-04', '--limit', '1'), ['lp-d'], 'limit applies after the filter');
+  assert.deepEqual(await since('--limit', '1'), ['lp-f']);
+  await sql(`delete from posts where person like 'lp-%'`);
+  await sql(`delete from people where id like 'lp-%'`);
 });
 
 test('export carries the six columns, and import into a fresh database restores them identically (researched_at is the dump\'s, not now())', T, async t => {

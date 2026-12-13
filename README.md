@@ -410,7 +410,7 @@ observed* — `job_hunting` NULL (never looked) and `false` (looked, not job hun
 node bin/soc.mjs person --id ann --name Ann --network linkedin \
   --location "Berlin, DE" --timezone Europe/Berlin --role CTO --company Acme --job-hunting false
 node bin/soc.mjs person --id ann --name Ann --network linkedin --researched-at 2026-12-01T09:30:00Z   # looked, found nothing
-node bin/soc.mjs people [--network linkedin] [--status watching] [--unresearched | --researched-before 2026-12-01] [--limit 50]
+node bin/soc.mjs people [--network linkedin] [--status watching] [--unresearched | --researched-before 2026-12-01] [--published-since 2026-12-01] [--limit 50]
 ```
 
 On an existing person each flag you give refreshes only its own column; there is no flag that clears
@@ -423,10 +423,15 @@ offset such as `+03:00` is refused). An empty value, a flag with no value, an un
 UTC) is a usage refusal (exit 2) before anything is written.
 
 `soc people` is read-only and prints a JSON array (`id`, `name`, `network`, `status`, `segment`, the six
-columns), least recently researched first: never-researched people come first, then by `researched_at`
-ascending. `--unresearched` keeps only the never-researched; `--researched-before` is an exclusive upper
-bound on `researched_at` and therefore leaves them out; giving both is exit 2. `--limit` defaults to 50
-(at most 500). The columns are in `soc export` and `bin/import.mjs` restores them; neither command is part
+columns, then `last_published_at`), least recently researched first: never-researched people come first,
+then by `researched_at` ascending. `--unresearched` keeps only the never-researched; `--researched-before` is an exclusive upper
+bound on `researched_at` and therefore leaves them out; giving both is exit 2. `last_published_at` is the
+newest `published_at` over all of the person's stored posts, comments and reposts included (as `soc dossier`
+defines it), and `null` when the person has no dated post. `--published-since <ISO 8601>` keeps only people
+whose `last_published_at` is at or after the bound (inclusive, like `soc posts --since`; people with no dated
+post never match) and combines by AND with the other filters, `--limit` applying after it; a missing or
+unparseable value is exit 2. It is a storage readout only: nothing reads it to approve or send, and it is not
+part of the add-on contract. `--limit` defaults to 50 (at most 500). The columns are in `soc export` and `bin/import.mjs` restores them; neither command is part
 of the add-on contract.
 
 ## Person dossier
