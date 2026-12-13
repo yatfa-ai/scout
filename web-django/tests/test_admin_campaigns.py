@@ -10,7 +10,7 @@ whole of the campaign ops surface (knowledge scout-3 decision 3), and the
 question the spine exists to answer — "which campaign is this draft part of?" —
 is answered on the drafts changelist.
 
-Ten claims, each the behaviour rather than a configuration tuple:
+Eleven claims, each the behaviour rather than a configuration tuple:
 
   1. the campaigns changelist renders a campaign's own columns, and its
      `status` filter narrows to one lifecycle state — the operator's way to
@@ -59,7 +59,12 @@ Ten claims, each the behaviour rather than a configuration tuple:
  10. the People changelist's `campaign` filter keeps exactly the people addressed
      by a SENT draft of that campaign or an outbound message that names it,
      and an unknown value narrows nothing (slice 24 adds the message half; see
-     `CampaignImportedContactsTest`).
+     `CampaignImportedContactsTest`);
+ 11. `ramp (days)` and `cap now` are columns beside `daily cap`: `cap now` is the
+     cap `soc approved` applies today (`daily_cap` stepped up in 24h days from the
+     campaign's first SENT draft, on the database's clock; no ramp reads the cap
+     itself, no cap reads the empty marker, a cap of 0 reads 0), the rule living
+     once in `social/campaign_cap.py` (`CampaignCapRuleTest` is its pure half).
 
 Claim 4 is asserted here on the rendered form, and `campaigns.purpose` is also
 in the whole-set census of `tests/test_admin_empty_text_is_null.py`, which is
@@ -120,6 +125,8 @@ CAMPAIGNS_LISTING = {
         'people_replied',
         'people_needing_reply',
         'daily_cap',
+        'ramp_days',
+        'cap_now',
         'min_gap_min',
         'sent_24h',
         'last_sent',
@@ -238,6 +245,10 @@ print(json.dumps({
     'people_needing_reply': {
         'description': getattr(model_admin.people_needing_reply, 'short_description', None),
         'ordering': getattr(model_admin.people_needing_reply, 'admin_order_field', None),
+    },
+    'cap_now': {
+        'description': getattr(model_admin.cap_now, 'short_description', None),
+        'ordering': getattr(model_admin.cap_now, 'admin_order_field', None),
     },
 }))
 """
@@ -667,6 +678,13 @@ class CampaignsAdminIsRegisteredTest(unittest.TestCase):
                     f'{column} must sort by its own annotation',
                 )
 
+    def test_the_cap_now_column_carries_an_english_header_and_is_not_sortable(self):
+        # A callable column has no header unless `@admin.display` gives it one,
+        # and sorting it is out of scope for this slice: an `ordering` naming
+        # a neighbouring annotation would sort by the wrong thing silently.
+        self.assertEqual(self.admin['cap_now']['description'], 'cap now')
+        self.assertIsNone(self.admin['cap_now']['ordering'])
+
     def test_the_reply_figures_carry_headers_and_sort_by_their_own_annotations(self):
         # Sorting 'people replied' by `contacted_total` would order campaigns by
         # how many people they wrote to, not by how many answered.
@@ -917,9 +935,15 @@ class CampaignSendingColumnsTest(CampaignChangelistTestCase):
     def campaign(self, name, **limits):
         """A campaign called `name` carrying `limits`, removed afterwards."""
         campaign_id = database.sql(
-            """insert into campaigns (name, purpose, daily_cap, min_gap_min)
-               values (%s, %s, %s, %s) returning id""",
-            (name, f'the {name} campaign', limits.get('daily_cap'), limits.get('min_gap_min')),
+            """insert into campaigns (name, purpose, daily_cap, min_gap_min, ramp_days)
+               values (%s, %s, %s, %s, %s) returning id""",
+            (
+                name,
+                f'the {name} campaign',
+                limits.get('daily_cap'),
+                limits.get('min_gap_min'),
+                limits.get('ramp_days'),
+            ),
         )[0]['id']
         self.addCleanup(self._remove_campaign, campaign_id)
         return campaign_id
@@ -1104,6 +1128,7 @@ class CampaignSendingColumnsTest(CampaignChangelistTestCase):
         page = self.probe(SORT_EVERY_COLUMN)
         for column, label in (
             ('daily_cap', 'daily cap'),
+            ('ramp_days', 'ramp (days)'),
             ('min_gap_min', 'minimum gap (minutes)'),
             ('sent_24h', 'sent, last 24h'),
             ('last_sent', 'last sent'),
@@ -1145,7 +1170,7 @@ class CampaignSendingColumnsTest(CampaignChangelistTestCase):
         for index in range(8):
             ids.append(
                 database.sql(
-                    'insert into campaigns (name) values (%s) returning id',
+                    'insert into campaigns (name, daily_cap, ramp_days) values (%s, 30, 5) returning id',
                     (f'Volume campaign {index}',),
                 )[0]['id']
             )
@@ -1167,9 +1192,136 @@ class CampaignSendingColumnsTest(CampaignChangelistTestCase):
             f'{after["queries"]}',
         )
 
+    def cap_cells(self, name):
+        row = self.row_of(name)
+        return (
+            self.campaign_cell(row, 'daily_cap'),
+            self.campaign_cell(row, 'ramp_days'),
+            self.campaign_cell(row, 'cap_now'),
+        )
+
+    def test_the_cap_now_header_is_an_english_header(self):
+        page = self.probe(SORT_EVERY_COLUMN)
+        self.assertEqual(page['headers']['cap_now']['label'].lower(), 'cap now')
+        self.assertEqual(page['order'].index('ramp_days') + 1, page['order'].index('cap_now'))
+        self.assertEqual(page['order'].index('daily_cap') + 1, page['order'].index('ramp_days'))
+
+    def test_no_ramp_reads_an_empty_ramp_and_a_cap_now_equal_to_the_daily_cap(self):
+        self.campaign('Capped without a ramp', daily_cap=30)
+        self.assertEqual(self.cap_cells('Capped without a ramp'), ('30', '-', '30'))
+
+    def test_a_ramp_without_a_daily_cap_reads_the_empty_marker_for_cap_now(self):
+        # No cap is no limit: the ramp has nothing to step up.
+        self.campaign('Ramp on no cap', ramp_days=5)
+        self.assertEqual(self.cap_cells('Ramp on no cap'), ('-', '5', '-'))
+
+    def test_a_ramped_campaign_steps_up_in_whole_24h_days_from_its_first_send(self):
+        # 30 over 5 days is 6, 12, 18, 24, 30. Every send is at least two
+        # minutes off a 24h boundary, so the examples cannot flake on the clock.
+        for name, first_send, expected in (
+            ('Ramp, first send just now', '1 minute', '6'),
+            ('Ramp, first send 23h58m ago', '23 hours 58 minutes', '6'),
+            ('Ramp, first send 24h02m ago', '24 hours 2 minutes', '12'),
+            ('Ramp, first send 49h ago', '49 hours', '18'),
+            ('Ramp, first send 100h ago', '100 hours', '30'),
+            # Past the ramp: `least(ramp_day, ramp_days)` holds it at the cap
+            # (day 7 unclamped would read 42).
+            ('Ramp, first send 150h ago', '150 hours', '30'),
+        ):
+            with self.subTest(first_send=first_send):
+                campaign_id = self.campaign(name, daily_cap=30, ramp_days=5)
+                self.draft(campaign_id, 'sent', first_send)
+                self.assertEqual(self.cap_cells(name), ('30', '5', expected))
+
+    def test_the_clock_runs_from_the_first_send_not_the_latest_and_not_the_campaign(self):
+        # first send 49h ago (day 3 -> 18), latest 1h ago (day 1 -> 6 if the
+        # newest were read). The campaign itself is created now, so a clock on
+        # `created_at` would read day 1 too.
+        campaign_id = self.campaign('Two sends', daily_cap=30, ramp_days=5)
+        self.draft(campaign_id, 'sent', '49 hours')
+        self.draft(campaign_id, 'sent', '1 hour')
+        self.assertEqual(self.cap_cells('Two sends'), ('30', '5', '18'))
+
+    def test_a_campaign_that_never_sent_is_on_day_one(self):
+        name = 'Ramp, nothing sent'
+        campaign_id = self.campaign(name, daily_cap=30, ramp_days=5)
+        self.draft(campaign_id, 'waiting')
+        self.assertEqual(self.cap_cells(name), ('30', '5', '6'))
+
+    def test_only_sent_drafts_start_the_ramp_clock(self):
+        # Old stamps on drafts that are not `sent` (the schema ties neither to
+        # the other) must not start the clock: the only send is 1 hour old.
+        campaign_id = self.campaign('Stamps without sends', daily_cap=30, ramp_days=5)
+        self.draft(campaign_id, 'sent', '1 hour')
+        self.draft(campaign_id, 'skipped', '100 hours')
+        self.draft(campaign_id, 'approved', '100 hours')
+        self.draft(campaign_id, 'waiting', '100 hours')
+        self.assertEqual(self.cap_cells('Stamps without sends'), ('30', '5', '6'))
+
+    def test_a_daily_cap_of_zero_with_a_ramp_is_a_measured_zero(self):
+        campaign_id = self.campaign('Zero cap, ramped', daily_cap=0, ramp_days=5)
+        self.draft(campaign_id, 'sent', '49 hours')
+        self.assertEqual(self.cap_cells('Zero cap, ramped'), ('0', '5', '0'))
+
+    def test_the_ramp_day_is_counted_on_the_databases_clock(self):
+        # Read off the SQL, like the 24h window: the elapsed time must be cut
+        # by the statement's own clock, never a timestamp Django computed.
+        page = self.probe(PAGE_STATEMENTS)
+        # The count statement carries the annotation too; the page's own is the
+        # one that also selects the other figures.
+        ramp = [
+            s for s in page['statements'] if 'since_first_send' in s and 'sent_24h_total' in s
+        ]
+        self.assertEqual(len(ramp), 1, f'one statement must compute it: {page["statements"]}')
+        self.assertIn('STATEMENT_TIMESTAMP()', ramp[0].upper())
+        self.assertNotIn('+00:00', ramp[0])
+
     def _remove_campaigns(self, campaign_ids):
         database.sql('delete from drafts where campaign_id = any(%s)', (campaign_ids,))
         database.sql('delete from campaigns where id = any(%s)', (campaign_ids,))
+
+
+class CampaignCapRuleTest(unittest.TestCase):
+    """`social.campaign_cap.cap_now`, the one statement of the rule, with no database."""
+
+    def rule(self):
+        from datetime import timedelta
+        from social import campaign_cap
+
+        return campaign_cap, timedelta
+
+    def test_thirty_over_five_days_is_six_twelve_eighteen_twenty_four_thirty(self):
+        cap, delta = self.rule()
+        self.assertEqual(
+            [cap.cap_now(30, 5, delta(days=d, hours=1)) for d in range(5)],
+            [6, 12, 18, 24, 30],
+        )
+        self.assertEqual(cap.cap_now(30, 5, delta(days=40)), 30, 'least() holds it at the cap')
+
+    def test_a_day_boundary_is_exact_and_integer(self):
+        cap, delta = self.rule()
+        self.assertEqual(cap.cap_now(30, 5, delta(hours=24) - delta(microseconds=1)), 6)
+        self.assertEqual(cap.cap_now(30, 5, delta(hours=24)), 12)
+
+    def test_it_rounds_up_like_the_hand_out(self):
+        cap, delta = self.rule()
+        # ceil(10 * 1 / 3) = 4, ceil(10 * 2 / 3) = 7, ceil(10 * 3 / 3) = 10
+        self.assertEqual(
+            [cap.cap_now(10, 3, delta(days=d, hours=1)) for d in range(3)], [4, 7, 10]
+        )
+
+    def test_no_first_send_and_a_first_send_in_the_future_are_day_one(self):
+        cap, delta = self.rule()
+        self.assertEqual(cap.cap_now(30, 5, None), 6)
+        self.assertEqual(cap.cap_now(30, 5, -delta(hours=3)), 6)
+
+    def test_null_limits_and_zero(self):
+        cap, delta = self.rule()
+        self.assertIsNone(cap.cap_now(None, 5, delta(days=1)))
+        self.assertIsNone(cap.cap_now(None, None, None))
+        self.assertEqual(cap.cap_now(30, None, None), 30)
+        self.assertEqual(cap.cap_now(0, 5, None), 0)
+        self.assertEqual(cap.cap_now(0, None, None), 0)
 
 
 class CampaignSkippedFigureTest(CampaignChangelistTestCase):
