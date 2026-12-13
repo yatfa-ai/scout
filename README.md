@@ -449,6 +449,16 @@ unparseable value is exit 2. It is a storage readout only: nothing reads it to a
 part of the add-on contract. `--limit` defaults to 50 (at most 500). The columns are in `soc export` and `bin/import.mjs` restores them; neither command is part
 of the add-on contract.
 
+`soc needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]` is read-only and prints a JSON array,
+one row per person who needs a reply (`id`, `name`, `network`, `status`, then `last_in_ts`, `last_in_id`,
+`campaign_id` and `text` of their latest message), oldest waiting first. A person needs a reply when their
+latest interaction is inbound and no `waiting` or `approved` draft is addressed to them (a `draft`-status row
+does not count). It is the same list as the Django admin's "needs a reply" filter on People, and
+`--campaign` keeps only people contacted in that campaign, the figure the Campaigns pane's "needs a reply"
+column counts. "Latest" is a text sort on `ts`, so an approximate `~` stamp sorts last. `--limit` defaults to
+50 (at most 500; exit 2 otherwise), an unknown campaign is exit 3. Storage readout only; not part of the
+add-on contract.
+
 ## Person dossier
 
 ```sh

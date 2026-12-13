@@ -543,6 +543,24 @@ filter on `soc people` yet and `soc dossier` carries no person `addon`. The name
 with the people. `soc contact` does not take `--addon` yet; it is the next slice. This is storage only:
 `soc post` and `soc person` are not among the eight commands, so `contract_version` is untouched.
 
+## Finding replies to answer
+
+`soc needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]` is the read for the replies still
+waiting on a human: a JSON array, one row per person whose latest interaction is inbound and to whom no
+open draft (`waiting` or `approved`; a `draft`-status row does not count) is addressed. A row carries
+`id`, `name`, `network`, `status`, then `last_in_ts`, `last_in_id`, `campaign_id` (that message's own
+campaign, `null` if it names none) and `text` of the person's latest message, oldest waiting first. An
+add-on that writes answers reads this list, files its reply as a draft (`soc add ... --person <id>`), and
+the person drops off the list the moment that draft is `waiting`. `--campaign` keeps only people
+contacted in that campaign (a sent draft of it, or an outbound interaction naming it); an unknown
+campaign is exit 3. `--limit` defaults to 50, at most 500 (anything else is exit 2).
+
+It is the same list as the Django admin's "needs a reply" filter, and the same definition is written
+twice on purpose (two runtimes): the SQL is tied to `_awaiting_reply_people` and `_contacted_in` in
+`web-django/social/admin.py` by a comment and by mirrored tests. It is a storage readout, not one of
+the eight commands, so `contract_version` is untouched. Known limit: "latest" is a text sort on `ts`
+(then `id`), so an approximate `~` stamp sorts last; only people that exist in `people` appear.
+
 ## Exit codes and streams
 
 | Code | Meaning | stdout | stderr |
