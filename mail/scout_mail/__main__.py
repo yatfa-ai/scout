@@ -5,7 +5,8 @@ is a dry run too unless `--send` is given (slices 1 to 7); `--append-sent` files
 real send by IMAP APPEND (slice 11). `sync` reads the mailbox read-only and prints a report (slice 8);
 `sync --suppress-out PATH` appends the newly bounced addresses to the file `send --suppress-file` reads
 (slice 12). `sync --cursor-file PATH` keeps the UID cursor (uidvalidity and after_uid) in a small JSON
-file between unattended runs (slice 13). Those are the only files `sync` writes. `send --quota N` keeps a
+file between unattended runs (slice 13), and `sync --replies-out PATH` writes the matched replies as
+`soc inbound --file` lines (slice 20). Those are the only files `sync` writes. `send --quota N` keeps a
 send quota across passes, counted from the `sent_at` of the `--sent-out` records (slice 14), and
 `send --gap-across-passes` waits out `--min-gap-seconds` since the newest of them (slice 15).
 """
@@ -25,6 +26,7 @@ from .quota import (
     sent_in_window, undated,
 )
 from .render import render
+from .replies import merge_lines, reply_lines, skipped_summary
 from .sendpass import run_send_pass
 from .sent import _same_mailbox, append_sent
 from .syncpass import UidValidityMismatch, parse_sent, run_sync_pass
@@ -42,7 +44,9 @@ USAGE = (
     '  unreadable exits 3 before any connection, naming it.\n'
     '  Runs a send pass over a JSON list of {"id", "approved": true, "spec"} items and prints the\n'
     '  per-item results as JSON. Without --send it is a dry run: no connection, no SMTP settings.\n'
-    '  An item may carry "thread" (default: its id). --sent-out PATH records each real send as a\n'
+    '  An item may carry "thread" (default: its id) and "ledger", an object of strings: "network" (required),\n'
+    '  "person", "draft", "url" and no other key, none empty (else the item is refused). --sent-out copies it\n'
+    '  into the record, and sync --replies-out reads it. --sent-out PATH records each real send as a\n'
     '  {"thread", "message_id", "to", "sent_at"} entry in the JSON list at PATH (created if missing, an existing\n'
     '  file must be such a list, else exit 3 and nothing is sent), rewritten after each send; feed it\n'
     '  to sync --sent. In a dry run it is accepted and nothing is written. One writer at a time.\n'
@@ -76,7 +80,7 @@ USAGE = (
     '  Exit: 0 no item failed, 1 an item failed, 2 usage, 3 refused batch, config or --sent-out file,\n'
     '  4 no item failed but a Sent copy failed (the message WAS sent; 1 wins when both happen).\n'
     '       python3 -m scout_mail sync --sent FILE|- [--after-uid N] [--uidvalidity V] [--limit N]\n'
-    '                  [--suppress-file PATH]... [--suppress-out PATH] [--cursor-file PATH]\n'
+    '                  [--suppress-file PATH]... [--suppress-out PATH] [--cursor-file PATH] [--replies-out PATH]\n'
     '  Reads the mailbox read-only (SCOUT_IMAP_* settings; no SMTP settings) and prints a JSON report:\n'
     '  each new message classified and matched to a thread of --sent (a JSON list of\n'
     '  {"thread", "message_id", "to": [...]}), the new cursor (after_uid) and the newly suppressed\n'
@@ -86,6 +90,20 @@ USAGE = (
     '  any case; existing lines kept as they are; created if missing, and only when there is something to\n'
     '  add). PATH may be the --suppress-file; it must be a UTF-8 file in a writable directory, else exit 3\n'
     '  before any connection. One writer at a time.\n'
+    '  --replies-out PATH writes the matched replies in the shape `soc inbound --file` reads (JSONL, one\n'
+    '  object per line: network, text, ts, kind "reply", person, draft, url, id). A message is written when it\n'
+    '  is a reply (not an auto_reply, bounce or unrelated message), matched to exactly one thread, has a\n'
+    '  Message-ID and non-empty text, and the LAST --sent record of that thread carrying a "ledger" (an object\n'
+    '  of strings: "network" required, "person", "draft", "url" optional; an item of send may carry it and\n'
+    '  --sent-out copies it) supplies network, person, draft and url. ts is the Date header in UTC\n'
+    '  (YYYY-MM-DD HH:MM; left out when absent); id is "mail-" and the first 16 hex digits of the sha256 of the\n'
+    '  Message-ID, so a message met twice is one row. Lines whose id PATH already holds are not added; the\n'
+    '  file is replaced atomically, and only when there is something new. Mail never picks the network: the\n'
+    '  ledger value is passed on and soc inbound is the judge. The text is stored as received, quoted\n'
+    '  original included. Messages left out are counted on one stderr line. PATH must be a UTF-8 file in a\n'
+    '  writable directory (else exit 3 before any connection), and must differ from --sent, --suppress-file,\n'
+    '  --suppress-out and --cursor-file (else exit 2). The printed report is the same with or without it.\n'
+    '  Then: soc inbound --file PATH. One writer at a time.\n'
     '  --cursor-file PATH keeps the UID cursor between runs: one JSON object {"uidvalidity": N,\n'
     '  "after_uid": N} (non-negative integers). A missing file is a first pass (from UID 0, no UIDVALIDITY\n'
     '  check). After a successful pass, and after --suppress-out has been recorded, the new pair is written\n'
@@ -93,11 +111,11 @@ USAGE = (
     '  (exit 2). An existing file that is not exactly that object, or a directory that is missing or not\n'
     '  writable, exits 3 before any connection. If the server reports another UIDVALIDITY the pass exits 3,\n'
     '  the file is untouched, and deleting it restarts from UID 0 (never automatic). One writer at a time.\n'
-    '  Exit: 0 ok, 1 fetch failed, 2 usage, 3 refused (bad --sent, suppress file, --suppress-out or\n'
-    '  --cursor-file file, UIDVALIDITY changed, missing IMAP settings), 4 the report was printed but\n'
-    '  --suppress-out could not be written (stderr names the addresses not recorded; add them to the file\n'
-    '  yourself; the cursor is NOT advanced) or --cursor-file could not be written (stderr names the pair\n'
-    '  to store yourself).\n'
+    '  Exit: 0 ok, 1 fetch failed, 2 usage, 3 refused (bad --sent, suppress file, --suppress-out,\n'
+    '  --replies-out or --cursor-file file, UIDVALIDITY changed, missing IMAP settings), 4 the report was\n'
+    '  printed but --suppress-out or --replies-out could not be written (stderr names the addresses not\n'
+    '  recorded, or the reply ids; the cursor is NOT advanced, so a rerun finds the messages again) or\n'
+    '  --cursor-file could not be written (stderr names the pair to store yourself).\n'
 )
 
 
@@ -196,7 +214,7 @@ def _read_suppress_files(paths):
 def _parse_sync_args(args):
     """Return (options, None) or (None, error text)."""
     options = {'sent': None, 'after_uid': 0, 'uidvalidity': None, 'limit': 100, 'suppress_files': [], 'suppress_out': None,
-               'cursor_file': None}
+               'cursor_file': None, 'replies_out': None}
     given = set()
     names = {
         '--sent': 'sent',
@@ -206,6 +224,7 @@ def _parse_sync_args(args):
         '--suppress-file': 'suppress_files',
         '--suppress-out': 'suppress_out',
         '--cursor-file': 'cursor_file',
+        '--replies-out': 'replies_out',
     }
     position = 0
     while position < len(args):
@@ -224,7 +243,7 @@ def _parse_sync_args(args):
             return None, '--cursor-file needs a path'
         if key == 'suppress_files':
             options[key].append(value)
-        elif key in ('sent', 'suppress_out', 'cursor_file'):
+        elif key in ('sent', 'suppress_out', 'cursor_file', 'replies_out'):
             options[key] = value
         else:
             try:
@@ -239,6 +258,13 @@ def _parse_sync_args(args):
         return None, '--sent is required'
     if options['cursor_file'] is not None and given & {'after_uid', 'uidvalidity'}:
         return None, '--cursor-file cannot be combined with --after-uid or --uidvalidity'
+    if 'replies_out' in given:
+        if not options['replies_out']:
+            return None, '--replies-out needs a path'
+        others = [options['sent'], options['suppress_out'], options['cursor_file']] + options['suppress_files']
+        target = os.path.realpath(options['replies_out'])
+        if any(other and other != '-' and os.path.realpath(other) == target for other in others):
+            return None, '--replies-out must differ from --sent, --suppress-file, --suppress-out and --cursor-file'
     return options, None
 
 
@@ -258,6 +284,8 @@ def _sync(args, stdin, stdout, stderr):
         suppressed = _read_suppress_files(options['suppress_files'])
         if options['suppress_out']:
             _check_suppress_out(options['suppress_out'])
+        if options['replies_out']:
+            _check_suppress_out(options['replies_out'], '--replies-out')
         cursor = None
         if options['cursor_file']:
             cursor = _check_cursor_file(options['cursor_file'])
@@ -300,6 +328,22 @@ def _sync(args, stdin, stdout, stderr):
             if options['cursor_file']:
                 stderr.write('scout_mail sync: the cursor in %s was NOT advanced\n' % options['cursor_file'])
             return 4
+    if options['replies_out']:
+        lines, skipped = reply_lines(report, sent)
+        note = skipped_summary(skipped)
+        if note:
+            stderr.write('scout_mail sync: messages not written to %s: %s\n' % (options['replies_out'], note))
+        try:
+            _record_replies(options['replies_out'], lines)
+        except (OSError, ValueError) as error:
+            stderr.write(
+                'scout_mail sync: the report above was produced but %s was NOT updated (%s); '
+                'not recorded: %s\n'
+                % (options['replies_out'], error, ', '.join(line['id'] for line in lines))
+            )
+            if options['cursor_file']:
+                stderr.write('scout_mail sync: the cursor in %s was NOT advanced\n' % options['cursor_file'])
+            return 4
     if options['cursor_file']:
         pair = {'uidvalidity': report['uidvalidity'], 'after_uid': report['after_uid']}
         if cursor != pair:
@@ -337,16 +381,16 @@ def _check_cursor_file(path):
     return data
 
 
-def _check_suppress_out(path):
-    """Refuse (OSError or ValueError) a --suppress-out PATH that cannot be read and replaced.
+def _check_suppress_out(path, flag='--suppress-out'):
+    """Refuse (OSError or ValueError) a --suppress-out (or `flag`) PATH that cannot be read and replaced.
 
     Nothing is created: an existing file is read as UTF-8, and the directory must be writable.
     """
     directory = os.path.dirname(os.path.abspath(path))
     if not os.path.isdir(directory):
-        raise ValueError('--suppress-out directory %s does not exist' % directory)
+        raise ValueError('%s directory %s does not exist' % (flag, directory))
     if not os.access(directory, os.W_OK | os.X_OK):
-        raise ValueError('--suppress-out directory %s is not writable' % directory)
+        raise ValueError('%s directory %s is not writable' % (flag, directory))
     if os.path.exists(path):
         with open(path, encoding='utf-8') as handle:
             handle.read()
@@ -368,6 +412,20 @@ def _record_suppressed(path, addresses):
     if text and not text.endswith('\n'):
         text += '\n'
     _write_text_atomically(path, text + ''.join('%s\n' % address for address in new))
+
+
+def _record_replies(path, lines):
+    """Append the reply `lines` whose id `path` does not hold yet and replace it atomically.
+
+    The existing text is kept as it is. Nothing is written (a missing file is not created) when no line is new.
+    """
+    text = ''
+    if os.path.exists(path):
+        with open(path, encoding='utf-8', newline='') as handle:
+            text = handle.read()
+    merged, new = merge_lines(text, lines)
+    if new:
+        _write_text_atomically(path, merged, prefix='.replies-out-')
 
 
 def _write_json_atomically(path, data):
