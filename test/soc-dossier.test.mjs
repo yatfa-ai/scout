@@ -146,7 +146,7 @@ test('a person with no posts and no interactions: count 0, nulls, empty recent, 
   const d = await dossier('empty');
   assert.equal(d.person.id, 'empty');
   assert.equal(d.person.name, 'EMPTY');
-  for (const k of ['profile', 'headline', 'followers', 'segment', 'relevance', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at']) {
+  for (const k of ['profile', 'headline', 'followers', 'segment', 'relevance', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at', 'addon']) {
     assert.equal(d.person[k], null, `${k} stays null`);
   }
   assert.deepEqual(d.person.attributes, {});
@@ -160,13 +160,26 @@ test('the person object carries every people column the dossier names', T, async
   assert.equal(r.code, 0, r.output);
   await sql(`update people set profile='https://p.example/full', headline='H', followers='1.2k', segment='founder', relevance='high' where id='full'`);
   const p = (await dossier('full')).person;
-  assert.deepEqual(Object.keys(p), ['id', 'name', 'network', 'profile', 'headline', 'followers', 'segment', 'relevance', 'first_seen', 'status', 'attributes', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at']);
+  assert.deepEqual(Object.keys(p), ['id', 'name', 'network', 'profile', 'headline', 'followers', 'segment', 'relevance', 'first_seen', 'status', 'attributes', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at', 'addon']);
   assert.equal(p.headline, 'H');
   assert.equal(p.followers, '1.2k');
   assert.equal(p.job_hunting, false);
   assert.deepEqual(p.attributes, { tier: 'a' });
   assert.equal(p.researched_at, '2026-12-01T09:30:00.000Z');
   assert.match(p.first_seen, /^\d{4}-\d{2}-\d{2}$/);
+});
+
+test('person.addon is the last key: the attributing add-on name, null when unattributed', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  assert.equal((await soc(['addon', '--name', 'dossier-enricher'])).code, 0);
+  assert.equal((await soc(['person', '--id', 'attrib', '--name', 'Attrib', '--network', 'x', '--addon', 'dossier-enricher'])).code, 0);
+  assert.equal((await soc(['person', '--id', 'bare', '--name', 'Bare', '--network', 'x'])).code, 0);
+  const a = (await dossier('attrib')).person;
+  assert.equal(a.addon, 'dossier-enricher');
+  assert.equal(Object.keys(a).at(-1), 'addon', 'addon is the LAST key of person');
+  const b = (await dossier('bare')).person;
+  assert.equal(b.addon, null);
+  assert.equal(Object.keys(b).at(-1), 'addon');
 });
 
 test('undated posts sort last and are excluded from last_published_at; last_published_at is the max over every kind', T, async t => {

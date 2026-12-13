@@ -540,16 +540,20 @@ researches: the same exit codes (a trailing flag is 2, an unregistered name is 3
 paused add-on is accepted), the name stored in `people.addon`, output still `ok`. The last add-on to name
 a person re-attributes them; a run with no `--addon` (a research-flag-only refresh included) keeps the
 stored name, and a research-flag-only run that does name an add-on attributes an existing person. Every
-row of `soc people` ends with an `addon` key (the registered name, or `null`); there is no `--addon`
-filter on `soc people` yet and `soc dossier` carries no person `addon`. The name is exported and restored
-with the people.
+row of `soc people` ends with an `addon` key (the registered name, or `null`), and `soc people --addon
+<name>` keeps only the people that add-on attributed, exactly as `soc posts --addon` does (a trailing flag
+is exit 2, an unregistered name exit 3, a paused add-on is accepted, it ANDs with `--network`/`--status`
+and the other filters before `--limit`, and unattributed people never match). The `person` object of `soc
+dossier` ends with the same `addon` key. The name is exported and restored with the people.
 
 `soc contact --addon <name>` works the same way for the contact points an importer files: a trailing
 flag is exit 2, an unregistered name is exit 3 with nothing written (an existing address included), a
 paused add-on is accepted, the name is stored in `contact_points.addon`, and the output is still
 `{id, inserted}`. The last add-on to name a contact point re-attributes it; a run with no `--addon` keeps
-the stored name. Every row of `soc contacts` ends with an `addon` key (the registered name, or `null`);
-there is no `--addon` filter on `soc contacts` or `soc bounced` yet. The name is exported and restored
+the stored name. Every row of `soc contacts` ends with an `addon` key (the registered name, or `null`),
+and `soc contacts --addon <name>` keeps only that add-on's contact points on the same terms as `soc
+people --addon` (ANDed with `--person`/`--channel`/`--status`/`--address` before `--limit`); there is no
+`--addon` filter on `soc bounced` yet. The name is exported and restored
 with the contact points. This is storage only: `soc post`, `soc person` and `soc contact` are not among
 the eight commands, so `contract_version` is untouched.
 

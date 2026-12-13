@@ -1440,7 +1440,7 @@ const commands = {
     out('ok');
   },
 
-  // soc people [--network <n>] [--status <s>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]
+  // soc people [--network <n>] [--status <s>] [--addon <name>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]
   //
   // Read-only: a JSON array of people with their research columns, least recently researched first:
   // researched_at ascending, never-researched (NULL) rows FIRST, id as the tiebreak. --unresearched
@@ -1456,19 +1456,27 @@ const commands = {
   // not part of the add-on contract.
   //
   // The LAST key of every row is `addon`: the add-on `soc person --addon` attributed the person to, or
-  // null (no --addon, or stored before attribution). There is no --addon filter yet.
+  // null (no --addon, or stored before attribution). `--addon <name>` keeps only the people that add-on
+  // attributed, on the terms of `soc posts --addon`: a value is required (a trailing flag is exit 2),
+  // an unregistered name is exit 3, a paused add-on is accepted, it ANDs with the other filters before
+  // --limit, and a person with a NULL addon never matches.
   async people() {
     const network = optionalValue('network', '<network>');
     const status = optionalValue('status', '<status>');
     const unresearched = rest.includes('--unresearched');
     const before = isoFlag('researched-before');
     const publishedSince = isoFlag('published-since');
+    const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
     if (unresearched && before !== null) usage('--unresearched and --researched-before cannot be combined: --unresearched is researched_at IS NULL, --researched-before excludes those rows');
     let limit = 50;
     if (rest.includes('--limit')) {
       const v = need(flag('limit'), '--limit <n>');
       if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 500) usage(`--limit "${v}": expected a whole number from 1 to 500`);
       limit = Number(v);
+    }
+    if (addon !== null && !await one(`select name from addons where name = $1`, [addon])) {
+      console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
+      process.exit(3);
     }
     out(await q(
       `select p.id, p.name, p.network, p.status, p.segment, p.location, p.timezone, p.role, p.company,
@@ -1481,9 +1489,10 @@ const commands = {
           and (not $3::boolean or p.researched_at is null)
           and ($4::timestamptz is null or p.researched_at < $4::timestamptz)
           and ($6::timestamptz is null or lp.last_published_at >= $6::timestamptz)
+          and ($7::text is null or p.addon = $7)
         order by p.researched_at asc nulls first, p.id
         limit $5`,
-      [network, status, unresearched, before, limit, publishedSince]));
+      [network, status, unresearched, before, limit, publishedSince, addon]));
   },
 
   // soc needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]
@@ -1714,6 +1723,7 @@ const commands = {
   // read back from four places. STORAGE READOUT ONLY -- nothing reads it to render, approve or send,
   // and it is not in CONTRACT_FLAGS (contract_version is untouched).
   //   person        the whole people row; a NULL column stays null, nothing is derived or defaulted.
+  //                 The LAST key is `addon` (the registered add-on that attributed the person, null when none).
   //   posts         { count, last_published_at, last_collected_at, recent }. count is every stored post
   //                 of the person; last_published_at is the max over every kind (comments and reposts
   //                 count; null when none is dated). `recent` is the newest --posts (default 10, 1..100)
@@ -1750,7 +1760,7 @@ const commands = {
       await c.query('begin transaction isolation level repeatable read read only');
       const person = (await c.query(
         `select id, name, network, profile, headline, followers, segment, relevance, first_seen, status,
-                attributes, location, timezone, role, company, job_hunting, researched_at
+                attributes, location, timezone, role, company, job_hunting, researched_at, addon
            from people where id = $1`, [id])).rows[0];
       if (person) {
         const agg = (await c.query(
@@ -1884,11 +1894,14 @@ const commands = {
     }
   },
 
-  // soc contacts [--person <id>] [--channel c] [--status s] [--address a] [--limit n]
+  // soc contacts [--person <id>] [--channel c] [--status s] [--address a] [--addon <name>] [--limit n]
   // Read-only JSON array ordered by person, channel, id. --address is a case-insensitive exact
   // match. --limit defaults to 100, at most 1000; anything else is exit 2. The LAST key of every row
   // is `addon`: the add-on `soc contact --addon` attributed the contact point to, or null (no
-  // --addon, or stored before attribution). There is no --addon filter yet.
+  // --addon, or stored before attribution). `--addon <name>` keeps only that add-on's contact points,
+  // on the terms of `soc posts --addon`: a value is required (a trailing flag is exit 2), an
+  // unregistered name is exit 3, a paused add-on is accepted, it ANDs with the other filters before
+  // --limit, and a NULL addon never matches.
   async contacts() {
     const where = [];
     const params = [];
@@ -1896,6 +1909,7 @@ const commands = {
       if (rest.includes('--' + name)) { params.push(need(flag(name), `--${name} <value>`)); where.push(`${col} = $${params.length}`); }
     }
     if (rest.includes('--address')) { params.push(need(flag('address'), '--address <a>').trim()); where.push(`lower(address) = lower($${params.length})`); }
+    const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
     let limit = 100;
     if (rest.includes('--limit')) {
       const v = need(flag('limit'), '--limit <n>');
@@ -1904,6 +1918,13 @@ const commands = {
         process.exit(2);
       }
       limit = Number(v);
+    }
+    if (addon !== null) {
+      if (!await one(`select name from addons where name = $1`, [addon])) {
+        console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
+        process.exit(3);
+      }
+      params.push(addon); where.push(`addon = $${params.length}`);
     }
     params.push(limit);
     const rows = await q(
@@ -2060,14 +2081,14 @@ const commands = {
   inbound --network --text [--id --person --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [--addon <name>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. --addon <name> (optional) attributes the person to a registered add-on, as on post (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract). Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
-  people [--network <n>] [--status <s>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)
+  people [--network <n>] [--status <s>] [--addon <name>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --addon keeps only the people that add-on attributed (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed people never match); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)
   needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   progress [--campaign <id|name>]   read-only JSON array, one row per campaign in id order (--campaign keeps one; an unknown campaign is exit 3, any other flag exit 2): id, name, status, drafts, waiting, approved, sent, skipped, sent_24h, last_sent_at, contacted, replied, needs_reply -- lifetime counts of its drafts by status, sent_24h on the database clock, and the people figures of the Django admin's Campaigns pane (contacted: a sent draft of it or an out interaction naming it; replied: contacted people with an inbound message naming it or naming none; needs_reply: contacted people whose latest interaction is inbound and who have no waiting or approved draft, as soc needs-reply --campaign lists them); a campaign with nothing prints zeros and a null last_sent_at; storage readout only, not part of the add-on contract
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--addon <name>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at, addon (the registered add-on that filed the post, null when none); --since is inclusive and drops undated rows; --addon keeps only the posts that add-on attributed (an unregistered name is exit 3); --limit defaults to 50, max 500 (exit 2 otherwise)
-  dossier <person-id> [--posts <n>]   read-only, writes nothing: one JSON object with everything stored about a person (storage readout only: nothing reads it to approve or send; not part of the add-on contract): person (the whole people row, nulls stay null), posts {count, last_published_at (over every kind, comments and reposts included), last_collected_at, recent (the newest --posts, default 10, 1..100, in the posts order, each with the posts keys (addon included, null when none) plus touches: our interactions whose post_url equals the post's url exactly, as {id, ts, direction, kind, draft_id} ordered by ts text then id)}, interactions {out_count, in_count, last_out_ts (max by text)}; an unknown person is exit 3, a missing or extra id or a bad --posts is exit 2
+  dossier <person-id> [--posts <n>]   read-only, writes nothing: one JSON object with everything stored about a person (storage readout only: nothing reads it to approve or send; not part of the add-on contract): person (the whole people row, nulls stay null; addon, the add-on that attributed the person, is the last key), posts {count, last_published_at (over every kind, comments and reposts included), last_collected_at, recent (the newest --posts, default 10, 1..100, in the posts order, each with the posts keys (addon included, null when none) plus touches: our interactions whose post_url equals the post's url exactly, as {id, ts, direction, kind, draft_id} ordered by ts text then id)}, interactions {out_count, in_count, last_out_ts (max by text)}; an unknown person is exit 3, a missing or extra id or a bad --posts is exit 2
   contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>] [--addon <name>]   store where a person can be reached (storage only: nothing reads it to approve or send); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; --addon <name> (optional) attributes the contact point to a registered add-on, as on person (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract); the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or a bad status is exit 2
-  contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id: id, person, channel, address, label, status, status_reason, created_at, addon (the add-on that attributed the contact point, null when none; always the last key) (--address: case-insensitive exact match; --limit 1..1000, default 100; no --addon filter)
+  contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--addon <name>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id: id, person, channel, address, label, status, status_reason, created_at, addon (the add-on that attributed the contact point, null when none; always the last key) (--address: case-insensitive exact match; --addon keeps only that add-on's contact points (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed rows never match); --limit 1..1000, default 100)
   suppressed [--channel <c>]   read-only plain text, not JSON: the bounced and opted_out contact addresses of a channel (default email), lowercase, sorted, one per line, nothing when there are none -- the file for \`scout_mail send --suppress-file\`; an address that file's reader would misread (whitespace, a control character, a leading #) is exit 3 naming the contact point ids, with nothing printed; a bad --channel is exit 2
   bounced --file <path|-> [--channel <c>] [--reason <text>]   the way back from \`scout_mail sync --suppress-out\`: read that file (one address per line, blank and # lines skipped, lowercased) and set every matching \`active\` contact point of the channel (default email) to bounced with the reason (default "permanent bounce recorded by scout_mail sync"); a bounced one is left as it is, an opted_out one is never overwritten, an address with no contact point is listed and nothing is created; prints JSON {channel, count, updated, already, opted_out, unknown}, exit 0 whenever the file was readable, one transaction, a re-run answers updated 0; a missing --file, a bad --channel, an unreadable file or an address with whitespace or a control character is exit 2 before any query
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);

@@ -256,7 +256,7 @@ Contact points (`soc contact`, `soc contacts`) are storage only: one address bel
 nothing reads them to approve or send. An importer names itself with `soc contact --addon <name>` (a
 registered name, else exit 3 with nothing written; a trailing `--addon` is exit 2; a paused add-on is
 still accepted); the last add-on to name a contact point re-attributes it, a run with no `--addon` keeps
-the stored name, and every row of `soc contacts` ends with an `addon` key (the name, or `null`). The one read is `soc suppressed [--channel <c>]` (default `email`),
+the stored name, and every row of `soc contacts` ends with an `addon` key (the name, or `null`); `soc contacts --addon <name>` keeps only that add-on's contact points (same refusals as `soc posts --addon`, ANDed with the other filters before `--limit`). The one read is `soc suppressed [--channel <c>]` (default `email`),
 for suppression only: it prints the `bounced` and `opted_out` addresses, lowercase, sorted, one per line,
 the file `scout_mail send --suppress-file` reads (see `mail/README.md`); `soc approved` and the queue are
 unchanged.
@@ -449,7 +449,7 @@ defines it), and `null` when the person has no dated post. `--published-since <I
 whose `last_published_at` is at or after the bound (inclusive, like `soc posts --since`; people with no dated
 post never match) and combines by AND with the other filters, `--limit` applying after it; a missing or
 unparseable value is exit 2. It is a storage readout only: nothing reads it to approve or send, and it is not
-part of the add-on contract. `--limit` defaults to 50 (at most 500). The columns are in `soc export` and `bin/import.mjs` restores them; neither command is part
+part of the add-on contract. `--addon <name>` keeps only the people that add-on attributed (as `soc posts --addon`: a trailing flag is exit 2, an unregistered name exit 3, a paused add-on is accepted; ANDed with the other filters, `--limit` applying after it; unattributed people never match). `--limit` defaults to 50 (at most 500). The columns are in `soc export` and `bin/import.mjs` restores them; neither command is part
 of the add-on contract.
 
 `soc progress [--campaign <id|name>]` is read-only and prints a JSON array, one row per campaign in id order (`id`, `name`, `status`, `drafts`, `waiting`, `approved`, `sent`, `skipped`, `sent_24h`, `last_sent_at`, `contacted`, `replied`, `needs_reply`): the lifetime figures of the Django admin's Campaigns pane, copied from its definitions; an unknown campaign is exit 3, any other flag exit 2. Storage readout only; not part of the add-on contract.
@@ -477,7 +477,7 @@ object:
 
 - `person`: the whole `people` row (`id`, `name`, `network`, `profile`, `headline`, `followers`, `segment`,
   `relevance`, `first_seen`, `status`, `attributes`, `location`, `timezone`, `role`, `company`,
-  `job_hunting`, `researched_at`). A NULL stays `null`; nothing is derived or defaulted.
+  `job_hunting`, `researched_at`, then `addon`: the add-on that attributed the person, or `null`). A NULL stays `null`; nothing is derived or defaulted.
 - `posts`: `count` (every stored post of the person), `last_published_at` (the latest `published_at` over
   every kind, comments and reposts included; `null` when no post is dated), `last_collected_at`, and
   `recent`: the newest `--posts` posts (default 10, 1 to 100, otherwise exit 2) in the `soc posts` order,
