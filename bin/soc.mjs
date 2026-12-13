@@ -1539,6 +1539,70 @@ const commands = {
       [network, campaign === null ? null : campaign.id, limit]));
   },
 
+  // soc progress [--campaign <id|name>]
+  //
+  // Read-only: one JSON array, one row per campaign in id order (--campaign keeps one), the
+  // lifetime figures the console had no way to show (`soc campaigns` prints the limits, `soc pace
+  // --campaign` the rolling 24h ones). Keys, in order: id, name, status, drafts, waiting, approved,
+  // sent, skipped, sent_24h, last_sent_at, contacted, replied, needs_reply. Counts are ints; a
+  // campaign with nothing prints real zeros and `last_sent_at: null`, never an omitted row.
+  //
+  // THE DEFINITIONS ARE COPIED FROM THE DJANGO ADMIN, deliberately (two runtimes):
+  // web-django/social/admin.py `CampaignsAdmin.get_queryset` (drafts_total, waiting_total,
+  // sent_total, skipped_total, sent_24h_total, last_sent_at: counts of `drafts` by status, the 24h
+  // window on the DATABASE clock as in CAMPAIGN_PACE_SQL), `_contacted_in` (a SENT draft of the
+  // campaign addressed to the person, or an `out` interaction naming it: counted once per person),
+  // `_replied_in` (among the contacted, an `in` interaction naming the campaign OR naming none),
+  // and `_awaiting_reply_people` (the latest interaction by `ts desc, id desc` is `in` and no
+  // waiting/approved draft is addressed to the person; a `draft`-status row does not hide them).
+  // `approved` is beyond the admin's columns. needs_reply is attributed by PERSON, like the
+  // admin's: the sum over campaigns is not a count of people (one person can be in several), and
+  // `soc needs-reply --campaign <c>` lists exactly the people counted here. test/soc-progress.test.mjs
+  // mirrors web-django/tests/test_admin_campaigns.py; change the two together.
+  // An unknown --campaign is exit 3 (campaignByRef); any other flag or token is exit 2. Storage
+  // readout only: not in CONTRACT_FLAGS, contract_version is untouched.
+  async progress() {
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--campaign') { i += 1; continue; }
+      usage(`unknown argument ${rest[i]} for progress; accepted: --campaign <id|name>`);
+    }
+    const ref = optionalValue('campaign', '<id|name>');
+    const campaign = ref === null ? null : await campaignByRef(ref);
+    out(await q(
+      `select c.id, c.name, c.status,
+              dr.drafts, dr.waiting, dr.approved, dr.sent, dr.skipped, dr.sent_24h, dr.last_sent_at,
+              pp.contacted, pp.replied, pp.needs_reply
+         from campaigns c
+         left join lateral (
+              select count(*)::int as drafts,
+                     (count(*) filter (where d.status = 'waiting'))::int as waiting,
+                     (count(*) filter (where d.status = 'approved'))::int as approved,
+                     (count(*) filter (where d.status = 'sent'))::int as sent,
+                     (count(*) filter (where d.status = 'skipped'))::int as skipped,
+                     (count(*) filter (where d.status = 'sent' and d.sent_at > now() - interval '24 hours'))::int as sent_24h,
+                     max(d.sent_at) filter (where d.status = 'sent') as last_sent_at
+                from drafts d where d.campaign_id = c.id) dr on true
+         left join lateral (
+              select count(*)::int as contacted,
+                     (count(*) filter (where exists (select 1 from interactions r
+                                                      where r.person = p.id and r.direction = 'in'
+                                                        and (r.campaign_id = c.id or r.campaign_id is null))))::int as replied,
+                     (count(*) filter (where exists (select 1 from (select l.direction from interactions l
+                                                                     where l.person = p.id
+                                                                     order by l.ts desc, l.id desc limit 1) li
+                                                      where li.direction = 'in')
+                                         and not exists (select 1 from drafts o
+                                                          where o.target_person = p.id and o.status in ('waiting', 'approved'))))::int as needs_reply
+                from people p
+               where exists (select 1 from drafts s
+                              where s.target_person = p.id and s.campaign_id = c.id and s.status = 'sent')
+                  or exists (select 1 from interactions o2
+                              where o2.person = p.id and o2.direction = 'out' and o2.campaign_id = c.id)) pp on true
+        where ($1::bigint is null or c.id = $1::bigint)
+        order by c.id`,
+      [campaign === null ? null : campaign.id]));
+  },
+
   // soc post --person <id> --url <u> --kind post|comment|repost [--text <t> | --text-file <path>] [--published-at <ISO 8601>] [--reactions <n>] [--comments <n>] [--parent-url <u>] [--addon <name>]
   //
   // Store one thing a person published (`posts`, schema.sql): STORAGE ONLY, nothing reads it to
@@ -1998,6 +2062,7 @@ const commands = {
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [--addon <name>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. --addon <name> (optional) attributes the person to a registered add-on, as on post (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract). Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
   people [--network <n>] [--status <s>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)
   needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
+  progress [--campaign <id|name>]   read-only JSON array, one row per campaign in id order (--campaign keeps one; an unknown campaign is exit 3, any other flag exit 2): id, name, status, drafts, waiting, approved, sent, skipped, sent_24h, last_sent_at, contacted, replied, needs_reply -- lifetime counts of its drafts by status, sent_24h on the database clock, and the people figures of the Django admin's Campaigns pane (contacted: a sent draft of it or an out interaction naming it; replied: contacted people with an inbound message naming it or naming none; needs_reply: contacted people whose latest interaction is inbound and who have no waiting or approved draft, as soc needs-reply --campaign lists them); a campaign with nothing prints zeros and a null last_sent_at; storage readout only, not part of the add-on contract
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--addon <name>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at, addon (the registered add-on that filed the post, null when none); --since is inclusive and drops undated rows; --addon keeps only the posts that add-on attributed (an unregistered name is exit 3); --limit defaults to 50, max 500 (exit 2 otherwise)
   dossier <person-id> [--posts <n>]   read-only, writes nothing: one JSON object with everything stored about a person (storage readout only: nothing reads it to approve or send; not part of the add-on contract): person (the whole people row, nulls stay null), posts {count, last_published_at (over every kind, comments and reposts included), last_collected_at, recent (the newest --posts, default 10, 1..100, in the posts order, each with the posts keys (addon included, null when none) plus touches: our interactions whose post_url equals the post's url exactly, as {id, ts, direction, kind, draft_id} ordered by ts text then id)}, interactions {out_count, in_count, last_out_ts (max by text)}; an unknown person is exit 3, a missing or extra id or a bad --posts is exit 2
