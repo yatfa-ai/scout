@@ -333,7 +333,7 @@ test('soc people lists never-researched first, then oldest researched_at, id as 
   await sql(`update people set status = 'replied' where id = 'p-old'`);
   assert.deepEqual(await ids([]), ['p-a', 'p-b', 'p-old', 'p-mid', 'p-new']);
   const row = JSON.parse((await soc(['people'])).stdout)[2];
-  assert.deepEqual(Object.keys(row), ['id', 'name', 'network', 'status', 'segment', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at', 'last_published_at']);
+  assert.deepEqual(Object.keys(row), ['id', 'name', 'network', 'status', 'segment', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at', 'last_published_at', 'addon']);
   assert.equal(row.last_published_at, null, 'no posts: null');
   assert.equal(row.researched_at, '2026-01-01T00:00:00.000Z');
 });
@@ -390,7 +390,10 @@ test('soc people last_published_at is the max over every kind, null without a da
     'lp-f': '2026-12-03T00:00:00.000Z',
     'lp-g': null, // no posts
   });
-  for (const x of all) assert.equal(Object.keys(x).at(-1), 'last_published_at', 'the LAST key');
+  for (const x of all) {
+    assert.equal(Object.keys(x).at(-1), 'addon', 'the LAST key');
+    assert.equal(Object.keys(x).at(-2), 'last_published_at', 'last_published_at stays just before it');
+  }
 
   const since = (...extra) => ids(['--network', 'reddit', ...extra]);
   assert.deepEqual(await since('--published-since', '2026-12-01T00:00:00Z'), ['lp-f', 'lp-b', 'lp-d', 'lp-a'], 'inclusive at the bound; undated-only and no-post people never match');

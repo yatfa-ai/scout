@@ -1361,7 +1361,7 @@ const commands = {
     out({ id });
   },
 
-  // soc person --id x --name ... --network ... [--status s] [--relevance r] [--attr key=value]... [--attrs '{"key":"value"}'] [--unset key]...
+  // soc person --id x --name ... --network ... [--status s] [--relevance r] [--attr key=value]... [--attrs '{"key":"value"}'] [--unset key]... [--addon <name>]
   // upsert: for an existing person only --status (always; without it the status resets to "watching") and --relevance (only if given); --name and the other fields are left unchanged
   //
   // PER-TARGET ATTRIBUTES (`people.attributes`, schema.sql): storage only -- nothing approves or
@@ -1389,6 +1389,14 @@ const commands = {
   //     --researched-at alone is allowed ("looked, found nothing") and stamps only that column.
   //   * An empty value, a trailing valueless flag, an unknown or offset --timezone, a bad
   //     --job-hunting and an unparseable --researched-at are exit 2, decided before the first query.
+  //
+  // ADD-ON ATTRIBUTION (`people.addon`, schema.sql): `--addon <name>` names the registered add-on (an
+  // importer or enricher) that wrote the row, as `soc post --addon` does. A trailing --addon is exit 2,
+  // an unregistered name is exit 3 before any write, and a paused add-on is still accepted (the
+  // registry's stop sits on the hand-out alone). On an existing person the conflict arm is
+  // coalesce(excluded.addon, people.addon): the last-named add-on re-attributes, a run with no --addon
+  // keeps the stored name -- including a research-flag-only run, which attributes an existing person.
+  // Output stays `ok`. `soc person` is not in CONTRACT_FLAGS: contract_version is untouched.
   async person() {
     const { set, unset } = attributeFlags();
     const location = optionalValue('location', '<text>');
@@ -1401,11 +1409,19 @@ const commands = {
     const researchGiven = valuesGiven || researchedAt !== null;
     const attrsGiven = Object.keys(set).length > 0 || unset.length > 0 || researchGiven;
     const statusGiven = rest.includes('--status');
+    const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
+    const id = need(flag('id'), '--id');
+    const name = need(flag('name'), '--name');
+    const network = need(flag('network'), '--network');
+    if (addon !== null && !await one(`select name from addons where name = $1`, [addon])) {
+      console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
+      process.exit(3);
+    }
     await q(`insert into people (id, name, network, profile, headline, followers, segment, relevance, first_seen, status, attributes,
-                                 location, timezone, role, company, job_hunting, researched_at)
+                                 location, timezone, role, company, job_hunting, researched_at, addon)
              values ($1,$2,$3,$4,$5,$6,$7,$8, current_date, $9, $10::jsonb,
                      $14, $15, $16, $17, $18::boolean,
-                     coalesce($19::timestamptz, case when $20::boolean then now() end))
+                     coalesce($19::timestamptz, case when $20::boolean then now() end), $21)
              on conflict (id) do update set
                status = case when $11::boolean or not $12::boolean then excluded.status else people.status end,
                relevance = coalesce(excluded.relevance, people.relevance),
@@ -1415,11 +1431,12 @@ const commands = {
                role = coalesce(excluded.role, people.role),
                company = coalesce(excluded.company, people.company),
                job_hunting = coalesce(excluded.job_hunting, people.job_hunting),
-               researched_at = coalesce(excluded.researched_at, people.researched_at)`,
-      [need(flag('id'), '--id'), need(flag('name'), '--name'), need(flag('network'), '--network'), flag('profile'),
+               researched_at = coalesce(excluded.researched_at, people.researched_at),
+               addon = coalesce(excluded.addon, people.addon)`,
+      [id, name, network, flag('profile'),
        flag('headline'), flag('followers'), flag('segment'), flag('relevance'), flag('status', 'watching'),
        JSON.stringify(set), statusGiven, attrsGiven, unset,
-       location, timezone, role, company, jobHunting, researchedAt, valuesGiven]);
+       location, timezone, role, company, jobHunting, researchedAt, valuesGiven, addon]);
     out('ok');
   },
 
@@ -1437,6 +1454,9 @@ const commands = {
   // with only undated posts, or none, never matches. It composes by AND with the other filters and
   // --limit applies after it. STORAGE READOUT ONLY: nothing reads it to approve or send, and it is
   // not part of the add-on contract.
+  //
+  // The LAST key of every row is `addon`: the add-on `soc person --addon` attributed the person to, or
+  // null (no --addon, or stored before attribution). There is no --addon filter yet.
   async people() {
     const network = optionalValue('network', '<network>');
     const status = optionalValue('status', '<status>');
@@ -1452,7 +1472,7 @@ const commands = {
     }
     out(await q(
       `select p.id, p.name, p.network, p.status, p.segment, p.location, p.timezone, p.role, p.company,
-              p.job_hunting, p.researched_at, lp.last_published_at
+              p.job_hunting, p.researched_at, lp.last_published_at, p.addon
          from people p
          left join (select person, max(published_at) as last_published_at from posts group by person) lp
            on lp.person = p.id
@@ -1907,8 +1927,8 @@ const commands = {
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered; the identical report repeated (same --reason and same --addon) answers exit 0 with already: true and writes nothing)
   inbound --network --text [--id --person --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
-  person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
-  people [--network <n>] [--status <s>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)
+  person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [--addon <name>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. --addon <name> (optional) attributes the person to a registered add-on, as on post (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract). Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
+  people [--network <n>] [--status <s>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--addon <name>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at, addon (the registered add-on that filed the post, null when none); --since is inclusive and drops undated rows; --addon keeps only the posts that add-on attributed (an unregistered name is exit 3); --limit defaults to 50, max 500 (exit 2 otherwise)
   dossier <person-id> [--posts <n>]   read-only, writes nothing: one JSON object with everything stored about a person (storage readout only: nothing reads it to approve or send; not part of the add-on contract): person (the whole people row, nulls stay null), posts {count, last_published_at (over every kind, comments and reposts included), last_collected_at, recent (the newest --posts, default 10, 1..100, in the posts order, each with the posts keys (addon included, null when none) plus touches: our interactions whose post_url equals the post's url exactly, as {id, ts, direction, kind, draft_id} ordered by ts text then id)}, interactions {out_count, in_count, last_out_ts (max by text)}; an unknown person is exit 3, a missing or extra id or a bad --posts is exit 2

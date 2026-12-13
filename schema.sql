@@ -195,6 +195,13 @@ CREATE TABLE IF NOT EXISTS addons (
   created_at      timestamptz NOT NULL DEFAULT now()
 );
 
+-- Who filed the person: the add-on (an importer or enricher) that named itself with
+-- `soc person --addon <name>`. NULL = no --addon given, or stored before attribution existed. Same
+-- rules as `posts.addon`: a CLAIM, not an authenticated identity; the REFERENCES makes a typo
+-- impossible to store (the refusal lives in bin/soc.mjs#commands.person). A run naming another
+-- registered add-on re-attributes; a run naming none keeps the stored name.
+ALTER TABLE people ADD COLUMN IF NOT EXISTS addon text REFERENCES addons(name);
+
 -- Per-add-on rate limits: the operator's dial between "all the work" and the central
 -- stop above, which is all-or-nothing. Two nullable integers, generic and with NO
 -- defaults -- the numbers an add-on keeps in its own environment today (scout-ext's
