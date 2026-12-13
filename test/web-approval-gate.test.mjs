@@ -309,7 +309,9 @@ test('a sent draft cannot be re-approved through the gate, and soc sent still re
     assert.deepEqual(await draft(ids.sent), before, 'the refused approve must not change the row');
 
     // The second send would need the row back in approved; the gate never puts it there.
-    const resend = await soc(['sent', String(ids.sent), '--url', SENT_URL]);
+    // A DIFFERENT url is a second send: refused. (The identical report is a retry and exits 0 with
+    // `already: true`, writing nothing: test/soc-sent-retry.test.mjs.)
+    const resend = await soc(['sent', String(ids.sent), '--url', SENT_URL + '-second']);
     assert.notEqual(resend.code, 0, 'soc sent must still refuse an already sent draft');
     assert.equal(await ledgerCount(), ledgerBefore,
       'no second ledger row may be produced from one approval');

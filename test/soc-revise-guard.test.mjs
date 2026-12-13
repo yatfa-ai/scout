@@ -237,7 +237,9 @@ test('a refused revise leaves the sent draft out of the approval queue, so no se
     'a sent draft must not reappear among the drafts waiting to be sent');
 
   // The second send would need the row back in approved; it never gets there.
-  const resend = await soc(['sent', String(ids.sent), '--url', SENT_URL]);
+  // A report of a DIFFERENT url is a second send: refused. (The identical report is a retry and exits 0
+  // with `already: true`, writing nothing: test/soc-sent-retry.test.mjs.)
+  const resend = await soc(['sent', String(ids.sent), '--url', SENT_URL + '-second']);
   assert.notEqual(resend.code, 0, 'soc sent must still refuse an already sent draft');
 
   assert.deepEqual(await counts(), before,
