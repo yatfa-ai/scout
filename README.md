@@ -419,6 +419,35 @@ bound on `researched_at` and therefore leaves them out; giving both is exit 2. `
 (at most 500). The columns are in `soc export` and `bin/import.mjs` restores them; neither command is part
 of the add-on contract.
 
+## Person dossier
+
+```sh
+node bin/soc.mjs dossier <person-id> [--posts 10]
+```
+
+Everything stored about one person in one call, so it need not be read back from four places. **Storage
+readout only:** nothing reads it to approve or send anything, it writes nothing, and it is not part of the
+add-on contract (`contract_version` is unchanged, `soc contract` does not list it). It prints one JSON
+object:
+
+- `person`: the whole `people` row (`id`, `name`, `network`, `profile`, `headline`, `followers`, `segment`,
+  `relevance`, `first_seen`, `status`, `attributes`, `location`, `timezone`, `role`, `company`,
+  `job_hunting`, `researched_at`). A NULL stays `null`; nothing is derived or defaulted.
+- `posts`: `count` (every stored post of the person), `last_published_at` (the latest `published_at` over
+  every kind, comments and reposts included; `null` when no post is dated), `last_collected_at`, and
+  `recent`: the newest `--posts` posts (default 10, 1 to 100, otherwise exit 2) in the `soc posts` order,
+  undated last. Each has the `soc posts` keys (without `person`) plus `touches`.
+- `touches`: our `interactions` rows (both directions) whose `post_url` **equals the post's `url` exactly**,
+  as `{id, ts, direction, kind, draft_id}`, ordered by `ts` then `id`. Matching is plain string equality: a
+  trailing slash or a tracking parameter makes a post and an interaction *not* match, and no normalization
+  is added. `ts` is text and sometimes approximate (`~`), so it is never cast: it is ordered (and the
+  maximum taken) as text in the byte-wise `C` collation.
+- `interactions`: `out_count`, `in_count` and `last_out_ts` over the interactions whose `person` is the id;
+  `last_out_ts` is the maximum by text.
+
+An unknown person id is exit 3 (`no such person ...` on stderr, nothing on stdout). A missing id, a second
+positional or a bad `--posts` is exit 2 before any query.
+
 ## Lead funnel
 
 `people` holds contacts; `leads` holds one row per person (`leads.person` is unique) with a

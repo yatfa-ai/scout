@@ -1538,6 +1538,92 @@ const commands = {
       [person, kind, since, limit]));
   },
 
+  // soc dossier <person-id> [--posts <n>]
+  //
+  // Read-only, writes nothing: ONE JSON object with everything stored about one person, so it is not
+  // read back from four places. STORAGE READOUT ONLY -- nothing reads it to render, approve or send,
+  // and it is not in CONTRACT_FLAGS (contract_version is untouched).
+  //   person        the whole people row; a NULL column stays null, nothing is derived or defaulted.
+  //   posts         { count, last_published_at, last_collected_at, recent }. count is every stored post
+  //                 of the person; last_published_at is the max over every kind (comments and reposts
+  //                 count; null when none is dated). `recent` is the newest --posts (default 10, 1..100)
+  //                 in the commands.posts order, each with the commands.posts keys plus `touches`.
+  //   touches       the interactions whose post_url EQUALS the post's url (exact string equality: no
+  //                 normalization, so a trailing slash or a tracking parameter does not match), every
+  //                 direction, as {id, ts, direction, kind, draft_id}, ordered by ts then id. ts is
+  //                 text and sometimes approximate ("~"), so it is never cast: ordering and max() use
+  //                 the byte-wise "C" collation, which makes the order independent of the server locale.
+  //   interactions  { out_count, in_count, last_out_ts } over interactions.person = the id.
+  // A usage problem (no id, a second positional, a bad --posts) is exit 2 before any query; an unknown
+  // person is exit 3, "no such person ..." on stderr and nothing on stdout.
+  async dossier() {
+    const positional = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--posts') { i++; continue; }   // its value is read below, not a positional
+      if (rest[i].startsWith('--')) continue;         // lenient like the other non-contract commands
+      positional.push(rest[i]);
+    }
+    if (positional.length === 0) usage('required: <person-id>');
+    if (positional.length > 1) usage(`expected one person id, got ${positional.length}: ${positional.join(' ')}`);
+    const id = positional[0];
+    let recentLimit = 10;
+    if (rest.includes('--posts')) {
+      const v = need(flag('posts'), '--posts <n>');
+      if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 100) usage(`--posts "${v}": expected a whole number from 1 to 100`);
+      recentLimit = Number(v);
+    }
+
+    // One read-only snapshot, so the counts, the maxima and the recent list describe the same moment.
+    const c = await db.pool.connect();
+    let result = null;
+    try {
+      await c.query('begin transaction isolation level repeatable read read only');
+      const person = (await c.query(
+        `select id, name, network, profile, headline, followers, segment, relevance, first_seen, status,
+                attributes, location, timezone, role, company, job_hunting, researched_at
+           from people where id = $1`, [id])).rows[0];
+      if (person) {
+        const agg = (await c.query(
+          `select count(*)::int as count, max(published_at) as last_published_at, max(collected_at) as last_collected_at
+             from posts where person = $1`, [id])).rows[0];
+        const recent = (await c.query(
+          `select id, url, kind, text, published_at, reactions, comments, parent_url, collected_at
+             from posts where person = $1
+            order by published_at desc nulls last, id desc
+            limit $2`, [id, recentLimit])).rows;
+        const touches = new Map(recent.map(p => [p.url, []]));
+        if (recent.length) {
+          const rows = (await c.query(
+            `select id, ts, direction, kind, draft_id, post_url
+               from interactions where post_url = any($1::text[])
+              order by ts collate "C", id`, [recent.map(p => p.url)])).rows;
+          for (const t of rows) touches.get(t.post_url).push({ id: t.id, ts: t.ts, direction: t.direction, kind: t.kind, draft_id: t.draft_id });
+        }
+        const inter = (await c.query(
+          `select count(*) filter (where direction = 'out')::int as out_count,
+                  count(*) filter (where direction = 'in')::int as in_count,
+                  max(ts collate "C") filter (where direction = 'out') as last_out_ts
+             from interactions where person = $1`, [id])).rows[0];
+        result = {
+          person,
+          posts: { ...agg, recent: recent.map(p => ({ ...p, touches: touches.get(p.url) })) },
+          interactions: inter,
+        };
+      }
+      await c.query('commit');
+    } catch (e) {
+      await c.query('rollback').catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
+    if (!result) {
+      console.error(`no such person "${id}"`);
+      process.exit(3);
+    }
+    out(result);
+  },
+
   // soc contact --person <id> --channel <c> --address <a> [--label l] [--status active|bounced|opted_out] [--reason r]
   // soc contacts [--person <id>] [--channel c] [--status s] [--address a] [--limit n]
   //
@@ -1728,6 +1814,7 @@ const commands = {
   people [--network <n>] [--status <s>] [--unresearched | --researched-before <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at; --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --limit defaults to 50, max 500 (exit 2 otherwise)
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at; --since is inclusive and drops undated rows; --limit defaults to 50, max 500 (exit 2 otherwise)
+  dossier <person-id> [--posts <n>]   read-only, writes nothing: one JSON object with everything stored about a person (storage readout only: nothing reads it to approve or send; not part of the add-on contract): person (the whole people row, nulls stay null), posts {count, last_published_at (over every kind, comments and reposts included), last_collected_at, recent (the newest --posts, default 10, 1..100, in the posts order, each with the posts keys plus touches: our interactions whose post_url equals the post's url exactly, as {id, ts, direction, kind, draft_id} ordered by ts text then id)}, interactions {out_count, in_count, last_out_ts (max by text)}; an unknown person is exit 3, a missing or extra id or a bad --posts is exit 2
   contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>]   store where a person can be reached (storage only: nothing reads it to approve or send); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or a bad status is exit 2
   contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id (--address: case-insensitive exact match; --limit 1..1000, default 100)
   suppressed [--channel <c>]   read-only plain text, not JSON: the bounced and opted_out contact addresses of a channel (default email), lowercase, sorted, one per line, nothing when there are none -- the file for \`scout_mail send --suppress-file\`; an address that file's reader would misread (whitespace, a control character, a leading #) is exit 3 naming the contact point ids, with nothing printed; a bad --channel is exit 2
