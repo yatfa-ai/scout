@@ -1486,6 +1486,59 @@ const commands = {
       [network, status, unresearched, before, limit, publishedSince]));
   },
 
+  // soc needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]
+  //
+  // Read-only: the "needs a human next" worklist as a JSON array, one row per PERSON (not per
+  // message): people whose latest interaction is inbound and to whom no open draft is addressed.
+  // The columns after id/name/network/status come from that latest interaction, which is inbound by
+  // definition: last_in_ts, last_in_id, campaign_id (that message's own campaign, null if none) and
+  // text. Oldest waiting first (last_in_ts asc, last_in_id asc); --limit defaults to 50, at most 500,
+  // anything else exit 2 (as `soc people`).
+  //
+  // THE DEFINITION IS COPIED FROM THE DJANGO ADMIN, deliberately (two runtimes): web-django/social/
+  // admin.py `_awaiting_reply_people` (its `_last_direction` -- the latest message by `ts desc, id
+  // desc` -- and `_has_open_draft`, where open is `queue.OPEN_STATUSES` = waiting|approved; a
+  // `draft`-status row does NOT hide a person) and, for --campaign, `_contacted_in` (a SENT draft of
+  // the campaign addressed to the person, or an `out` interaction naming the campaign). The count of
+  // rows without --limit equals `CampaignsAdmin.people_needing_reply`. test/soc-needs-reply.test.mjs
+  // mirrors web-django/tests/test_admin_campaigns.py; change the two together.
+  //   * `interactions.person` has no foreign key: only people that exist in `people` appear.
+  //   * "latest" is a TEXT sort on `ts`, so an approximate `~` stamp sorts last.
+  //   * An unknown --campaign is exit 3 (campaignByRef). Storage readout only: nothing reads it to
+  //     approve or send, and it is not in CONTRACT_FLAGS (contract_version is untouched).
+  async 'needs-reply'() {
+    const ref = optionalValue('campaign', '<id|name>');
+    const network = optionalValue('network', '<network>');
+    let limit = 50;
+    if (rest.includes('--limit')) {
+      const v = need(flag('limit'), '--limit <n>');
+      if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 500) usage(`--limit "${v}": expected a whole number from 1 to 500`);
+      limit = Number(v);
+    }
+    const campaign = ref === null ? null : await campaignByRef(ref);
+    out(await q(
+      `select p.id, p.name, p.network, p.status,
+              li.ts as last_in_ts, li.id as last_in_id, li.campaign_id, li.text
+         from people p
+         join lateral (select i.id, i.ts, i.direction, i.campaign_id, i.text
+                         from interactions i
+                        where i.person = p.id
+                        order by i.ts desc, i.id desc
+                        limit 1) li on true
+        where li.direction = 'in'
+          and not exists (select 1 from drafts d
+                           where d.target_person = p.id and d.status in ('waiting', 'approved'))
+          and ($1::text is null or p.network = $1)
+          and ($2::bigint is null
+               or exists (select 1 from drafts d
+                           where d.target_person = p.id and d.campaign_id = $2::bigint and d.status = 'sent')
+               or exists (select 1 from interactions o
+                           where o.person = p.id and o.direction = 'out' and o.campaign_id = $2::bigint))
+        order by li.ts asc, li.id asc
+        limit $3`,
+      [network, campaign === null ? null : campaign.id, limit]));
+  },
+
   // soc post --person <id> --url <u> --kind post|comment|repost [--text <t> | --text-file <path>] [--published-at <ISO 8601>] [--reactions <n>] [--comments <n>] [--parent-url <u>] [--addon <name>]
   //
   // Store one thing a person published (`posts`, schema.sql): STORAGE ONLY, nothing reads it to
@@ -1929,6 +1982,7 @@ const commands = {
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [--addon <name>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. --addon <name> (optional) attributes the person to a registered add-on, as on post (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract). Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
   people [--network <n>] [--status <s>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)
+  needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--addon <name>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at, addon (the registered add-on that filed the post, null when none); --since is inclusive and drops undated rows; --addon keeps only the posts that add-on attributed (an unregistered name is exit 3); --limit defaults to 50, max 500 (exit 2 otherwise)
   dossier <person-id> [--posts <n>]   read-only, writes nothing: one JSON object with everything stored about a person (storage readout only: nothing reads it to approve or send; not part of the add-on contract): person (the whole people row, nulls stay null), posts {count, last_published_at (over every kind, comments and reposts included), last_collected_at, recent (the newest --posts, default 10, 1..100, in the posts order, each with the posts keys (addon included, null when none) plus touches: our interactions whose post_url equals the post's url exactly, as {id, ts, direction, kind, draft_id} ordered by ts text then id)}, interactions {out_count, in_count, last_out_ts (max by text)}; an unknown person is exit 3, a missing or extra id or a bad --posts is exit 2
