@@ -54,9 +54,12 @@ from django.contrib.admin.utils import display_for_value
 from django.core.exceptions import ValidationError
 from django.db.models import (
     Count,
+    DurationField,
     Exists,
+    ExpressionWrapper,
     IntegerField,
     Max,
+    Min,
     OuterRef,
     Q,
     Subquery,
@@ -70,6 +73,7 @@ from django.utils.html import format_html, format_html_join
 from django.utils.http import urlencode
 
 from . import queue
+from . import campaign_cap
 from .addon_figures import annotate_figures
 from .links import web_href
 from .models import (
@@ -937,11 +941,14 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     `purpose` is the one or two lines saying what the campaign is for. Its two
     sending limits are set here too — `daily_cap` and `min_gap_min`, the
     campaign's own sending policy, which `bin/soc.mjs#commands.approved`
-    enforces where approved work is handed out. Both limits are columns here
-    too, beside the send figures: `soc approved` refuses a campaign at its cap
-    or inside its gap without saying so on any other surface, so the two
-    numbers and the rolling 24h send count are what make that refusal
-    readable.
+    enforces where approved work is handed out, and so is `ramp_days`, which
+    steps the cap up over a campaign's first days. All three limits are
+    columns here too, beside the send figures: `soc approved` refuses a
+    campaign at its cap or inside its gap without saying so on any other
+    surface, so `daily cap`, `ramp (days)`, `cap now` (the cap in force
+    today, ramp applied, before the sends are subtracted), `minimum gap` and
+    the rolling 24h send count are what make that refusal readable — a ramped
+    campaign reading cap 30 with 6 sent is held by its `cap now` of 6.
 
     It is also where a campaign's *progress* is read. The three draft-first
     surfaces (the queue card, the drafts and interactions changelists) answer
@@ -972,6 +979,8 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         'people_replied',
         'people_needing_reply',
         'daily_cap',
+        'ramp_days',
+        'cap_now',
         'min_gap_min',
         'sent_24h',
         'last_sent',
@@ -987,7 +996,8 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         Standing on a campaign, the questions are how much work it is, how
         much of it needs a person next, how much has gone out, how much of
         that went out in the last day, and when the last of it left, and how
-        much was declined. Those six are aggregates over the ONE reverse relation `drafts` (the query
+        much was declined. Those six, and the time since the first send that
+        `cap now` needs, are aggregates over the ONE reverse relation `drafts` (the query
         name: `Drafts.campaign` declares no `related_name`), so Django reuses
         a single join and a campaign with three drafts reads 3 rather than 9.
 
@@ -1020,7 +1030,10 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         `drafts.sent_at`). Using the Django host clock (`timezone.now()`)
         would drift from the hand-out's decision whenever the two hosts
         disagree, and the text stamps on `ledger`/`interactions` are not
-        `drafts.sent_at` at all.
+        `drafts.sent_at` at all. The same holds for `since_first_send`
+        (`Now()` minus the campaign's first `sent` draft's `sent_at`), the
+        ramp day behind `cap now`: it is computed in this statement, on the
+        database's clock, and the rule itself is `social.campaign_cap`.
         """
         return (
             super()
@@ -1038,6 +1051,10 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
                     ),
                 ),
                 last_sent_at=Max('drafts__sent_at', filter=Q(drafts__status='sent')),
+                since_first_send=ExpressionWrapper(
+                    Now() - Min('drafts__sent_at', filter=Q(drafts__status='sent')),
+                    output_field=DurationField(),
+                ),
                 contacted_total=_people_contacted_count(),
                 replied_total=_people_contacted_count(
                     _replied_in(OuterRef(OuterRef('pk')), OuterRef('pk'))
@@ -1158,6 +1175,24 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
             'admin:social_people_changelist',
             {'campaign': obj.pk, 'turn': 'me'},
         )
+
+    @admin.display(description='cap now')
+    def cap_now(self, obj):
+        """The cap `soc approved` applies to this campaign now, before `sent, last 24h`.
+
+        `daily_cap` stepped up over the campaign's first `ramp (days)` days
+        (`social.campaign_cap.cap_now`, the one statement of the rule, which
+        mirrors `bin/soc.mjs#commands.approved`): 30 over 5 days reads 6, 12,
+        18, 24, 30, counted in whole 24h steps from the campaign's first
+        `sent` draft, and a campaign that never sent is on day 1. No ramp reads
+        `daily_cap` itself; no `daily_cap` reads the empty marker (no limit);
+        a cap of `0` reads `0`. It is the cap, not the balance: the hand-out
+        trims on this minus `sent, last 24h`. Not sortable.
+
+        The elapsed time is the `since_first_send` annotation, taken against the
+        DATABASE's clock in `get_queryset`'s one statement (see there).
+        """
+        return campaign_cap.cap_now(obj.daily_cap, obj.ramp_days, obj.since_first_send)
 
     @admin.display(description='sent, last 24h', ordering='sent_24h_total')
     def sent_24h(self, obj):
