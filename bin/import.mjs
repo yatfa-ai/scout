@@ -83,11 +83,13 @@ try {
   // a NULL `published_at` stays NULL -- never now(). A post WITHOUT an id is one the operator wrote:
   // `person`, `url` and `kind` are required, everything else is optional (`collected_at` -> now), and
   // it is inserted by url. Both shapes are `on conflict (url) do nothing`, so a re-run inserts 0 and a
-  // post already in this database is kept as it is. `person` must exist (people leg above, or already
+  // post already in this database is kept as it is. `addon` (who attributed the post, optional, NULL
+  // when absent) must name an add-on in addons.jsonl (the first leg) or already in this database, else the
+  // import rolls back naming the line. `person` must exist (people leg above, or already
   // in this database) and `kind` must be one of POST_KINDS: a bad record rolls the whole import back
   // naming the line, never a raw CHECK or foreign-key error.
   let skippedPosts = 0;
-  const postText = ['person', 'url', 'kind', 'text', 'parent_url'];
+  const postText = ['person', 'url', 'kind', 'text', 'parent_url', 'addon'];
   for (const { line, row: r } of readLines('posts').sort((a, b) => (a.row.id == null) - (b.row.id == null))) {
     const where = `posts.jsonl line ${line}`;
     for (const k of ['person', 'url', 'kind']) {
@@ -103,15 +105,18 @@ try {
     if (!(await cli.query(`select 1 from people where id = $1`, [r.person])).rows.length) {
       throw new Error(`${where}: person "${r.person}" is not in people.jsonl and not in this database`);
     }
-    const cols = ['person', 'url', 'kind', 'text', 'published_at', 'reactions', 'comments', 'parent_url'];
-    const vals = [r.person, r.url, r.kind, r.text ?? null, r.published_at ?? null, r.reactions ?? null, r.comments ?? null, r.parent_url ?? null];
+    if (r.addon != null && !(await cli.query(`select 1 from addons where name = $1`, [r.addon])).rows.length) {
+      throw new Error(`${where}: add-on "${r.addon}" is not in addons.jsonl and not in this database`);
+    }
+    const cols = ['person', 'url', 'kind', 'text', 'published_at', 'reactions', 'comments', 'parent_url', 'addon'];
+    const vals = [r.person, r.url, r.kind, r.text ?? null, r.published_at ?? null, r.reactions ?? null, r.comments ?? null, r.parent_url ?? null, r.addon ?? null];
     // Restore rows (with an id) are taken first (the sort above), and the sequence is moved past the
     // ids already here BEFORE an id-less row draws from it, so a file that mixes both shapes cannot
     // hand a new row an id a restore row carries.
     if (r.id == null) await cli.query(`select setval(pg_get_serial_sequence('posts','id'), max(id)) from posts having max(id) is not null`);
     const inserted = await cli.query(
       `insert into posts (${r.id != null ? 'id,' : ''}${cols},collected_at)
-       values (${r.id != null ? '$10::bigint,' : ''}$1,$2,$3,$4,$5::timestamptz,$6,$7,$8,coalesce($9::timestamptz,now()))
+       values (${r.id != null ? '$11::bigint,' : ''}$1,$2,$3,$4,$5::timestamptz,$6,$7,$8,$9,coalesce($10::timestamptz,now()))
        on conflict (url) do nothing returning id`,
       [...vals, r.collected_at ?? null, ...(r.id != null ? [r.id] : [])]);
     if (!inserted.rows.length) skippedPosts++;

@@ -397,6 +397,12 @@ CREATE TABLE IF NOT EXISTS posts (
   parent_url   text,
   collected_at timestamptz NOT NULL DEFAULT now()
 );
+-- Who filed the post: the add-on (an importer or enricher) that named itself with
+-- `soc post --addon <name>`. NULL = no --addon given, or stored before attribution existed. Same
+-- rules as `interactions.addon` above: a CLAIM, not an authenticated identity; the REFERENCES makes a
+-- typo impossible to store (the refusal lives in bin/soc.mjs#commands.post). A re-run naming another
+-- registered add-on re-attributes; a re-run naming none keeps the stored name.
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS addon text REFERENCES addons(name);
 CREATE UNIQUE INDEX IF NOT EXISTS posts_url_uniq ON posts(url);
 CREATE INDEX IF NOT EXISTS posts_person_published_idx ON posts(person, published_at);
 

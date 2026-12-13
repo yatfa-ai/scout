@@ -241,7 +241,7 @@ record rolls back everything and exits 1.
 | `templates.jsonl` | `campaign` (the campaign **name**), `name`, `network`, `kind`, `body` | `id` — carry it only for a dump's own template. `status` → `waiting` (only `draft` or `waiting` without an `id`). `campaign_id` may ride beside `campaign` and must agree with it. `approved_at` → NULL; `created_at` → now |
 | `drafts.jsonl` | `network`, `kind`, `body` | `id` — see below. `campaign` — the campaign **name**, resolved to `campaign_id`: the campaigns file is read first, so the name may be one you import in the same run or one already in the database. `status` → `waiting`; `created_at` → now; every other column → NULL |
 | `interactions.jsonl` | `network` (`linkedin`, `x` or `reddit`), `direction` (`in` or `out`), `kind`, `ts` | `id` — carry it only for a dump's own row. `person` (must already be in `people`), `post_url`, `parent_url`, `text`, `note` → NULL. `campaign` — the campaign **name**, resolved to `campaign_id` exactly as for drafts, so the past contact shows under that campaign; absent → NULL |
-| `posts.jsonl` | `person` (must already be in `people`), `url`, `kind` (`post`, `comment` or `repost`) | `id` — carry it only for a dump's own post. Without it the post is keyed by its `url`, and a re-run keeps the one already in the database. `text`, `published_at`, `reactions`, `comments`, `parent_url` → NULL (a missing date stays missing, it is never filled with now); `collected_at` → now |
+| `posts.jsonl` | `person` (must already be in `people`), `url`, `kind` (`post`, `comment` or `repost`) | `id` — carry it only for a dump's own post. Without it the post is keyed by its `url`, and a re-run keeps the one already in the database. `text`, `published_at`, `reactions`, `comments`, `parent_url` → NULL (a missing date stays missing, it is never filled with now); `addon` → NULL (an add-on name; must be in `addons.jsonl` or already registered, else the import rolls back naming the line); `collected_at` → now |
 
 Contact points (`soc contact`, `soc contacts`) are storage only: one address belongs to one person, and
 nothing reads them to approve or send. The one read is `soc suppressed [--channel <c>]` (default `email`),
@@ -375,6 +375,10 @@ node bin/soc.mjs post --person ann --url https://example.com/p/1 --kind post \
   --text "…" --published-at 2026-12-01T09:30:00Z --reactions 12 --comments 3   # or --text-file f.txt, --parent-url u
 node bin/soc.mjs posts [--person ann] [--kind comment] [--since 2026-12-01] [--limit 50]
 ```
+
+An importer or enricher names itself with `soc post --addon <name>` (a registered name, else exit 3; a paused
+add-on is still accepted); `soc posts --addon <name>` lists only its posts. See `docs/add-ons.md`, "Importers and
+enrichers".
 
 `soc post` is keyed by `--url`: running it again refreshes `text`, the two counts, `published_at` and
 `parent_url`, each only when you give it, and prints `inserted: false`. It never changes a post's

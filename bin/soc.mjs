@@ -1454,7 +1454,7 @@ const commands = {
       [network, status, unresearched, before, limit]));
   },
 
-  // soc post --person <id> --url <u> --kind post|comment|repost [--text <t> | --text-file <path>] [--published-at <ISO 8601>] [--reactions <n>] [--comments <n>] [--parent-url <u>]
+  // soc post --person <id> --url <u> --kind post|comment|repost [--text <t> | --text-file <path>] [--published-at <ISO 8601>] [--reactions <n>] [--comments <n>] [--parent-url <u>] [--addon <name>]
   //
   // Store one thing a person published (`posts`, schema.sql): STORAGE ONLY, nothing reads it to
   // render, approve or send. An upsert on the url (posts_url_uniq), the shape of `soc inbound`:
@@ -1467,6 +1467,11 @@ const commands = {
   //   * An unknown --person is exit 3, no row. A missing flag, a bad --kind, a count that is not a
   //     non-negative whole number, an unparseable --published-at, or --text with --text-file is exit
   //     2, decided before the first query.
+  //   * `--addon <name>` attributes the row to a registered add-on (`posts.addon`), as `soc sent`
+  //     does: an unregistered name is exit 3 before any write, a trailing --addon is exit 2. A paused
+  //     add-on is still accepted (the registry's stop sits on the hand-out alone). Re-running with
+  //     another registered name re-attributes (coalesce(excluded, stored)); a re-run with no --addon
+  //     keeps the stored name. `soc post` is not in CONTRACT_FLAGS: contract_version is untouched.
   // ⚠️ `rest.includes` and not `flag()` alone (see optionalValue): a trailing flag must be a usage
   // refusal, not "leave it".
   async post() {
@@ -1484,26 +1489,32 @@ const commands = {
     const reactions = countFlag('reactions');
     const comments = countFlag('comments');
     const parentUrl = optionalValue('parent-url', '<url>');
+    const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
 
     if (!await one(`select id from people where id = $1`, [person])) {
       console.error(`no such person "${person}": add them with soc person first`);
+      process.exit(3);
+    }
+    if (addon !== null && !await one(`select name from addons where name = $1`, [addon])) {
+      console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
       process.exit(3);
     }
     // One statement: the update arm runs only for the SAME person and kind, so a url that is
     // already stored under another pair returns no row (and is told apart below) instead of
     // being quietly re-pointed. `xmax = 0` is true for a freshly inserted row only.
     const rows = await q(
-      `insert into posts (person, url, kind, text, published_at, reactions, comments, parent_url)
-       values ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8)
+      `insert into posts (person, url, kind, text, published_at, reactions, comments, parent_url, addon)
+       values ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9)
        on conflict (url) do update set
          text         = coalesce(excluded.text, posts.text),
          published_at = coalesce(excluded.published_at, posts.published_at),
          reactions    = coalesce(excluded.reactions, posts.reactions),
          comments     = coalesce(excluded.comments, posts.comments),
-         parent_url   = coalesce(excluded.parent_url, posts.parent_url)
+         parent_url   = coalesce(excluded.parent_url, posts.parent_url),
+         addon        = coalesce(excluded.addon, posts.addon)
        where posts.person = excluded.person and posts.kind = excluded.kind
        returning id, url, (xmax = 0) as inserted`,
-      [person, url, kind, text, publishedAt, reactions, comments, parentUrl]);
+      [person, url, kind, text, publishedAt, reactions, comments, parentUrl, addon]);
     if (rows.length === 0) {
       const held = await one(`select person, kind from posts where url = $1`, [url]);
       console.error(`${url} is already stored as a ${held.kind} by "${held.person}"; refusing to store it as a ${kind} by "${person}": a post's person and kind are never changed`);
@@ -1512,8 +1523,10 @@ const commands = {
     out(rows[0]);
   },
 
-  // soc posts [--person <id>] [--kind post|comment|repost] [--since <ISO 8601>] [--limit <n>]
+  // soc posts [--person <id>] [--kind post|comment|repost] [--since <ISO 8601>] [--addon <name>] [--limit <n>]
   //
+  // --addon <name> keeps only the posts that add-on attributed (a filter: the output keys are
+  // unchanged, `soc dossier` reuses them); an unregistered name is exit 3, a trailing flag exit 2.
   // Read-only: a JSON array of stored posts, newest published_at first, undated rows LAST, id
   // descending as the tiebreak. --since is an INCLUSIVE lower bound on published_at and therefore
   // leaves out every undated row. Default --limit 50, at most 500; anything else is exit 2.
@@ -1521,11 +1534,16 @@ const commands = {
     const person = optionalValue('person', '<id>');
     const kind = kindFlag(false);
     const since = isoFlag('since');
+    const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
     let limit = 50;
     if (rest.includes('--limit')) {
       const v = need(flag('limit'), '--limit <n>');
       if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 500) usage(`--limit "${v}": expected a whole number from 1 to 500`);
       limit = Number(v);
+    }
+    if (addon !== null && !await one(`select name from addons where name = $1`, [addon])) {
+      console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
+      process.exit(3);
     }
     out(await q(
       `select id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at
@@ -1533,9 +1551,10 @@ const commands = {
         where ($1::text is null or person = $1)
           and ($2::text is null or kind = $2)
           and ($3::timestamptz is null or published_at >= $3::timestamptz)
+          and ($5::text is null or addon = $5)
         order by published_at desc nulls last, id desc
         limit $4`,
-      [person, kind, since, limit]));
+      [person, kind, since, limit, addon]));
   },
 
   // soc dossier <person-id> [--posts <n>]
@@ -1812,8 +1831,8 @@ const commands = {
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
   people [--network <n>] [--status <s>] [--unresearched | --researched-before <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at; --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --limit defaults to 50, max 500 (exit 2 otherwise)
-  post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
-  posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at; --since is inclusive and drops undated rows; --limit defaults to 50, max 500 (exit 2 otherwise)
+  post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
+  posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--addon <name>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at; --since is inclusive and drops undated rows; --addon keeps only the posts that add-on attributed (an unregistered name is exit 3; the output keys do not change); --limit defaults to 50, max 500 (exit 2 otherwise)
   dossier <person-id> [--posts <n>]   read-only, writes nothing: one JSON object with everything stored about a person (storage readout only: nothing reads it to approve or send; not part of the add-on contract): person (the whole people row, nulls stay null), posts {count, last_published_at (over every kind, comments and reposts included), last_collected_at, recent (the newest --posts, default 10, 1..100, in the posts order, each with the posts keys plus touches: our interactions whose post_url equals the post's url exactly, as {id, ts, direction, kind, draft_id} ordered by ts text then id)}, interactions {out_count, in_count, last_out_ts (max by text)}; an unknown person is exit 3, a missing or extra id or a bad --posts is exit 2
   contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>]   store where a person can be reached (storage only: nothing reads it to approve or send); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or a bad status is exit 2
   contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id (--address: case-insensitive exact match; --limit 1..1000, default 100)
