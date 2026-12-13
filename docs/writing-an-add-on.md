@@ -113,8 +113,10 @@ already made, and must, or the send log loses it for good.
 **5. Know which reports are retry-safe.** `soc sent` is retry-safe for the identical report only: if the
 first receipt was lost, call it again with the same `--url` and the same `--addon` and you get exit 0, the
 existing receipt and `"already": true`, with nothing written twice. A `soc sent` that differs in url or
-add-on, or has no `--url`, exits 3 because the draft is no longer `approved`. `soc failed` is not
-retry-safe: a second call exits 3 for the same reason. When a report's output was lost and a retry exits 3,
+add-on, or has no `--url`, exits 3 because the draft is no longer `approved`. `soc failed` is retry-safe on
+the same terms: call it again with the same `--reason` and the same `--addon` and you get exit 0, `"already": true`
+and nothing written; a different reason or add-on exits 3, because the draft is `waiting`, not `approved`. A human
+who re-approved the draft makes your next failure report a new one. When a report's output was lost and a retry exits 3,
 the draft's status is the truth — read it with `soc show <id>`, and report again only if it is still `approved`.
 `soc inbound` is retry-safe: the same report twice stores one row and answers `"inserted": false`.
 Its default id carries the minute, so that holds for a retry inside the same minute; pass your own

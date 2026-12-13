@@ -1203,6 +1203,28 @@ const commands = {
       const d = (await cli.query(`select * from drafts where id = $1 for update`, [id])).rows[0] ?? null;
       if (!d) { await cli.query('rollback'); return out('no such draft'); }
       if (d.status !== 'approved') {
+        // The ONE non-approved case that is not a refusal: the identical failure report, repeated. A
+        // successful report leaves the draft `waiting` with approved_at null and the trio fail_reason /
+        // failed_at / fail_addon written, so an add-on that lost the receipt and retries meets exactly
+        // that row. When --reason equals the stored fail_reason EXACTLY (no trimming) and the named
+        // add-on equals fail_addon (bare == bare, null == null; a malformed trailing `--addon` reads as
+        // undefined and matches nothing), the existing receipt comes back with `already: true`, exit 0,
+        // and NOTHING is written: failed_at is not refreshed. Every other non-approved case keeps the
+        // exit-3 refusal below: sent, skipped, a waiting draft with no failure recorded, a different
+        // reason or add-on, bare-vs-named in either direction, or no --reason at all (a missing --reason
+        // here is a status refusal, not exit 2, as a missing --url is on commands.sent; need(flag('reason'))
+        // stays in the approved path). A human who re-approved the draft makes the next report a NEW
+        // failure (the approved path); a draft revised or skipped after the report answers already: true
+        // only while the stored trio still matches, which records nothing.
+        if (d.status === 'waiting' && d.approved_at == null && d.failed_at != null) {
+          const reason = flag('reason');
+          const addon = rest.includes('--addon') ? flag('addon') : null;
+          if (reason != null && reason !== '' && reason === d.fail_reason
+              && addon !== undefined && addon !== '' && addon === (d.fail_addon ?? null)) {
+            await cli.query('rollback');
+            return out({ id: Number(id), status: 'waiting', already: true });
+          }
+        }
         await cli.query('rollback');
         console.error(`draft ${id} has status "${d.status}", not approved: there is no send attempt to report as failed`);
         process.exit(3);
@@ -1584,7 +1606,7 @@ const commands = {
   template render --campaign <id|name> --name <n> (--person <id> [--person <id> ...] | --all)   read-only preview, writes nothing: fills the stored template's {{field}} placeholders from each person's attributes and prints one {person, complete, text, missing} per person (text is null unless complete; an unknown person id is error "no such person"); exit 3 if any entry is incomplete or unknown
   pace [--network <network>] [--addon <name>] [--campaign <id>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network; --campaign: that campaign's own sent_24h, last_sent_at and mins_since_last, counting every send of its drafts whoever reported it, null/0 for a campaign that never sent, plus effective_cap, the daily cap in force after the ramp (null with no daily_cap); a non-integer id or a combination with --addon or --network is exit 2, an unknown campaign exit 3)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered; the identical report repeated (same --url and same --addon) answers exit 0 with already: true and the existing receipt)
-  failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)
+  failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered; the identical report repeated (same --reason and same --addon) answers exit 0 with already: true and writes nothing)
   inbound --network --text [--id --person --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes are given, which leave the status alone. Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
