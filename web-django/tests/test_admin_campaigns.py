@@ -10,7 +10,7 @@ whole of the campaign ops surface (knowledge scout-3 decision 3), and the
 question the spine exists to answer — "which campaign is this draft part of?" —
 is answered on the drafts changelist.
 
-Eleven claims, each the behaviour rather than a configuration tuple:
+Twelve claims, each the behaviour rather than a configuration tuple:
 
   1. the campaigns changelist renders a campaign's own columns, and its
      `status` filter narrows to one lifecycle state — the operator's way to
@@ -64,7 +64,13 @@ Eleven claims, each the behaviour rather than a configuration tuple:
      cap `soc approved` applies today (`daily_cap` stepped up in 24h days from the
      campaign's first SENT draft, on the database's clock; no ramp reads the cap
      itself, no cap reads the empty marker, a cap of 0 reads 0), the rule living
-     once in `social/campaign_cap.py` (`CampaignCapRuleTest` is its pure half).
+     once in `social/campaign_cap.py` (`CampaignCapRuleTest` is its pure half);
+ 12. the campaign's send window (`send_tz`, `send_from_hour`, `send_until_hour`,
+     `send_days`) is on the change form and in a `send window` column: a zone the
+     database does not know, hours without a zone or without each other, and from
+     >= until are FORM errors, an empty day selection stores NULL (never `'{}'`,
+     which would make the campaign never send), and an unedited save leaves a
+     window-less campaign window-less (`CampaignSendWindowTest`).
 
 Claim 4 is asserted here on the rendered form, and `campaigns.purpose` is also
 in the whole-set census of `tests/test_admin_empty_text_is_null.py`, which is
@@ -128,6 +134,7 @@ CAMPAIGNS_LISTING = {
         'ramp_days',
         'cap_now',
         'min_gap_min',
+        'send_window',
         'sent_24h',
         'last_sent',
         'created_at',
@@ -250,7 +257,39 @@ print(json.dumps({
         'description': getattr(model_admin.cap_now, 'short_description', None),
         'ordering': getattr(model_admin.cap_now, 'admin_order_field', None),
     },
+    'send_window': {
+        'description': getattr(model_admin.send_window, 'short_description', None),
+        'ordering': getattr(model_admin.send_window, 'admin_order_field', None),
+    },
 }))
+"""
+
+# The four send-window fields as the model declares them: the column each maps,
+# whether it admits NULL and BLANK, and which range validators it carries (the
+# form's half of the database's CHECKs).
+READ_SEND_WINDOW_FIELDS = """
+import json
+import django
+django.setup()
+from django.contrib.postgres.fields import ArrayField
+from social.models import Campaigns
+
+out = {}
+for name in ('send_tz', 'send_from_hour', 'send_until_hour', 'send_days'):
+    field = Campaigns._meta.get_field(name)
+    out[name] = {
+        'db_column': field.column,
+        'null': field.null,
+        'blank': field.blank,
+        'default': field.has_default(),
+        'type': type(field).__name__,
+        'base': type(field.base_field).__name__ if isinstance(field, ArrayField) else None,
+        'validators': sorted(
+            [type(v).__name__, v.limit_value] for v in field.validators
+            if hasattr(v, 'limit_value')
+        ),
+    }
+print(json.dumps(out))
 """
 
 # `setup_test_environment()` is what puts `testserver` into ALLOWED_HOSTS,
@@ -543,11 +582,16 @@ rendered = form_payload(page.content.decode('utf-8'), 'campaigns_form')
 
 payload = dict(rendered)
 payload.update(overrides)
+# A browser sends nothing for a checkbox the operator unticked; `drop` is how a
+# test unticks one that the page rendered ticked.
+for key in json.loads(os.environ.get('PROBE_DROP', '[]')):
+    payload.pop(key, None)
 payload['_save'] = 'Save'
 response = client.post(url, payload)
 print(json.dumps({
     'get_status': page.status_code,
     'rendered_fields': list(rendered),
+    'rendered': rendered,
     'status': response.status_code,
     'errors': errors_of(response.content.decode('utf-8')) if response.status_code == 200 else [],
 }, ensure_ascii=False))
@@ -696,6 +740,34 @@ class CampaignsAdminIsRegisteredTest(unittest.TestCase):
             with self.subTest(column=column):
                 self.assertEqual(self.admin[column]['description'], label)
                 self.assertEqual(self.admin[column]['ordering'], ordering)
+
+    def test_the_send_window_column_has_a_header_and_is_not_sortable(self):
+        # Sorting by a neighbouring annotation would order campaigns by the
+        # wrong thing silently, and a window is a state, not a number.
+        self.assertEqual(self.admin['send_window']['description'], 'send window')
+        self.assertIsNone(self.admin['send_window']['ordering'])
+
+    def test_the_four_send_window_fields_are_declared_like_their_columns(self):
+        result = run_probe(
+            READ_SEND_WINDOW_FIELDS, DATABASE_URL=DUMMY_DATABASE_URL, SECRET_KEY=DUMMY_SECRET
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields = json.loads(result.stdout)
+        for name, type_name, validators in (
+            ('send_tz', 'TextField', []),
+            ('send_from_hour', 'IntegerField', [['MaxValueValidator', 23], ['MinValueValidator', 0]]),
+            ('send_until_hour', 'IntegerField', [['MaxValueValidator', 24], ['MinValueValidator', 1]]),
+            ('send_days', 'ArrayField', []),
+        ):
+            with self.subTest(field=name):
+                field = fields[name]
+                self.assertEqual(field['db_column'], name)
+                self.assertEqual(field['type'], type_name)
+                self.assertTrue(field['null'], 'NULL is "no rule": the column has no default')
+                self.assertTrue(field['blank'], 'a blank form value must be accepted')
+                self.assertFalse(field['default'], 'a default would invent a rule')
+                self.assertEqual(field['validators'], validators)
+        self.assertEqual(fields['send_days']['base'], 'TextField')
 
     def test_it_inherits_the_empty_text_guard_and_not_the_frozen_key_one(self):
         # `purpose` is nullable, so an emptied textarea must store NULL; the
@@ -2343,6 +2415,211 @@ class CampaignSendingLimitsTest(CampaignChangelistTestCase):
             result['status'], 302, f'the save must redirect, not re-render: {result["errors"]}'
         )
         self.assertIsNone(_campaign(live_id)['ramp_days'], 'a blank ramp_days must store NULL, not 0')
+
+
+WINDOW_COLUMNS = ('send_tz', 'send_from_hour', 'send_until_hour', 'send_days')
+NO_WINDOW = {'send_tz': None, 'send_from_hour': None, 'send_until_hour': None, 'send_days': None}
+
+
+def _window(campaign_id):
+    row = _campaign(campaign_id)
+    return {column: row[column] for column in WINDOW_COLUMNS}
+
+
+class CampaignSendWindowTest(CampaignChangelistTestCase):
+    """Claim 12: the send window, set and read back on the admin.
+
+    The four columns are what `soc approved` reads to decide WHEN a campaign is
+    handed out (`CAMPAIGN_SEND_WINDOW_SQL`). All four NULL is "no rule", and the
+    form must never turn that into a rule by accident: `'{}'` in `send_days`
+    matches no day, so a campaign whose NULL array was rewritten as `'{}'` by an
+    unedited save would silently stop sending.
+    """
+
+    def tearDown(self):
+        if database is not None:
+            database.sql(
+                'update campaigns set send_tz = null, send_from_hour = null,'
+                ' send_until_hour = null, send_days = null where id in (%s, %s)',
+                (live_id, paused_id),
+            )
+
+    def save(self, overrides, drop=()):
+        result = self.probe(
+            RENDER_AND_POST_ERRORS,
+            PROBE_ROUTE='admin:social_campaigns_change',
+            PROBE_ARGS=json.dumps([str(live_id)]),
+            PROBE_OVERRIDES=json.dumps(overrides),
+            PROBE_DROP=json.dumps(list(drop)),
+        )
+        self.assertEqual(result['get_status'], 200, 'the change form must render')
+        # `send_days` is a checkbox set: unticked, a browser submits nothing, so it is
+        # not among the rendered fields of a campaign without days.
+        for column in WINDOW_COLUMNS[:3]:
+            self.assertIn(column, result['rendered_fields'], result['rendered_fields'])
+        return result
+
+    def assertSaved(self, result):
+        self.assertEqual(
+            result['status'], 302, f'the save must redirect, not re-render: {result["errors"]}'
+        )
+
+    def assertRefused(self, result, message):
+        self.assertEqual(result['status'], 200, 'a refused save re-renders the form')
+        self.assertIn(message, ' | '.join(result['errors']), result['errors'])
+        self.assertEqual(_window(live_id), NO_WINDOW, 'a refused save must store nothing')
+
+    def test_an_unedited_save_of_a_window_less_campaign_leaves_all_four_null(self):
+        # The array is the trap: an unticked checkbox set submits nothing, and
+        # a naive `[]` would be stored as '{}' (`= any('{}')` is false, so the
+        # campaign would never send). NULL = every day.
+        self.assertEqual(_window(live_id), NO_WINDOW)
+        self.assertSaved(self.save({}))
+        self.assertEqual(_window(live_id), NO_WINDOW)
+
+    def test_a_window_saved_in_any_order_is_stored_in_week_order_and_round_trips(self):
+        self.assertSaved(
+            self.save(
+                {
+                    'send_tz': 'Europe/Berlin',
+                    'send_from_hour': '9',
+                    'send_until_hour': '17',
+                    'send_days': ['fri', 'mon', 'thu', 'tue', 'wed'],
+                }
+            )
+        )
+        stored = {
+            'send_tz': 'Europe/Berlin',
+            'send_from_hour': 9,
+            'send_until_hour': 17,
+            'send_days': ['mon', 'tue', 'wed', 'thu', 'fri'],
+        }
+        self.assertEqual(_window(live_id), stored)
+        # What the page then renders is what a second, unedited save submits:
+        # the stored window must survive it (the ticked boxes come back).
+        again = self.save({})
+        self.assertSaved(again)
+        self.assertEqual(_window(live_id), stored)
+        self.assertEqual(
+            again['rendered']['send_days'],
+            ['mon', 'tue', 'wed', 'thu', 'fri'],
+            'the form must render the stored days ticked',
+        )
+
+    def test_clearing_every_day_stores_null_not_an_empty_array(self):
+        database.sql(
+            "update campaigns set send_tz = 'UTC', send_from_hour = 8, send_until_hour = 20,"
+            " send_days = array['mon','tue'] where id = %s",
+            (live_id,),
+        )
+        self.assertSaved(self.save({}, drop=['send_days']))
+        self.assertEqual(
+            _window(live_id),
+            {'send_tz': 'UTC', 'send_from_hour': 8, 'send_until_hour': 20, 'send_days': None},
+            'no day ticked must store NULL (every day): an empty array would never send',
+        )
+
+    def test_clearing_the_zone_hours_and_days_together_stores_null_in_all_four(self):
+        database.sql(
+            "update campaigns set send_tz = 'UTC', send_from_hour = 8, send_until_hour = 20,"
+            " send_days = array['sat'] where id = %s",
+            (live_id,),
+        )
+        self.assertSaved(
+            self.save(
+                {'send_tz': '', 'send_from_hour': '', 'send_until_hour': ''}, drop=['send_days']
+            )
+        )
+        self.assertEqual(_window(live_id), NO_WINDOW, 'a blank zone must be NULL, not an empty string')
+
+    def test_a_zone_alone_is_a_window_open_all_day_every_day(self):
+        self.assertSaved(self.save({'send_tz': 'Asia/Tokyo'}))
+        self.assertEqual(_window(live_id), {**NO_WINDOW, 'send_tz': 'Asia/Tokyo'})
+
+    def test_a_zone_the_database_does_not_know_is_a_form_error(self):
+        self.assertRefused(
+            self.save({'send_tz': 'Mars/Olympus_Mons'}), 'Not a time zone the database knows'
+        )
+
+    def test_hours_without_a_zone_are_a_form_error(self):
+        self.assertRefused(
+            self.save({'send_from_hour': '9', 'send_until_hour': '17'}), 'Give a time zone'
+        )
+
+    def test_days_without_a_zone_are_a_form_error(self):
+        self.assertRefused(self.save({'send_days': ['mon', 'tue']}), 'Give a time zone')
+
+    def test_only_one_of_the_two_hours_is_a_form_error(self):
+        for overrides in (
+            {'send_tz': 'UTC', 'send_from_hour': '9'},
+            {'send_tz': 'UTC', 'send_until_hour': '17'},
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertRefused(self.save(overrides), 'Give both hours or neither')
+
+    def test_a_start_hour_not_before_the_end_hour_is_a_form_error(self):
+        # No wrap past midnight: 22-6 is refused, and so is the empty window 9-9.
+        for start, end in (('17', '9'), ('9', '9'), ('22', '6')):
+            with self.subTest(start=start, end=end):
+                self.assertRefused(
+                    self.save({'send_tz': 'UTC', 'send_from_hour': start, 'send_until_hour': end}),
+                    'must be after the start hour',
+                )
+
+    def test_a_start_of_24_and_an_end_of_0_are_form_errors_not_check_violations(self):
+        result = self.save({'send_tz': 'UTC', 'send_from_hour': '24', 'send_until_hour': '0'})
+        self.assertRefused(result, 'less than or equal to 23')
+        self.assertIn('greater than or equal to 1', ' | '.join(result['errors']), result['errors'])
+
+    def test_an_end_of_24_is_midnight_and_is_accepted(self):
+        self.assertSaved(
+            self.save({'send_tz': 'UTC', 'send_from_hour': '0', 'send_until_hour': '24'})
+        )
+        self.assertEqual(
+            _window(live_id),
+            {**NO_WINDOW, 'send_tz': 'UTC', 'send_from_hour': 0, 'send_until_hour': 24},
+        )
+
+    def test_the_changelist_cell_reads_the_window_and_the_empty_marker_without_one(self):
+        database.sql(
+            "update campaigns set send_tz = 'Europe/Berlin', send_from_hour = 9,"
+            " send_until_hour = 17, send_days = array['mon','tue','wed','thu','fri']"
+            " where id = %s",
+            (paused_id,),
+        )
+        cells = {
+            self.campaign_cell(row, 'name'): self.campaign_cell(row, 'send_window')
+            for row in self.campaign_rows()
+        }
+        self.assertEqual(cells[PAUSED_CAMPAIGN], 'Europe/Berlin 09-17 mon-fri')
+        self.assertEqual(cells[LIVE_CAMPAIGN], '-', 'no send_tz is no window: the empty marker')
+
+    def test_a_null_half_reads_any_hour_or_every_day_and_days_read_as_runs(self):
+        for sql, expected in (
+            ("send_tz = 'Asia/Tokyo'", 'Asia/Tokyo any hour every day'),
+            (
+                "send_tz = 'UTC', send_from_hour = 0, send_until_hour = 24,"
+                " send_days = array['mon','wed','fri']",
+                'UTC 00-24 mon,wed,fri',
+            ),
+            (
+                "send_tz = 'UTC', send_days = array['mon','fri','sat','sun']",
+                'UTC any hour mon,fri-sun',
+            ),
+            ("send_tz = 'UTC', send_days = array[]::text[]", 'UTC any hour no day'),
+        ):
+            with self.subTest(expected=expected):
+                database.sql(f'update campaigns set {sql} where id = %s', (paused_id,))
+                cells = {
+                    self.campaign_cell(row, 'name'): self.campaign_cell(row, 'send_window')
+                    for row in self.campaign_rows()
+                }
+                self.assertEqual(cells[PAUSED_CAMPAIGN], expected)
+                database.sql(
+                    'update campaigns set send_tz = null, send_from_hour = null,'
+                    ' send_until_hour = null, send_days = null where id = %s',
+                    (paused_id,),
+                )
 
 
 if __name__ == '__main__':

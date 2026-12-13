@@ -56,6 +56,7 @@ from django import forms
 from django.contrib import admin
 from django.contrib.admin.utils import display_for_value
 from django.core.exceptions import ValidationError
+from django.db import connection
 from django.db.models import (
     Count,
     DurationField,
@@ -1049,6 +1050,121 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         return 'waiting on them'
 
 
+SEND_DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
+
+
+def _timezone_is_known(name):
+    """Whether the DATABASE knows `name` as a time zone (`pg_timezone_names`).
+
+    The same check `soc campaign --send-tz` makes, for the same reason: the
+    hand-out reads the zone with `at time zone`, and a name the database does
+    not know would fail that query for the whole queue, not just this
+    campaign. A CHECK cannot read a view, so the form is where it is asked.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute('select 1 from pg_timezone_names where name = %s', [name])
+        return cursor.fetchone() is not None
+
+
+def _send_days_text(days):
+    """`days` (week order) as a cell: runs of three or more as `mon-fri`, the rest as names.
+
+    `['mon', 'tue', 'wed', 'thu', 'fri']` reads `mon-fri`, `['mon', 'wed', 'fri']`
+    reads `mon,wed,fri`, and a set that wraps the weekend reads as its two runs
+    (`mon,fri-sun`), which is the stored set exactly.
+    """
+    runs = []
+    for day in days:
+        index = SEND_DAYS.index(day) if day in SEND_DAYS else None
+        if runs and index is not None and runs[-1][1] == index - 1:
+            runs[-1][1] = index
+        else:
+            runs.append([index if index is not None else day, index])
+    parts = []
+    for first, last in runs:
+        if isinstance(first, str):  # a value outside mon..sun: shown as stored, never dropped
+            parts.append(first)
+        elif last - first >= 2:
+            parts.append(f'{SEND_DAYS[first]}-{SEND_DAYS[last]}')
+        else:
+            parts.extend(SEND_DAYS[first : last + 1])
+    return ','.join(parts)
+
+
+class CampaignAdminForm(forms.ModelForm):
+    """The campaign's change form: the send window's cross-field rules.
+
+    `soc campaign` refuses a malformed window before it writes anything
+    (`sendHoursFlag`, `sendDaysFlag` and the zone checks in `bin/soc.mjs`);
+    this form refuses the same things as FORM errors, so a bad window never
+    reaches the database's CHECKs as an `IntegrityError` page and never
+    reaches the hand-out as a query that fails:
+
+      * `send_tz` must be a zone the database knows (`_timezone_is_known`);
+      * the hours are a pair — both or neither — and `from < until` (the
+        window does not wrap midnight). The 0..23 / 1..24 ranges are the
+        model's validators;
+      * hours or days without a zone are refused, judged on what the row would
+        hold AFTER this save, which is what the form submits in full.
+
+    ⚠️ `send_days` is a checkbox set, and an EMPTY selection stores NULL, never
+    an empty array: the hand-out tests `= any(send_days)`, which is false for
+    `'{}'`, so an empty array would make the campaign never send, while NULL
+    is every day. A change form submits every field, so without this an
+    unedited save of any campaign with no window would rewrite its NULL as
+    `'{}'`. `EmptyTextIsNullAdmin` covers the blank `send_tz` but not an array.
+    The days are stored in week order, so the same set always reads the same.
+    """
+
+    send_days = forms.MultipleChoiceField(
+        choices=[(day, day) for day in SEND_DAYS],
+        widget=forms.CheckboxSelectMultiple,
+        required=False,
+        label='Send days',
+        help_text='Days of the week, in the send time zone. None ticked is every day.',
+    )
+
+    class Meta:
+        model = Campaigns
+        fields = '__all__'
+
+    def clean_send_days(self):
+        picked = self.cleaned_data['send_days']
+        days = [day for day in SEND_DAYS if day in picked]
+        return days or None
+
+    def clean(self):
+        cleaned = super().clean()
+        tz = cleaned.get('send_tz')
+        start = cleaned.get('send_from_hour')
+        end = cleaned.get('send_until_hour')
+        days = cleaned.get('send_days')
+        if tz and not _timezone_is_known(tz):
+            self.add_error(
+                'send_tz',
+                'Not a time zone the database knows: use an IANA name such as Europe/Berlin.',
+            )
+        # Hours are a pair. A field that already failed its own check is absent
+        # from `cleaned`, and then there is nothing more to say about the pair.
+        if 'send_from_hour' in cleaned and 'send_until_hour' in cleaned:
+            if (start is None) != (end is None):
+                self.add_error(
+                    'send_until_hour' if end is None else 'send_from_hour',
+                    'Give both hours or neither: the window is from one hour until another.',
+                )
+            elif start is not None and 0 <= start <= 23 and 1 <= end <= 24 and start >= end:
+                self.add_error(
+                    'send_until_hour',
+                    'The end hour must be after the start hour: a window does not wrap past midnight.',
+                )
+        if not tz and 'send_tz' in cleaned and (start is not None or end is not None or days):
+            self.add_error(
+                'send_tz',
+                'Give a time zone: send hours and days are read in it, and mean nothing without one.',
+            )
+        return cleaned
+
+
 @admin.register(Campaigns)
 class CampaignsAdmin(EmptyTextIsNullAdmin):
     """Where campaigns are created and their lifecycle is moved.
@@ -1070,6 +1186,15 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     the rolling 24h send count are what make that refusal readable — a ramped
     campaign reading cap 30 with 6 sent is held by its `cap now` of 6.
 
+    The campaign's send window — `send_tz`, `send_from_hour`, `send_until_hour`,
+    `send_days`, which `soc approved` reads to decide WHEN it hands the
+    campaign's drafts out — is set here too, as an alternative to
+    `soc campaign --send-tz/--send-hours/--send-days`, and the one-cell `send
+    window` column beside `min_gap_min` reads it back (`Europe/Berlin 09-17
+    mon-fri`). `CampaignAdminForm` carries its rules: a zone the database
+    knows, the hours as a pair with from before until, hours or days only with
+    a zone, and an empty day selection stored as NULL, never `'{}'`.
+
     It is also where a campaign's *progress* is read. The three draft-first
     surfaces (the queue card, the drafts and interactions changelists) answer
     "which campaign is this draft part of?"; standing on a campaign, the
@@ -1086,6 +1211,7 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     the same row.
     """
 
+    form = CampaignAdminForm
     list_display = (
         'id',
         'name',
@@ -1102,6 +1228,7 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         'ramp_days',
         'cap_now',
         'min_gap_min',
+        'send_window',
         'sent_24h',
         'last_sent',
         'created_at',
@@ -1313,6 +1440,31 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
         DATABASE's clock in `get_queryset`'s one statement (see there).
         """
         return campaign_cap.cap_now(obj.daily_cap, obj.ramp_days, obj.since_first_send)
+
+    @admin.display(description='send window')
+    def send_window(self, obj):
+        """When this campaign may send: `Europe/Berlin 09-17 mon-fri`.
+
+        Zone, then the local hours `from-until` (until exclusive, so `09-17` is
+        open to 16:59), then the days. The empty marker when `send_tz` is NULL:
+        no window, no default zone, the campaign sends at any hour. Under a
+        zone a NULL half reads `any hour` / `every day`; a stored empty day
+        array (which the form never writes) reads `no day`, because that is
+        what the hand-out does with it. A state, not a verdict: whether the
+        window is open right now is `soc pace --campaign`'s `send_window_open`.
+        Not sortable.
+        """
+        if obj.send_tz is None:
+            return None
+        if obj.send_from_hour is None or obj.send_until_hour is None:
+            hours = 'any hour'
+        else:
+            hours = f'{obj.send_from_hour:02d}-{obj.send_until_hour:02d}'
+        if obj.send_days is None:
+            days = 'every day'
+        else:
+            days = _send_days_text(obj.send_days) or 'no day'
+        return f'{obj.send_tz} {hours} {days}'
 
     @admin.display(description='sent, last 24h', ordering='sent_24h_total')
     def sent_24h(self, obj):

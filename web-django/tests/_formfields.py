@@ -20,6 +20,8 @@ Django's:
     the operator clicked and no other, so the caller adds the one it means
     (`{'_save': '...'}`) instead of this helper guessing which of the admin's
     submit buttons was pressed.
+  * several ticked checkboxes under one name (a checkbox set) come back as a list of their
+    values, which the Django test client posts as repeated fields;
   * an unchecked checkbox or radio contributes nothing, and a `<select>` with
     no `selected` option contributes its first option — which is what a
     browser submits for a list the operator never touched.
@@ -92,6 +94,16 @@ class _FormReader(HTMLParser):
             if kind in _SKIPPED_INPUT_TYPES:
                 return
             if kind in ('checkbox', 'radio') and 'checked' not in attributes:
+                return
+            name = attributes.get('name', '')
+            if kind == 'checkbox' and self._fields is not None and name in self._fields:
+                # A checkbox SET (`CheckboxSelectMultiple`) submits every ticked box under one
+                # name; keeping only the last would silently untick the rest on a re-save.
+                ticked = self._fields[name]
+                self._fields[name] = [
+                    *(ticked if isinstance(ticked, list) else [ticked]),
+                    attributes.get('value', ''),
+                ]
                 return
             self._record(attributes.get('name', ''), attributes.get('value', ''))
         elif tag == 'textarea':
