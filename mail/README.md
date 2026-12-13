@@ -105,7 +105,11 @@ whole message is refused; no recipient is silently dropped.
 same To/Cc addresses it would send to; with the default `suppressed=()` behaviour is unchanged.
 
 Persistence is the caller's job: this package keeps no suppression list, the set must be rebuilt
-or stored by the caller (storing it is a later slice, once the ledger has an address column). The
+or stored by the caller. The ledger's contact points can supply it: `node bin/soc.mjs suppressed >
+ledger-suppressed.txt` writes the `bounced` and `opted_out` addresses of the `email` channel (`--channel`
+selects another), lowercase, sorted, one per line, which is the format below. `soc suppressed` refuses
+(exit 3, nothing printed) when an address holds whitespace, a control character or a leading `#`, since
+this reader would misread it. The
 `send` command reads a set from a file (`--suppress-file`, one address per line), and `sync
 --suppress-out` appends newly bounced addresses to that same file (see "Sync pass").
 
@@ -116,6 +120,19 @@ PYTHONPATH=mail python3 -m scout_mail send batch.json                       # dr
 PYTHONPATH=mail python3 -m scout_mail send batch.json --send --limit 3 --min-gap-seconds 600 \
     --suppress-file suppressed.txt
 ```
+
+To suppress what the ledger knows, regenerate the file from it before each pass:
+
+```sh
+node bin/soc.mjs suppressed > ledger-suppressed.txt
+PYTHONPATH=mail python3 -m scout_mail send batch.json --send --suppress-file ledger-suppressed.txt
+```
+
+Limits: `soc suppressed` prints the whole list each run, so the file is rewritten whole. `send` takes ONE
+`--suppress-file`, so combining it with a file `sync --suppress-out` wrote is a manual
+`cat ledger-suppressed.txt sync-suppressed.txt | sort -u > suppressed.txt`. The reverse direction
+(a bounce found by `sync` becoming a `bounced` contact point) is not built: record it with `soc contact
+--status bounced`.
 
 `scout_mail.run_send_pass(items, config=None, *, send=False, suppressed=(), limit=None,
 min_gap_seconds=0, initial_wait_seconds=0, deliver_fn=deliver, sleep=time.sleep, on_sent=None, on_delivered=None)` composes `build_message`, the suppression

@@ -244,7 +244,10 @@ record rolls back everything and exits 1.
 | `posts.jsonl` | `person` (must already be in `people`), `url`, `kind` (`post`, `comment` or `repost`) | `id` — carry it only for a dump's own post. Without it the post is keyed by its `url`, and a re-run keeps the one already in the database. `text`, `published_at`, `reactions`, `comments`, `parent_url` → NULL (a missing date stays missing, it is never filled with now); `collected_at` → now |
 
 Contact points (`soc contact`, `soc contacts`) are storage only: one address belongs to one person, and
-nothing reads them to approve or send. Collecting addresses stays outside Scout.
+nothing reads them to approve or send. The one read is `soc suppressed [--channel <c>]` (default `email`),
+for suppression only: it prints the `bounced` and `opted_out` addresses, lowercase, sorted, one per line,
+the file `scout_mail send --suppress-file` reads (see `mail/README.md`); `soc approved` and the queue are
+unchanged. Collecting addresses stays outside Scout.
 
 A draft you write yourself has no `id`: it is inserted as a new row unless a draft with the same
 `network`, `kind`, `target_person`, `body` and `campaign_id` already exists (NULL matches NULL), in
