@@ -131,8 +131,11 @@ PYTHONPATH=mail python3 -m scout_mail send batch.json --send --suppress-file led
 Limits: `soc suppressed` prints the whole list each run, so the file is rewritten whole. `send` takes ONE
 `--suppress-file`, so combining it with a file `sync --suppress-out` wrote is a manual
 `cat ledger-suppressed.txt sync-suppressed.txt | sort -u > suppressed.txt`. The reverse direction
-(a bounce found by `sync` becoming a `bounced` contact point) is not built: record it with `soc contact
---status bounced`.
+(a bounce found by `sync` becoming a `bounced` contact point) is `node bin/soc.mjs bounced --file
+sync-suppressed.txt` (`--file -` reads stdin, `--channel` defaults to `email`, `--reason` replaces the default
+status reason). It marks the `active` contact points of the file's addresses `bounced`, leaves `bounced` and
+`opted_out` ones as they are, creates nothing for an address the ledger does not know (it is listed under
+`unknown`), and prints `{channel, count, updated, already, opted_out, unknown}`; a re-run changes nothing.
 
 `scout_mail.run_send_pass(items, config=None, *, send=False, suppressed=(), limit=None,
 min_gap_seconds=0, initial_wait_seconds=0, deliver_fn=deliver, sleep=time.sleep, on_sent=None, on_delivered=None)` composes `build_message`, the suppression
