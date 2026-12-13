@@ -189,7 +189,7 @@ The row is the whole of it. The draft's status (it is `approved` by construction
 `question` for the approver and the limits are not in the row. An add-on reads **its own** figures
 with `soc pace --addon <name>` and the registry with `soc addons`, and a campaign's status and limits
 with `soc campaigns`. A campaign's **figures** — how much it has sent, and how recently — are in no
-row: read them with `soc pace --campaign <id>`.
+row: read the rolling 24h ones with `soc pace --campaign <id>` and the lifetime ones (drafts, sent, skipped, people contacted, replied, needing a reply) with `soc progress [--campaign <id|name>]`.
 [What version 1 does not promise](#what-version-1-does-not-promise) says how to tell a campaign at its cap from one inside its gap.
 
 The hand-out is a read, not a lease. Nothing is reserved: two calls in a row return the same rows,
