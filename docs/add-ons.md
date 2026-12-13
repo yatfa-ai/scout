@@ -521,6 +521,19 @@ nothing. A line without an `id` gets the same derived id the flag form gives the
 reply reported once with flags and once in a file is one row. That derived id carries the minute, so
 give every line its own `id` when a retry may come more than a minute later.
 
+## Importers and enrichers
+
+The commands above cover work going out and results coming back. An importer or enricher (an add-on
+that files posts it collected) is named with `soc post --addon <name>`: the name is stored on the
+post (`posts.addon`), an unregistered name is exit 3 (`add-on "x" is not registered: run soc addon
+--name "x" first`) before anything is written, and a trailing `--addon` with no value is exit 2.
+Naming a **paused** add-on is still accepted: the registry's stop sits on the hand-out alone. The
+same url filed again by another registered add-on is re-attributed to it; filed again with no
+`--addon` it keeps the stored name. `soc posts --addon <name>` lists only that add-on's posts, and
+the name is exported and restored with the posts. `soc person` and `soc contact` do not take
+`--addon` yet; they are the next slices. This is storage only: `soc post` is not one of the eight
+commands, so `contract_version` is untouched.
+
 ## Exit codes and streams
 
 | Code | Meaning | stdout | stderr |

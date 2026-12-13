@@ -404,7 +404,7 @@ test('soc export writes posts.jsonl with every column of every post', T, async t
   assert.equal(r.code, 0, r.output);
   const rows = fs.readFileSync(path.join(exportDir, 'posts.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.equal(rows.length, await postCount());
-  assert.deepEqual(Object.keys(rows[0]).sort(), ['collected_at', 'comments', 'id', 'kind', 'parent_url', 'person', 'published_at', 'reactions', 'text', 'url']);
+  assert.deepEqual(Object.keys(rows[0]).sort(), ['addon', 'collected_at', 'comments', 'id', 'kind', 'parent_url', 'person', 'published_at', 'reactions', 'text', 'url']);
 });
 
 test('export then import into a fresh database returns every column of every post identical', T, async t => {
