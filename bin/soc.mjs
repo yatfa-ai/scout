@@ -1542,8 +1542,9 @@ const commands = {
   // soc contacts [--person <id>] [--channel c] [--status s] [--address a] [--limit n]
   //
   // CONTACT POINTS (`contact_points`, schema.sql): where a person can be reached. STORAGE ONLY --
-  // nothing reads a row to render, approve or send, and neither command is in CONTRACT_FLAGS (they
-  // are the operator's console, not the add-on contract, so contract_version is untouched).
+  // nothing reads a row to render, approve or send (the one read is `soc suppressed`, below, and it
+  // is for suppression only), and neither command is in CONTRACT_FLAGS (they are the operator's
+  // console, not the add-on contract, so contract_version is untouched).
   // `soc contact` upserts on (channel, lower(address)). The address is stored trimmed, otherwise as
   // given. A re-run refreshes label, status and reason ONLY where the flag is given (coalesce) and
   // never changes the person: the same address under a DIFFERENT person is refused with exit 3
@@ -1640,6 +1641,38 @@ const commands = {
     out(rows.map(r => ({ ...r, id: Number(r.id) })));
   },
 
+  // soc suppressed [--channel <c>]
+  //
+  // The addresses `scout_mail send --suppress-file` must not mail: every contact point of the channel
+  // (default `email`) whose status is `bounced` or `opted_out`, lowercased, de-duplicated, sorted,
+  // one per line, PLAIN TEXT with no header -- exactly the file format scout_mail's
+  // `_read_address_file` reads (strip each line; skip blank lines and lines starting with `#`).
+  // Read-only, and the ONLY command that reads contact_points for anything but listing them: it
+  // feeds suppression, never `soc approved` or the queue. Not in CONTRACT_FLAGS (operator console,
+  // contract_version untouched). A bad --channel token is exit 2 before any query. An address the
+  // mail reader would misread -- whitespace or a control character anywhere in it, or a leading `#`
+  // -- is REFUSED (exit 3, nothing on stdout, the contact point ids on stderr) rather than omitted
+  // or mangled: a silently dropped suppression is an address that gets mailed.
+  async suppressed() {
+    const channel = rest.includes('--channel') ? need(flag('channel'), '--channel <c>') : 'email';
+    if (!CONTACT_CHANNEL.test(channel)) {
+      console.error(`--channel "${channel}": expected a lowercase token matching [a-z][a-z0-9_-]*`);
+      process.exit(2);
+    }
+    const rows = await q(
+      `select id, lower(address) as address from contact_points
+        where channel = $1 and status in ('bounced', 'opted_out') order by id`, [channel]);
+    const unreadable = rows.filter(r => /[\s\u0000-\u001f\u007f-\u009f]/.test(r.address) || r.address.startsWith('#'));
+    if (unreadable.length) {
+      console.error(`refusing to print: ${unreadable.length} ${channel} address(es) the send suppress-file reader would misread `
+        + `(whitespace, a control character or a leading #); fix or remove contact point id(s) `
+        + unreadable.map(r => Number(r.id)).join(', '));
+      process.exit(3);
+    }
+    const addresses = [...new Set(rows.map(r => r.address))].sort();
+    if (addresses.length) process.stdout.write(addresses.join('\n') + '\n');
+  },
+
   // soc export — JSONL backup into the data directory (SCOUT_DATA_DIR, default ./data)
   async export() {
     const dir = flag('dir', db.dataDir);
@@ -1697,6 +1730,7 @@ const commands = {
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at; --since is inclusive and drops undated rows; --limit defaults to 50, max 500 (exit 2 otherwise)
   contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>]   store where a person can be reached (storage only: nothing reads it to approve or send); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or a bad status is exit 2
   contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id (--address: case-insensitive exact match; --limit 1..1000, default 100)
+  suppressed [--channel <c>]   read-only plain text, not JSON: the bounced and opted_out contact addresses of a channel (default email), lowercase, sorted, one per line, nothing when there are none -- the file for \`scout_mail send --suppress-file\`; an address that file's reader would misread (whitespace, a control character, a leading #) is exit 3 naming the contact point ids, with nothing printed; a bad --channel is exit 2
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);
   },
 };
