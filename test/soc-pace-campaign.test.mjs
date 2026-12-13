@@ -14,6 +14,10 @@
 //   * refusals: non-integer (exit 2), combined with --addon or --network (exit 2), missing value
 //     (exit 2), an integer naming no campaign (exit 3); one line on stderr, nothing on stdout.
 //   * the hand-out for a campaign under its cap is unchanged.
+//   * `effective_cap`, the fourth and trailing key, is the same expression the hand-out trims on
+//     (bin/soc.mjs CAMPAIGN_EFFECTIVE_CAP_SQL): daily_cap with no ramp, null with no daily_cap, 0
+//     stays 0, 30 over 5 days reads 6 / 18 / 30 with the first send 0h / 49h / 100h ago, and the
+//     number it implies agrees with the rows the hand-out actually returns.
 //
 // Runner: node:test with a scratch database; skipped honestly with no live Postgres.
 import test, { before, after } from 'node:test';
@@ -182,7 +186,8 @@ test('pace --campaign reports the same sent_24h the hand-out trimmed on: cap 2 w
   assert.deepEqual(handout, [], 'the campaign is at its cap, so the hand-out withholds its approved draft');
 
   const p = await paceOf(c);
-  assert.deepEqual(Object.keys(p), ['sent_24h', 'last_sent_at', 'mins_since_last'], 'the same three keys, in the same order, as --addon');
+  assert.deepEqual(Object.keys(p), ['sent_24h', 'last_sent_at', 'mins_since_last', 'effective_cap'], 'the three --addon keys in the same order, then effective_cap trailing');
+  assert.equal(p.effective_cap, 2, 'no ramp: the effective cap is the daily cap');
   assert.equal(p.sent_24h, 2, 'the figure the trim used');
   assert.equal(typeof p.last_sent_at, 'string');
   assert.equal(p.mins_since_last, 0);
@@ -227,11 +232,11 @@ test('pace --campaign for a campaign that never sent prints sent_24h 0 and null 
   const fresh = await campaign('Never sent');
   const paused = await campaign('Paused', 'paused');
   const done = await campaign('Done', 'done');
-  assert.deepEqual(await paceOf(fresh), { sent_24h: 0, last_sent_at: null, mins_since_last: null });
+  assert.deepEqual(await paceOf(fresh), { sent_24h: 0, last_sent_at: null, mins_since_last: null, effective_cap: null });
   await sendIn(paused, 'sent before the pause', 5);
   await sql(`update campaigns set status = 'paused' where id = $1`, [paused]);
   assert.equal((await paceOf(paused)).sent_24h, 1);
-  assert.deepEqual(await paceOf(done), { sent_24h: 0, last_sent_at: null, mins_since_last: null });
+  assert.deepEqual(await paceOf(done), { sent_24h: 0, last_sent_at: null, mins_since_last: null, effective_cap: null });
 });
 
 test('pace --campaign refuses a non-integer, a missing value and a combination with --addon or --network at exit 2, and an unknown campaign at exit 3', { timeout: 60_000 }, async t => {
@@ -264,4 +269,79 @@ test('the hand-out for a campaign under its cap is unchanged by pace --campaign 
   assert.deepEqual(rows.map(r => Number(r.id)), [d1, d2], 'cap 3 minus 1 sent leaves a balance of 2, oldest first');
   assert.ok(!rows.some(r => Number(r.id) === d3));
   assert.ok(!('sent_24h' in rows[0]) && !('last_sent_at' in rows[0]), 'no figure leaks into the hand-out row');
+});
+
+const withRamp = (id, rampDays) => sql('update campaigns set ramp_days = $2 where id = $1', [id, rampDays]);
+
+test('pace --campaign effective_cap with no ramp equals daily_cap, with no daily_cap is null (key present), and a daily_cap of 0 stays 0', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  const capped = await campaign('Capped', 'active', 30);
+  const uncapped = await campaign('Uncapped');
+  const zero = await campaign('Zero', 'active', 0);
+  assert.strictEqual((await paceOf(capped)).effective_cap, 30, 'an integer, not the string a bigint would be');
+  const u = await paceOf(uncapped);
+  assert.ok('effective_cap' in u, 'the key is present even when there is no cap');
+  assert.strictEqual(u.effective_cap, null);
+  assert.strictEqual((await paceOf(zero)).effective_cap, 0);
+  // a ramp changes none of the two edge cases: NULL stays NULL and 0 stays 0 through the arithmetic
+  const rampedUncapped = await campaign('Ramped uncapped');
+  await withRamp(rampedUncapped, 5);
+  const rampedZero = await campaign('Ramped zero', 'active', 0);
+  await withRamp(rampedZero, 5);
+  assert.strictEqual((await paceOf(rampedUncapped)).effective_cap, null);
+  assert.strictEqual((await paceOf(rampedZero)).effective_cap, 0);
+});
+
+test('pace --campaign effective_cap on a 30-over-5-days ramp reads 6, 18 and 30 with the first send 0h, 49h and 100h ago, and 6 for a campaign that never sent', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  const never = await campaign('Ramp never sent', 'active', 30);
+  await withRamp(never, 5);
+  assert.strictEqual((await paceOf(never)).effective_cap, 6, 'a never-sent campaign is on ramp day 1, as in the hand-out');
+
+  const expected = [[0, 6], [49 * 60, 18], [100 * 60, 30]];
+  for (const [minutesAgo, cap] of expected) {
+    const c = await campaign(`Ramp first send ${minutesAgo}`, 'active', 30);
+    await withRamp(c, 5);
+    await sendIn(c, `first send ${minutesAgo} minutes ago`, minutesAgo);
+    const p = await paceOf(c);
+    assert.strictEqual(p.effective_cap, cap, `first send ${minutesAgo / 60}h ago`);
+    assert.deepEqual(Object.keys(p), ['sent_24h', 'last_sent_at', 'mins_since_last', 'effective_cap']);
+  }
+});
+
+test('pace --campaign agrees with the hand-out on a ramp: 6 sends and 3 approved drafts hand out nothing at cap 6, and once the clock is past day 2 (cap 12) the rows handed out are effective_cap - sent_24h', { timeout: 90_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  const c = await campaign('Agreement', 'active', 30);
+  await withRamp(c, 5);
+  const sends = [];
+  for (let i = 0; i < 6; i++) sends.push(await sendIn(c, `ramped send ${i}`));
+  const a1 = await approvedDraft('approved one', c, 3);
+  const a2 = await approvedDraft('approved two', c, 2);
+  const a3 = await approvedDraft('approved three', c, 1);
+
+  assert.deepEqual(JSON.parse((await socOk(['approved'])).stdout), [], 'day 1: the ramped cap is 6 and 6 were sent');
+  const at = await paceOf(c);
+  assert.equal(at.effective_cap, 6);
+  assert.ok(at.sent_24h >= at.effective_cap, 'pace says the campaign is at its cap');
+
+  // Move the clock past day 2: three sends become 25h old (outside the 24h window, and the campaign's
+  // first send is now on ramp day 2, cap 12), three stay inside it. The balance is 12 - 3 = 9.
+  await sql(`update drafts set sent_at = now() - interval '25 hours' where id = any($1)`, [sends.slice(0, 3)]);
+  await sql(`update drafts set sent_at = now() - interval '2 hours' where id = any($1)`, [sends.slice(3)]);
+  const later = await paceOf(c);
+  assert.equal(later.effective_cap, 12, 'day 2 of the ramp: ceil(30 * 2 / 5)');
+  assert.equal(later.sent_24h, 3);
+  const handed = JSON.parse((await socOk(['approved'])).stdout);
+  assert.deepEqual(handed.map(r => Number(r.id)), [a1, a2, a3], 'all three approved drafts fit in a balance of 9');
+  assert.equal(handed.length, Math.min(3, later.effective_cap - later.sent_24h));
+
+  // Fill the balance exactly: 12 - 3 = 9 approved drafts handed out of 11 approved.
+  const more = [];
+  for (let i = 0; i < 8; i++) more.push(await approvedDraft(`extra ${i}`, c, 0));
+  const full = JSON.parse((await socOk(['approved'])).stdout);
+  assert.equal(full.length, later.effective_cap - later.sent_24h, 'the number handed out is effective_cap - sent_24h');
+  assert.equal(full.length, 9);
 });

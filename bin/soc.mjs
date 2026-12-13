@@ -56,7 +56,8 @@ const ADDON_PACE_SQL = `
 // sent_24h, 0)` and a skipped gap; commands.pace turns it into `sent_24h: 0` with null for the
 // other two. `last_sent_at` is not read by the hand-out (it selects its keys explicitly) and rides
 // along for the report. `first_sent_at` is read ONLY by the hand-out (the campaign's ramp clock:
-// `campaigns.ramp_days` counts 24-hour steps from it) and `commands.pace` does not print it.
+// `campaigns.ramp_days` counts 24-hour steps from it, see CAMPAIGN_EFFECTIVE_CAP_SQL) and
+// `commands.pace` does not print it.
 const CAMPAIGN_PACE_SQL = `select campaign_id,
          count(*) filter (where sent_at > now() - interval '24 hours')::int as sent_24h,
          max(sent_at) as last_sent_at,
@@ -65,6 +66,25 @@ const CAMPAIGN_PACE_SQL = `select campaign_id,
     from drafts
    where status = 'sent' and campaign_id is not null
    group by campaign_id`;
+
+// The campaign's EFFECTIVE daily cap: the figure `commands.approved` trims the hand-out on and
+// `commands.pace --campaign` reports, written once so the two cannot drift. A fragment, not a
+// query: it reads `c.daily_cap`, `c.ramp_days` (the campaigns row) and `p.first_sent_at`
+// (CAMPAIGN_PACE_SQL, left-joined as `p`, so a campaign that never sent has no `p` row), and has no
+// alias -- each caller names it.
+//
+// THE RAMP (campaigns.ramp_days; NULL = no ramp, and a ramp does nothing while daily_cap is NULL,
+// because NULL stays NULL through the arithmetic). ramp_day counts 24-hour steps of the DB clock
+// from the campaign's first send; a never-sent campaign (no row in p) is on day 1. The cap is
+// ceil(daily_cap * least(ramp_day, ramp_days) / ramp_days), in bigint integer arithmetic:
+// (a * b + n - 1) / n. daily_cap = 0 stays 0. The result is bigint on a ramped campaign, so a
+// caller that returns it to node-postgres casts it `::int` (a bigint would arrive as a string).
+const CAMPAIGN_EFFECTIVE_CAP_SQL = `case when c.ramp_days is null then c.daily_cap
+                                     else (c.daily_cap::bigint
+                                           * least(greatest(1, coalesce(floor(extract(epoch from (now() - p.first_sent_at)) / 86400)::int + 1, 1)),
+                                                   c.ramp_days)
+                                           + c.ramp_days - 1) / c.ramp_days
+                                end`;
 
 // A limit flag on `soc addon`: `--daily-cap 20`, `--min-gap-min 10`, or the literal `none` to
 // clear one. THREE answers, because the column carries three states:
@@ -499,8 +519,11 @@ const commands = {
   // silent-ignore this command is being fixed for.
   //
   // `--campaign <id>` is the campaign's own figure, CAMPAIGN_PACE_SQL -- the grouped subquery the
-  // campaign limits in commands.approved are enforced against -- in the same three-key shape as
-  // `--addon`, counting every send of that campaign's drafts whoever reported it. It exists so an
+  // campaign limits in commands.approved are enforced against -- in the same three keys as
+  // `--addon`, counting every send of that campaign's drafts whoever reported it, plus a fourth,
+  // TRAILING `effective_cap`: CAMPAIGN_EFFECTIVE_CAP_SQL, the very expression the hand-out trims on
+  // (daily_cap, lowered by the ramp), cast to int. null when the campaign has no daily_cap, equal
+  // to daily_cap when it has no ramp, 0 stays 0. The hand-out's balance is `effective_cap - sent_24h`. It exists so an
   // add-on handed fewer rows than it expected can tell a campaign at its cap from one inside its
   // gap (`soc campaigns` has the limits, this has the figures). A campaign with no send prints
   // `sent_24h: 0` and nulls, never an empty result; a paused or done campaign is still readable.
@@ -518,7 +541,8 @@ const commands = {
         process.exit(2);
       }
       const row = Number.isSafeInteger(Number(ref))
-        ? await one(`select c.id, coalesce(p.sent_24h, 0) as sent_24h, p.last_sent_at, p.mins_since_last
+        ? await one(`select c.id, coalesce(p.sent_24h, 0) as sent_24h, p.last_sent_at, p.mins_since_last,
+                            (${CAMPAIGN_EFFECTIVE_CAP_SQL})::int as effective_cap
                        from campaigns c left join (${CAMPAIGN_PACE_SQL}) p on p.campaign_id = c.id
                       where c.id = $1`, [ref])
         : null;
@@ -526,7 +550,7 @@ const commands = {
         console.error(`no campaign ${ref}: run soc campaigns to list them`);
         process.exit(3);
       }
-      return out({ sent_24h: row.sent_24h, last_sent_at: row.last_sent_at, mins_since_last: row.mins_since_last });
+      return out({ sent_24h: row.sent_24h, last_sent_at: row.last_sent_at, mins_since_last: row.mins_since_last, effective_cap: row.effective_cap });
     }
     const addon = rest.includes('--addon') ? need(flag('addon'), '--addon <name>') : null;
     if (addon !== null) {
@@ -713,18 +737,8 @@ const commands = {
     out(await q(`select ${HANDOUT_KEYS.map(k => 'r.' + k).join(', ')}
                    from (select ${HANDOUT_KEYS.map(k => 'd.' + k).join(', ')},
                                 d.approved_at, c.daily_cap, c.min_gap_min, p.sent_24h, p.mins_since_last,
-                                -- THE RAMP (campaigns.ramp_days; NULL = no ramp, and a ramp does nothing
-                                -- while daily_cap is NULL, because NULL stays NULL through the arithmetic).
-                                -- ramp_day counts 24-hour steps of the DB clock from the campaign's first
-                                -- send; a never-sent campaign (no row in p) is on day 1. effective_cap =
-                                -- ceil(daily_cap * least(ramp_day, ramp_days) / ramp_days), in bigint integer
-                                -- arithmetic: (a * b + n - 1) / n. daily_cap = 0 stays 0.
-                                case when c.ramp_days is null then c.daily_cap
-                                     else (c.daily_cap::bigint
-                                           * least(greatest(1, coalesce(floor(extract(epoch from (now() - p.first_sent_at)) / 86400)::int + 1, 1)),
-                                                   c.ramp_days)
-                                           + c.ramp_days - 1) / c.ramp_days
-                                end as effective_cap,
+                                -- THE RAMP: CAMPAIGN_EFFECTIVE_CAP_SQL, shared with soc pace --campaign.
+                                ${CAMPAIGN_EFFECTIVE_CAP_SQL} as effective_cap,
                                 row_number() over (partition by d.campaign_id order by d.approved_at, d.id) as rn
                            from drafts d left join campaigns c on c.id = d.campaign_id
                            left join (${CAMPAIGN_PACE_SQL}) p on p.campaign_id = d.campaign_id
@@ -1302,7 +1316,7 @@ const commands = {
   templates [--campaign <id|name>]   the template list: id, campaign, name, network, kind, status, approved_at, the body shortened, created_at (a human approves a template's text on /queue/templates/; nothing creates a draft from it)
   template --campaign <id|name> --name <n> --network <n> --kind <k> --body|--body-file <text> [--status draft|waiting]   store a template or revise it by (campaign, name); a {{field}} placeholder is checked for syntax and never filled in by this command; --status draft|waiting only, and revising an approved template puts it back to waiting
   template render --campaign <id|name> --name <n> (--person <id> [--person <id> ...] | --all)   read-only preview, writes nothing: fills the stored template's {{field}} placeholders from each person's attributes and prints one {person, complete, text, missing} per person (text is null unless complete; an unknown person id is error "no such person"); exit 3 if any entry is incomplete or unknown
-  pace [--network <network>] [--addon <name>] [--campaign <id>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network; --campaign: that campaign's own sent_24h, last_sent_at and mins_since_last, counting every send of its drafts whoever reported it, null/0 for a campaign that never sent; a non-integer id or a combination with --addon or --network is exit 2, an unknown campaign exit 3)
+  pace [--network <network>] [--addon <name>] [--campaign <id>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network; --campaign: that campaign's own sent_24h, last_sent_at and mins_since_last, counting every send of its drafts whoever reported it, null/0 for a campaign that never sent, plus effective_cap, the daily cap in force after the ramp (null with no daily_cap); a non-integer id or a combination with --addon or --network is exit 2, an unknown campaign exit 3)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered)
   inbound --network --text [--id --person --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
