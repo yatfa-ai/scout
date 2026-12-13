@@ -506,6 +506,34 @@ class SendCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(statuses(json.loads(out)), ['refused', 'dry_run', 'deferred'])
 
+    def test_a_repeated_suppress_file_refuses_the_addresses_of_all_the_files(self):
+        first = self.path('first.txt', '# ledger\nR1@example.net\n')
+        second = self.path('second.txt', '\n  r3@example.net  \n')
+        batch = json.dumps([item(1), item(2), item(3)])
+        code, out, _ = self.run_cli(
+            ['send', '-', '--suppress-file', first, '--suppress-file', second], stdin=batch, environ={}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(statuses(json.loads(out)), ['refused', 'dry_run', 'refused'])
+
+    def test_a_missing_second_suppress_file_exits_three_naming_it_and_sends_nothing(self):
+        first = self.path('first.txt', 'r1@example.net\n')
+        missing = os.path.join(self.dir.name, 'absent-second.txt')
+
+        def no_network(*args, **kwargs):
+            raise AssertionError('opened a socket')
+
+        with mock.patch.object(socket, 'socket', side_effect=no_network), mock.patch.object(
+            socket, 'create_connection', side_effect=no_network
+        ):
+            code, out, err = self.run_cli(
+                ['send', '-', '--suppress-file', first, '--suppress-file', missing, '--send'],
+                stdin=json.dumps([item(1), item(2)]),
+                environ={},
+            )
+        self.assertEqual((code, out), (3, ''))
+        self.assertIn(missing, err)
+
     def test_min_gap_seconds_is_passed_to_the_pass(self):
         with mock.patch('scout_mail.__main__.run_send_pass', return_value=[]) as run:
             code, out, _ = self.run_cli(

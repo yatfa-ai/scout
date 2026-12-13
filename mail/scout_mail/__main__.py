@@ -32,8 +32,11 @@ USAGE = (
     '  Builds the message from the JSON spec ("-" reads stdin) and prints it with\n'
     '  attachment bodies elided. It opens no network connection and sends nothing.\n'
     '       python3 -m scout_mail send <batch.json|-> [--send] [--limit N]\n'
-    '                  [--min-gap-seconds S] [--suppress-file PATH] [--sent-out PATH] [--append-sent]\n'
+    '                  [--min-gap-seconds S] [--suppress-file PATH]... [--sent-out PATH] [--append-sent]\n'
     '                  [--quota N [--quota-window-seconds S]] [--gap-across-passes]\n'
+    '  --suppress-file may be repeated: the suppressed set is the union of all the files (one address\n'
+    '  per line, # comments and blank lines skipped, case-insensitive). A file that is missing or\n'
+    '  unreadable exits 3 before any connection, naming it.\n'
     '  Runs a send pass over a JSON list of {"id", "approved": true, "spec"} items and prints the\n'
     '  per-item results as JSON. Without --send it is a dry run: no connection, no SMTP settings.\n'
     '  An item may carry "thread" (default: its id). --sent-out PATH records each real send as a\n'
@@ -65,11 +68,12 @@ USAGE = (
     '  Exit: 0 no item failed, 1 an item failed, 2 usage, 3 refused batch, config or --sent-out file,\n'
     '  4 no item failed but a Sent copy failed (the message WAS sent; 1 wins when both happen).\n'
     '       python3 -m scout_mail sync --sent FILE|- [--after-uid N] [--uidvalidity V] [--limit N]\n'
-    '                  [--suppress-file PATH] [--suppress-out PATH] [--cursor-file PATH]\n'
+    '                  [--suppress-file PATH]... [--suppress-out PATH] [--cursor-file PATH]\n'
     '  Reads the mailbox read-only (SCOUT_IMAP_* settings; no SMTP settings) and prints a JSON report:\n'
     '  each new message classified and matched to a thread of --sent (a JSON list of\n'
     '  {"thread", "message_id", "to": [...]}), the new cursor (after_uid) and the newly suppressed\n'
-    '  addresses. --suppress-out PATH appends the\n'
+    '  addresses. --suppress-file may be repeated (the union of all the files is already suppressed, as in\n'
+    '  send; a missing or unreadable file exits 3 before any connection, naming it). --suppress-out PATH appends the\n'
     '  newly suppressed addresses to PATH (one lowercase address per line, sorted, none already there in\n'
     '  any case; existing lines kept as they are; created if missing, and only when there is something to\n'
     '  add). PATH may be the --suppress-file; it must be a UTF-8 file in a writable directory, else exit 3\n'
@@ -91,7 +95,7 @@ USAGE = (
 
 def _parse_send_args(args):
     """Return (options, None) or (None, error text). Values must be non-negative numbers."""
-    options = {'source': None, 'send': False, 'limit': None, 'min_gap_seconds': 0, 'suppress_file': None, 'sent_out': None,
+    options = {'source': None, 'send': False, 'limit': None, 'min_gap_seconds': 0, 'suppress_files': [], 'sent_out': None,
                'append_sent': False, 'quota': None, 'quota_window_seconds': None, 'gap_across_passes': False}
     position = 0
     while position < len(args):
@@ -108,7 +112,7 @@ def _parse_send_args(args):
                 return None, '%s needs a value' % arg
             value = args[position]
             if arg == '--suppress-file':
-                options['suppress_file'] = value
+                options['suppress_files'].append(value)
             elif arg == '--sent-out':
                 options['sent_out'] = value
             elif arg == '--quota':
@@ -160,9 +164,24 @@ def _read_address_file(path):
         return [line.strip() for line in handle if line.strip() and not line.lstrip().startswith('#')]
 
 
+def _read_suppress_files(paths):
+    """The union of the addresses of every --suppress-file in `paths` (empty tuple for none).
+
+    Raises ValueError naming the first file that is missing, unreadable or not UTF-8: no file is skipped.
+    """
+    suppressed = []
+    for path in paths:
+        try:
+            suppressed.extend(_read_address_file(path))
+        except (OSError, UnicodeDecodeError) as error:
+            reason = error.strerror if isinstance(error, OSError) and error.strerror else error
+            raise ValueError('--suppress-file %s cannot be read: %s' % (path, reason))
+    return suppressed or ()
+
+
 def _parse_sync_args(args):
     """Return (options, None) or (None, error text)."""
-    options = {'sent': None, 'after_uid': 0, 'uidvalidity': None, 'limit': 100, 'suppress_file': None, 'suppress_out': None,
+    options = {'sent': None, 'after_uid': 0, 'uidvalidity': None, 'limit': 100, 'suppress_files': [], 'suppress_out': None,
                'cursor_file': None}
     given = set()
     names = {
@@ -170,7 +189,7 @@ def _parse_sync_args(args):
         '--after-uid': 'after_uid',
         '--uidvalidity': 'uidvalidity',
         '--limit': 'limit',
-        '--suppress-file': 'suppress_file',
+        '--suppress-file': 'suppress_files',
         '--suppress-out': 'suppress_out',
         '--cursor-file': 'cursor_file',
     }
@@ -189,7 +208,9 @@ def _parse_sync_args(args):
         given.add(key)
         if key == 'cursor_file' and not value:
             return None, '--cursor-file needs a path'
-        if key in ('sent', 'suppress_file', 'suppress_out', 'cursor_file'):
+        if key == 'suppress_files':
+            options[key].append(value)
+        elif key in ('sent', 'suppress_out', 'cursor_file'):
             options[key] = value
         else:
             try:
@@ -220,7 +241,7 @@ def _sync(args, stdin, stdout, stderr):
             with open(options['sent'], encoding='utf-8') as handle:
                 raw = handle.read()
         sent = parse_sent(json.loads(raw))
-        suppressed = _read_address_file(options['suppress_file']) if options['suppress_file'] else ()
+        suppressed = _read_suppress_files(options['suppress_files'])
         if options['suppress_out']:
             _check_suppress_out(options['suppress_out'])
         cursor = None
@@ -453,12 +474,7 @@ def _send(args, stdin, stdout, stderr, clock=_now, sleep=time.sleep):
         items = json.loads(raw)
         if not isinstance(items, list):
             raise ValueError('the batch must be a JSON list of items')
-        suppressed = ()
-        if options['suppress_file']:
-            with open(options['suppress_file'], encoding='utf-8') as handle:
-                suppressed = [
-                    line.strip() for line in handle if line.strip() and not line.lstrip().startswith('#')
-                ]
+        suppressed = _read_suppress_files(options['suppress_files'])
         config = load_config() if options['send'] else None
         on_sent = None
         sent_entries = None

@@ -110,8 +110,8 @@ ledger-suppressed.txt` writes the `bounced` and `opted_out` addresses of the `em
 selects another), lowercase, sorted, one per line, which is the format below. `soc suppressed` refuses
 (exit 3, nothing printed) when an address holds whitespace, a control character or a leading `#`, since
 this reader would misread it. The
-`send` command reads a set from a file (`--suppress-file`, one address per line), and `sync
---suppress-out` appends newly bounced addresses to that same file (see "Sync pass").
+`send` command reads a set from files (`--suppress-file`, repeatable, one address per line), and `sync
+--suppress-out` appends newly bounced addresses to one of them (see "Sync pass").
 
 ## Send pass
 
@@ -128,9 +128,11 @@ node bin/soc.mjs suppressed > ledger-suppressed.txt
 PYTHONPATH=mail python3 -m scout_mail send batch.json --send --suppress-file ledger-suppressed.txt
 ```
 
-Limits: `soc suppressed` prints the whole list each run, so the file is rewritten whole. `send` takes ONE
-`--suppress-file`, so combining it with a file `sync --suppress-out` wrote is a manual
-`cat ledger-suppressed.txt sync-suppressed.txt | sort -u > suppressed.txt`. The reverse direction
+Limits: `soc suppressed` prints the whole list each run, so the file is rewritten whole. `--suppress-file`
+may be repeated and the suppression set is the union of all the files (comments and blank lines skipped,
+case-insensitive), so the ledger list and a file `sync --suppress-out` wrote stay separate:
+`--suppress-file ledger-suppressed.txt --suppress-file sync-suppressed.txt`. A file that is missing or
+unreadable exits 3 before any connection, naming it; none is skipped silently. The reverse direction
 (a bounce found by `sync` becoming a `bounced` contact point) is `node bin/soc.mjs bounced --file
 sync-suppressed.txt` (`--file -` reads stdin, `--channel` defaults to `email`, `--reason` replaces the default
 status reason). It marks the `active` contact points of the file's addresses `bounced`, leaves `bounced` and
@@ -369,12 +371,12 @@ each message, and returns a plain report dict:
   `--sent`, `-` for stdin). An ambiguous address gives `thread: null` and the keys in `candidates`.
 - `bounced` and `permanent` are filled for a `bounce` only (`[]` and `null` otherwise).
 - `suppress` is the sorted list of addresses newly suppressed by this pass: permanent bounces only (a
-  delayed bounce adds nothing), minus `already_suppressed` (the `--suppress-file`, one address per
-  line, the file `send` reads). `--suppress-out PATH` records them: after a successful pass the
+  delayed bounce adds nothing), minus `already_suppressed` (the union of the `--suppress-file` files, one address per
+  line each, the files `send` reads; the flag may be repeated, and a missing or unreadable file exits 3 before any connection, naming it). `--suppress-out PATH` records them: after a successful pass the
   addresses PATH does not already hold (compared stripped and lowercase) are appended, one lowercase
   address per line, sorted. Existing lines (comments, blank lines, original casing) are kept as they
   are, and the file is replaced atomically (temp file in the same directory, `fsync`, `os.replace`).
-  PATH is normally the `--suppress-file` itself, so the next `send` reads what `sync` found. With
+  PATH is normally one of the `--suppress-file` files, so the next `send` reads what `sync` found. With
   nothing to add nothing is written, and a missing PATH is not created. The report is the same with or
   without the option.
 - `uidvalidity` given and different from the server's: nothing is fetched (no `UID SEARCH`, no `UID
