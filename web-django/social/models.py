@@ -7,7 +7,7 @@ constraints and DEFAULTs in `schema.sql`, `on_delete` mirroring the foreign
 keys' delete behaviour there, English verbose names for the admin, and
 `__str__` for readable rows.
 
-`Campaigns`, `Addons` and `Templates` postdate that adoption and were written by hand to
+`Campaigns`, `Addons`, `Templates` and `ContactPoints` postdate that adoption and were written by hand to
 the same conventions; everything below applies to them too.
 
 Every model is `managed = False`. Django owns no DDL here: `schema.sql` plus
@@ -51,6 +51,14 @@ TEMPLATE_STATUS_CHOICES = [
     ('approved', 'approved'),
 ]
 
+# Mirror of the CHECK on `contact_points.status`. `soc contact` owns the rules
+# for moving between them; the admin only reads the column.
+CONTACT_POINT_STATUS_CHOICES = [
+    ('active', 'active'),
+    ('bounced', 'bounced'),
+    ('opted_out', 'opted out'),
+]
+
 CAMPAIGN_STATUS_CHOICES = [
     ('active', 'active'),
     ('paused', 'paused'),
@@ -71,10 +79,11 @@ LEAD_STAGE_CHOICES = [
     ('dead', 'did not work out'),
 ]
 
-# Mirrors of the seven `DEFAULT now()` columns in schema.sql: `people
+# Mirrors of the eight `DEFAULT now()` columns in schema.sql: `people
 # .created_at`, `drafts.created_at`, `campaigns.created_at`, `leads
-# .created_at`, `leads.updated_at`, `addons.created_at` and `templates
-# .created_at`, each `timestamptz NOT NULL DEFAULT now()`. Four of them came through `inspectdb`, which cannot
+# .created_at`, `leads.updated_at`, `addons.created_at`, `templates
+# .created_at` and `contact_points.created_at`, each `timestamptz NOT NULL
+# DEFAULT now()`. Four of them came through `inspectdb`, which cannot
 # see a database-side default, so it emitted a bare `DateTimeField()` for each
 # of them — and a `NOT NULL` field with no default is a *required* admin form
 # field whose value Django always sends, so the database default could never
@@ -97,12 +106,13 @@ LEAD_STAGE_CHOICES = [
 #
 # ⚠️ `editable=False` also removes a column from the default *detail*-page
 # fieldsets, and `readonly_fields` alone does not bring it back (a readonly
-# field renders only when `fields`/`fieldsets` also names it). All five values
-# stay in their changelists, which is where the operator scans them. The sixth
-# is the one exception, stated rather than inherited: `AddonsAdmin` is
-# view-only, so there is no form for the column to leave, its changelist gives
-# the row to figures instead of to the stamp, and `AddonsAdmin.readonly_fields`
-# puts it on the detail page.
+# field renders only when `fields`/`fieldsets` also names it). Five of the eight
+# stay in their changelists, which is where the operator scans them. The other
+# three are the exceptions, stated rather than inherited: `AddonsAdmin`,
+# `TemplatesAdmin` and `ContactPointsAdmin` are view-only, so there is no form
+# for the column to leave, their changelists give the row to other columns
+# instead of to the stamp, and each admin's `readonly_fields` puts it on the
+# detail page.
 
 
 class People(models.Model):
@@ -243,6 +253,53 @@ class Templates(models.Model):
 
     def __str__(self):
         return f'{self.name} [{self.status}]'
+
+
+class ContactPoints(models.Model):
+    """A way to reach a person: a channel and an address, read here and written by `soc contact`.
+
+    Written by hand to the same conventions as `Templates`. `schema.sql` says
+    what the table is: `person` names the people row the address belongs to,
+    `channel` is the free-form lowercase channel name (`email`, ...), and an
+    address belongs to exactly one person (`contact_points_channel_address_uniq`,
+    unique on the channel and the lower-cased address). `status` is the contact
+    point's own state and nothing sets it automatically; `soc contact` owns the
+    rules for moving it, which is why `ContactPointsAdmin` is view-only.
+
+    The model exists so that Django's delete collector can see the reference.
+    `contact_points.person` is a plain `REFERENCES people(id)` with no ON
+    DELETE, so before this class existed the admin offered a confirm page for
+    deleting a person who had a contact point and the database then refused it
+    as a bare 500. `models.PROTECT` is the mirror of that refusal, the choice
+    `Drafts.target_person` explains: the admin refuses with the rows named.
+
+    The key is the surrogate `bigserial`. The (channel, lower(address))
+    uniqueness is an expression index and is deliberately not declared on the
+    model: no form here ever writes a row, and `managed = False` keeps Django
+    out of the DDL either way.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    person = models.ForeignKey(
+        People, models.PROTECT, db_column='person', verbose_name='person'
+    )
+    channel = models.TextField(verbose_name='channel')
+    address = models.TextField(verbose_name='address')
+    label = models.TextField(blank=True, null=True, verbose_name='label')
+    status = models.TextField(
+        choices=CONTACT_POINT_STATUS_CHOICES, default='active', verbose_name='status'
+    )
+    status_reason = models.TextField(blank=True, null=True, verbose_name='status reason')
+    created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
+
+    class Meta:
+        managed = False
+        db_table = 'contact_points'
+        verbose_name = 'contact point'
+        verbose_name_plural = 'contact points'
+
+    def __str__(self):
+        return f'{self.channel}: {self.address}'
 
 
 class Addons(models.Model):

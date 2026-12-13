@@ -2,10 +2,11 @@
 
 Per the v2 conventions (knowledge scout-3) the admin is how people, leads,
 questions, campaigns and the send log are maintained; only the approval queue
-gets a custom UI, and it has one: `/queue/`. All nine tables are registered
+gets a custom UI, and it has one: `/queue/`. All ten tables are registered
 here: `drafts` view-only because that queue owns its writes (see
 `DraftsAdmin`), `templates` view-only because their text is written by `soc template` and
-approved on `/queue/templates/` (see `TemplatesAdmin`), and `addons` view-only because its
+approved on `/queue/templates/` (see `TemplatesAdmin`), `contact_points` view-only because
+`soc contact` owns their rules (see `ContactPointsAdmin`), and `addons` view-only because its
 registrations belong to `soc addon` and its pause/resume lever and limits form to `/queue/addons/` —
 though its health and last report, which no CLI command shows, are read here (see
 `AddonsAdmin`).
@@ -79,6 +80,7 @@ from .links import web_href
 from .models import (
     Addons,
     Campaigns,
+    ContactPoints,
     Drafts,
     Interactions,
     Leads,
@@ -389,12 +391,12 @@ class FrozenPrimaryKeyAdmin(admin.ModelAdmin):
     untouched, including its duplicate-key error.
 
     ⚠️ The discriminator is `pk.formfield() is None`, not `pk.editable`. Every
-    one of this project's nine models reports `editable = True` on its
+    one of this project's ten models reports `editable = True` on its
     primary key, `BigAutoField` included — `AutoFieldMixin.formfield` returns
     None instead, which is how a generated id stays out of forms. Freezing on
     `editable` would therefore add a readonly `id` row to the `campaigns`,
-    `drafts`, `leads`, `ledger` and `templates` detail pages, which never
-    showed one; `formfield() is None` splits the nine cleanly 4/5. Of the four
+    `drafts`, `leads`, `ledger`, `templates` and `contact_points` detail pages,
+    which never showed one; `formfield() is None` splits the ten cleanly 4/6. Of the four
     on the text side, three are the writable admins that inherit this and the fourth
     is `addons`, whose admin is view-only and inherits nothing: it renders no
     form, so there is no key to freeze. Both halves — the split, and the
@@ -1246,6 +1248,50 @@ class TemplatesAdmin(admin.ModelAdmin):
     # detail page is where the stamp is read, as on `AddonsAdmin`.
     readonly_fields = ('created_at',)
     ordering = ('id',)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(ContactPoints)
+class ContactPointsAdmin(admin.ModelAdmin):
+    """View-only: a person's contact points are read here and written by `soc contact`.
+
+    A contact point is a channel and an address that belongs to one person
+    (`social.models.ContactPoints`). `soc contact` owns the rules that go with
+    writing one — the duplicate-address guard, the status values and the
+    reason that goes with a non-active status — and a generic change form
+    would write none of them, so this pane has no add, change or delete, on
+    the `TemplatesAdmin` precedent. The model's `PROTECT` is what makes
+    deleting a person who still has a contact point a refusal that names the
+    rows instead of a database error.
+
+    The changelist is the operator's scan: whose address, on which channel,
+    and whether it still works. `person` renders the related row's own label,
+    so it is loaded with the contact point (`list_select_related`) instead of
+    costing one query per row. The full status reason is on the detail page.
+    """
+
+    list_display = (
+        'id', 'person', 'channel', 'address', 'label', 'status', 'status_reason_preview'
+    )
+    list_filter = ('status', 'channel')
+    search_fields = ('address', 'label', 'person__name')
+    list_select_related = ('person',)
+    # `created_at` is `editable=False`, so it is in no default fieldset; the
+    # detail page is where the stamp is read, as on `TemplatesAdmin`.
+    readonly_fields = ('created_at',)
+    ordering = ('id',)
+
+    @admin.display(description='status reason', ordering='status_reason')
+    def status_reason_preview(self, obj):
+        return _preview(obj.status_reason)
 
     def has_add_permission(self, request):
         return False

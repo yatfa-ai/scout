@@ -1,9 +1,9 @@
 """The `DEFAULT now()` columns of `schema.sql`, mirrored in the models.
 
-`schema.sql` gives seven columns a database-side default — `people.created_at`,
+`schema.sql` gives eight columns a database-side default — `people.created_at`,
 `drafts.created_at`, `campaigns.created_at`, `leads.created_at`, `leads
-.updated_at`, `addons.created_at` and `templates.created_at`, each `timestamptz NOT NULL
-DEFAULT now()`. `inspectdb` cannot see a DB-side default, so the four adopted models
+.updated_at`, `addons.created_at`, `templates.created_at` and
+`contact_points.created_at`, each `timestamptz NOT NULL DEFAULT now()`. `inspectdb` cannot see a DB-side default, so the four adopted models
 declared theirs as a bare `DateTimeField()`, and a `NOT NULL` field with no
 default is a *required*
 admin form field whose value Django always sends. Two consequences, both of
@@ -18,7 +18,7 @@ surface:
      ('-updated_at',)` while `bin/lead.mjs` maintains that column on both of
      its write paths.
 
-`models.py` now carries `db_default=Now()` + `editable=False` on the five
+`models.py` now carries `db_default=Now()` + `editable=False` on the seven
 `created_at` columns and `auto_now=True` on `leads.updated_at`. These examples
 pin the three behaviours a future `inspectdb` re-run — or a field edit that
 drops one of those arguments — would silently undo. Nothing here is a claim
@@ -78,6 +78,9 @@ DB_DEFAULTED = {
     # The stored message texts: written by hand, on a VIEW-ONLY admin like
     # `addons`, so again the declaration alone is what this pins.
     'Templates': {'created_at': 'db_default'},
+    # The people's contact points: written by hand, on a VIEW-ONLY admin, so
+    # again the declaration alone is what this pins.
+    'ContactPoints': {'created_at': 'db_default'},
 }
 
 # The `NOT NULL` time columns `schema.sql` gives no default: operator-supplied by
@@ -123,12 +126,17 @@ CHANGELIST_TIMESTAMPS = {
 
 # The two stamps scanned on a DETAIL page instead. `AddonsAdmin` gives
 # its changelist to the registry's figures rather than to the stamp, so
-# `addons.created_at` is read on the change page (and `TemplatesAdmin`, view-only
-# the same way, names `templates.created_at` there too) — which `editable=False`
+# `addons.created_at` is read on the change page (and `TemplatesAdmin` and
+# `ContactPointsAdmin`, view-only the same way, name `templates.created_at` and
+# `contact_points.created_at` there too) — which `editable=False`
 # empties by default, hence the explicit `readonly_fields`. Pinned here for
 # the same reason as the changelist stamps above: nothing else would notice the
 # column becoming invisible from the whole admin.
-DETAIL_PAGE_TIMESTAMPS = {'Addons': ['created_at'], 'Templates': ['created_at']}
+DETAIL_PAGE_TIMESTAMPS = {
+    'Addons': ['created_at'],
+    'Templates': ['created_at'],
+    'ContactPoints': ['created_at'],
+}
 
 # --- fixture ---------------------------------------------------------------
 
@@ -162,7 +170,8 @@ from django.contrib import admin
 from django.db.models import NOT_PROVIDED
 from django.db.models.functions import Now
 from social.models import (
-    Addons, Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions, Templates,
+    Addons, Campaigns, ContactPoints, Drafts, Interactions, Leads, Ledger, People, Questions,
+    Templates,
 )
 
 
@@ -215,6 +224,7 @@ print(json.dumps({
     m.__name__: read(m)
     for m in (
         People, Drafts, Campaigns, Leads, Interactions, Questions, Ledger, Addons, Templates,
+        ContactPoints,
     )
 }))
 """
@@ -480,8 +490,8 @@ class ModelDeclarationTest(unittest.TestCase):
                     self.assertIn(column, self.admins[model]['list_display'])
 
     def test_the_view_only_panes_stamp_is_read_on_its_detail_page_instead(self):
-        # The exception the constant names: `addons.created_at` and `templates.created_at` are in no
-        # changelist, so without `readonly_fields` it would be visible nowhere
+        # The exception the constant names: `addons.created_at`, `templates.created_at` and
+        # `contact_points.created_at` are in no changelist, so without `readonly_fields` it would be visible nowhere
         # in the admin — a column the model declares and no surface reads.
         for model, columns in DETAIL_PAGE_TIMESTAMPS.items():
             for column in columns:

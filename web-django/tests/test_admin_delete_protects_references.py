@@ -19,13 +19,14 @@ refuse *before* touching the database and name the protecting rows.
 
 Two halves, the convention of the sibling modules:
 
-  1. metadata, no database — a census of every foreign key on the nine models,
+  1. metadata, no database — a census of every foreign key on the ten models,
      with the set pinned *whole*: a future `inspectdb` re-run that re-introduces
-     a `DO_NOTHING` key, or drops one of these eleven, fails here. ⚠️
+     a `DO_NOTHING` key, or drops one of these twelve, fails here. ⚠️
      `Leads.person` is a `OneToOneField`, so a census filtering with
-     `type(field) is models.ForeignKey` would silently miss it — and it is the
-     one of the two keys whose column is `NOT NULL` (`person text NOT NULL REFERENCES
-     people(id)`), for which no `SET_NULL` alternative exists at all;
+     `type(field) is models.ForeignKey` would silently miss it — and it is one
+     of the three keys whose column is `NOT NULL` (`person text NOT NULL REFERENCES
+     people(id)`; `Templates.campaign` and `ContactPoints.person` are the others),
+     for which no `SET_NULL` alternative exists at all;
      the census asserts that declared type too, so the trap stays named.
   2. rendered writes, against a scratch database built from `schema.sql` by
      `tests/_db.py` — every acceptance arm as a **triple**: the status code, the
@@ -38,10 +39,14 @@ Two halves, the convention of the sibling modules:
 
 Teeth, measured: with every key back on `DO_NOTHING` the person arm, the
 bulk arm and the interactions arm each answer 500 (`drafts_target_person_fkey`,
-`interactions_in_reply_to_fkey`) and twelve of the thirteen examples fail.
+`interactions_in_reply_to_fkey`) and most of the examples fail.
 Reverting a *single* key is caught by the census half, not necessarily by the
 rendered half: the protected person here is referenced three times over, so one
 key going back to `DO_NOTHING` still leaves the other two to refuse the delete.
+`ContactPoints.person` is the exception on purpose: its person (`BORIS`) is
+referenced by a contact point and nothing else, so that key alone going back to
+`DO_NOTHING` fails the census and three rendered examples (measured: four
+failures in all).
 
 ⚠️ Each example drives exactly ONE admin request per probe process, which is
 also what the unpatched baseline needs: measured, the next delete in the same
@@ -86,7 +91,7 @@ OPERATOR = 'delete-tests-operator'
 # is refused before `PROTECT` is ever consulted.)
 # `Leads.person` is the `OneToOneField` (schema.sql carries the unique index
 # `leads_person_uniq` over `leads(person)`), and with `Templates.campaign` one of
-# the two `NOT NULL` columns of the eleven.
+# the three `NOT NULL` columns of the twelve (with `ContactPoints.person`).
 FOREIGN_KEYS = {
     'Drafts.target_person': {'target': 'People', 'class': 'ForeignKey', 'null': True},
     # `drafts.campaign_id bigint REFERENCES campaigns(id)`, nullable and with
@@ -111,12 +116,22 @@ FOREIGN_KEYS = {
     # NOT NULL key to a campaign. Deleting a campaign that still has templates
     # is refused by the database; `PROTECT` makes the admin refuse it too.
     'Templates.campaign': {'target': 'Campaigns', 'class': 'ForeignKey', 'null': False},
+    # `contact_points.person text NOT NULL REFERENCES people(id)`, no `ON
+    # DELETE`. Until the table was modelled Django's collector could not see
+    # it, so deleting a person whose only reference was a contact point passed
+    # the confirm page and ended in a database refusal (a 500).
+    'ContactPoints.person': {'target': 'People', 'class': 'ForeignKey', 'null': False},
 }
 
 # --- fixture ---------------------------------------------------------------
 
 # The protected person: a lead, a draft and a question all reference her.
 ANNA = 'li:anna'
+# Referenced by exactly ONE row, a contact point and nothing else: the person
+# whose delete answered a bare 500 before `ContactPoints` was modelled. Anna is
+# no substitute, because her three other references would refuse the delete on
+# their own and hide a contact point that went back to `DO_NOTHING`.
+BORIS = 'li:boris'
 # The control: referenced by nothing, so her delete must still go through.
 ZOYA = 'li:zoya'
 
@@ -126,7 +141,7 @@ SOURCE_INTERACTION = 'i-1'
 REPLY_INTERACTION = 'i-2'
 QUESTION = 'q-1'
 
-PEOPLE_IDS = [ANNA, ZOYA]
+PEOPLE_IDS = [ANNA, BORIS, ZOYA]
 INTERACTION_IDS = [SOURCE_INTERACTION, REPLY_INTERACTION]
 
 # --- probes ----------------------------------------------------------------
@@ -137,11 +152,15 @@ import django
 django.setup()
 from django.db import models
 from social.models import (
-    Addons, Campaigns, Drafts, Interactions, Leads, Ledger, People, Questions, Templates,
+    Addons, Campaigns, ContactPoints, Drafts, Interactions, Leads, Ledger, People, Questions,
+    Templates,
 )
 
 # Every model of the app, so a new foreign key anywhere shows up in the census.
-MODELS = (People, Campaigns, Addons, Drafts, Interactions, Questions, Ledger, Leads, Templates)
+MODELS = (
+    People, Campaigns, Addons, Drafts, Interactions, Questions, Ledger, Leads, Templates,
+    ContactPoints,
+)
 
 keys = {}
 for model in MODELS:
@@ -253,6 +272,7 @@ else:
 database = None
 lead_id = None
 draft_id = None
+contact_point_id = None
 
 # The admin change URL of each row that protects something, as the rendered
 # obstacle list links to it. Filled once the fixture has its generated ids.
@@ -285,8 +305,12 @@ def tearDownModule():
 
 
 def _seed():
-    global lead_id, draft_id
-    for person_id, name in ((ANNA, 'Anna Petrova'), (ZOYA, 'Zoya Lonely')):
+    global lead_id, draft_id, contact_point_id
+    for person_id, name in (
+        (ANNA, 'Anna Petrova'),
+        (BORIS, 'Boris Smirnov'),
+        (ZOYA, 'Zoya Lonely'),
+    ):
         database.sql(
             'insert into people (id, name, network) values (%s, %s, %s)',
             (person_id, name, 'linkedin'),
@@ -314,7 +338,13 @@ def _seed():
            values (%s, '2026-11-20', 'linkedin', %s, %s, %s)""",
         (QUESTION, ANNA, SOURCE_INTERACTION, 'how do you approve replies?'),
     )
+    contact_point_id = database.sql(
+        "insert into contact_points (person, channel, address) values (%s, 'email', %s) "
+        'returning id',
+        (BORIS, 'boris@example.com'),
+    )[0]['id']
     PROTECTING_URLS.update(
+        contact_point=f'/admin/social/contactpoints/{contact_point_id}/change/',
         lead=f'/admin/social/leads/{lead_id}/change/',
         draft=f'/admin/social/drafts/{draft_id}/change/',
         question=f'/admin/social/questions/{QUESTION}/change/',
@@ -369,9 +399,9 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
 
     def test_the_one_to_one_key_is_part_of_the_census(self):
         # `Leads.person` is a OneToOneField, so a census filtering with
-        # `type(field) is models.ForeignKey` would omit it — and it is the one
-        # NOT NULL column of them all, so it is also the one key that could not
-        # have been given `SET_NULL` instead.
+        # `type(field) is models.ForeignKey` would omit it — and it is one of the
+        # three NOT NULL keys, so it is also a key that could not have been
+        # given `SET_NULL` instead.
         key = self.keys['Leads.person']
         self.assertEqual(key['class'], 'OneToOneField')
         self.assertFalse(key['null'], 'leads.person is `text NOT NULL` in schema.sql')
@@ -394,6 +424,7 @@ class ForeignKeyDeleteBehaviourTest(unittest.TestCase):
                 'Questions.source': 'source',
                 'Leads.person': 'person',
                 'Templates.campaign': 'campaign_id',
+                'ContactPoints.person': 'person',
             },
         )
 
@@ -493,6 +524,43 @@ class DeletingAProtectedPersonTest(AdminDeleteTestCase):
         self.assertEqual(_ids('people'), PEOPLE_IDS, 'the person must still be there')
 
 
+class DeletingAPersonWhoOnlyHasAContactPointTest(AdminDeleteTestCase):
+    """The 500 this slice fixes: a contact point was the only thing in the way."""
+
+    def test_the_delete_page_refuses_and_names_the_contact_point(self):
+        result = self.request('admin:social_people_delete', args=[BORIS])
+
+        self.assertRefused(result, 'the delete page for a person with a contact point')
+        self.assertEqual(
+            self.obstacle_urls(result),
+            {PROTECTING_URLS['contact_point']},
+            'the contact point is the only row that references him, and must be named',
+        )
+        self.assertEqual(_ids('people'), PEOPLE_IDS, 'rendering a page deletes nothing')
+
+    def test_confirming_the_delete_refuses_and_keeps_the_person_and_the_contact_point(self):
+        # The arm that answered 500 (`contact_points_person_fkey`): the confirm
+        # button was rendered and Postgres refused the DELETE.
+        result = self.confirm_delete('admin:social_people_delete', BORIS)
+
+        self.assertRefused(result, 'confirming a person with a contact point')
+        self.assertIn(PROTECTING_URLS['contact_point'], self.obstacle_urls(result))
+        self.assertEqual(_ids('people'), PEOPLE_IDS, 'the person must still be there')
+        self.assertEqual(
+            _ids('contact_points'), [contact_point_id], 'the contact point must still be there'
+        )
+
+    def test_the_bulk_action_refuses_and_keeps_the_person(self):
+        result = self.request(
+            'admin:social_people_changelist',
+            payload={'action': 'delete_selected', '_selected_action': [BORIS], 'post': 'yes'},
+        )
+
+        self.assertRefused(result, 'the bulk delete of a person with a contact point')
+        self.assertIn(PROTECTING_URLS['contact_point'], self.obstacle_urls(result))
+        self.assertEqual(_ids('people'), PEOPLE_IDS, 'the person must still be there')
+
+
 class DeletingAProtectedInteractionTest(AdminDeleteTestCase):
     def test_the_delete_page_names_both_rows_that_reference_it(self):
         result = self.request('admin:social_interactions_delete', args=[SOURCE_INTERACTION])
@@ -540,7 +608,9 @@ class DeletingAnUnreferencedRowTest(AdminDeleteTestCase):
         self.assertIsNone(result['exception'])
         self.assertEqual(result['status'], 302, 'the delete must go through')
         self.assertEqual(result['location'], '/admin/social/people/')
-        self.assertEqual(_ids('people'), [ANNA], 'the unreferenced person must be gone')
+        self.assertEqual(
+            _ids('people'), [ANNA, BORIS], 'the unreferenced person must be gone'
+        )
 
 
 class ScratchSchemaTest(AdminDeleteTestCase):
@@ -553,7 +623,7 @@ class ScratchSchemaTest(AdminDeleteTestCase):
 
     def test_schema_sql_loaded_the_tables_these_examples_write(self):
         tables = database.tables()
-        for table in ('people', 'leads', 'drafts', 'interactions', 'questions'):
+        for table in ('people', 'leads', 'drafts', 'interactions', 'questions', 'contact_points'):
             with self.subTest(table=table):
                 self.assertIn(table, tables)
 
