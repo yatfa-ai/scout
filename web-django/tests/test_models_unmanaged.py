@@ -41,6 +41,9 @@ EXPECTED_TABLES = {
     # A person's channel and address, read-only in the admin (`soc contact`
     # writes them); modelled so the delete collector can see the reference.
     'ContactPoints': 'contact_points',
+    # A person's stored posts, comments and reposts, read-only in the admin (`soc post`
+    # writes them); modelled so the delete collector can see both references.
+    'Posts': 'posts',
 }
 
 
@@ -56,7 +59,7 @@ class ModelsAreUnmanagedTest(unittest.TestCase):
         managed = [name for name, meta in self.models.items() if meta['managed']]
         self.assertEqual(managed, [], f'managed models would let migrate alter social: {managed}')
 
-    def test_the_ten_existing_tables_are_mapped(self):
+    def test_the_eleven_existing_tables_are_mapped(self):
         self.assertEqual(
             {name: meta['table'] for name, meta in self.models.items()},
             EXPECTED_TABLES,

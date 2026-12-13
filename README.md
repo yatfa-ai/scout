@@ -112,7 +112,7 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   add-on is handed nothing by `soc approved --addon <name>`; pausing does not recall anything
   already handed out, and reports from a paused add-on are still accepted. An add-on is not
   registered here, and its note is not edited here: both stay with `soc addon`.
-- **The admin over the ten tables.** Five of its panes are on the queue's tab row: the send
+- **The admin over the eleven tables.** Five of its panes are on the queue's tab row: the send
   log (*Sent*), leads, market questions, the replies to us (`direction = in`) and people. Its
   changelists carry the content the Node screen puts in front of the operator, so each pane is
   readable without opening a detail page. The interactions changelist — the record of what
@@ -144,17 +144,23 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   button, because a template is approved on `/queue/templates/` — see *Templates* below.
   `contact_points` is listed there too, view-only: contact points are read in the admin and
   written by `soc contact`, and deleting a person who still has one is refused in the admin,
-  naming the rows, instead of failing in the database. The eight columns `schema.sql` gives a `DEFAULT now()` —
+  naming the rows, instead of failing in the database. `posts` is listed there too, view-only,
+  the same way: posts are read in the admin and written by `soc post`, which owns the
+  upsert-on-url and add-on rules, and a person who still has one is refused with the post
+  named. A date or a count nobody observed is blank there, and a measured `0` shows as `0`.
+  The nine columns `schema.sql` gives a `DEFAULT now()` —
   `created_at` on `people`,
-  `drafts`, `campaigns`, `leads`, `addons`, `templates` and `contact_points`, plus `leads.updated_at` — are the database's to
+  `drafts`, `campaigns`, `leads`, `addons`, `templates` and `contact_points`, plus `leads.updated_at` and
+  `posts.collected_at` — are the database's to
   fill, so adding a person, a campaign or a lead needs no hand-typed timestamp, a correction
   leaves `created_at` exactly as it was, and advancing a lead bumps `updated_at` the way
   `bin/lead.mjs` does on both of its write paths — which is what makes the just-advanced lead
-  the first row of a changelist ordered by `-updated_at`. Five of the eight stay changelist
+  the first row of a changelist ordered by `-updated_at`. Six of the nine stay changelist
   columns, where they are scanned, and are no longer on the detail pages; `addons.created_at`,
   `templates.created_at` and `contact_points.created_at` are the exceptions — the add-on changelist
   gives its row to those figures and the template and contact-point changelists to their own
-  columns, so each stamp is read on the detail page instead.
+  columns, so each stamp is read on the detail page instead (`posts.collected_at` is a changelist column
+  and, being read-only, is on the detail page as well).
 
 **The Node app (`npm run web`, port 4177) remains the primary UI** until the acceptance-parity
 slice of the rebuild is done.
@@ -186,10 +192,10 @@ does not have yet. Creating them is a one-time
 cd web-django && python manage.py migrate && python manage.py createsuperuser
 ```
 
-This is safe and was verified on a copy of the schema: all ten Scout models are unmanaged,
+This is safe and was verified on a copy of the schema: all eleven Scout models are unmanaged,
 so `migrate` emits no DDL for them — it only adds Django's own `auth_*`, `django_*` tables, and
-`people`, `campaigns`, `drafts`, `interactions`, `questions`, `ledger`, `leads`, `addons`, `templates` and `contact_points`
-come out byte-identical, constraints, indexes and rows included. The schema of those ten still
+`people`, `campaigns`, `drafts`, `interactions`, `questions`, `ledger`, `leads`, `addons`, `templates`, `contact_points` and `posts`
+come out byte-identical, constraints, indexes and rows included. The schema of those eleven still
 changes only through `schema.sql`.
 
 Its tests:

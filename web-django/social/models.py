@@ -7,7 +7,7 @@ constraints and DEFAULTs in `schema.sql`, `on_delete` mirroring the foreign
 keys' delete behaviour there, English verbose names for the admin, and
 `__str__` for readable rows.
 
-`Campaigns`, `Addons`, `Templates` and `ContactPoints` postdate that adoption and were written by hand to
+`Campaigns`, `Addons`, `Templates`, `ContactPoints` and `Posts` postdate that adoption and were written by hand to
 the same conventions; everything below applies to them too.
 
 Every model is `managed = False`. Django owns no DDL here: `schema.sql` plus
@@ -59,6 +59,14 @@ CONTACT_POINT_STATUS_CHOICES = [
     ('opted_out', 'opted out'),
 ]
 
+# Mirror of the CHECK on `posts.kind`. `soc post` owns the writes; the admin
+# only reads the column.
+POST_KIND_CHOICES = [
+    ('post', 'post'),
+    ('comment', 'comment'),
+    ('repost', 'repost'),
+]
+
 CAMPAIGN_STATUS_CHOICES = [
     ('active', 'active'),
     ('paused', 'paused'),
@@ -79,11 +87,11 @@ LEAD_STAGE_CHOICES = [
     ('dead', 'did not work out'),
 ]
 
-# Mirrors of the eight `DEFAULT now()` columns in schema.sql: `people
+# Mirrors of the nine `DEFAULT now()` columns in schema.sql: `people
 # .created_at`, `drafts.created_at`, `campaigns.created_at`, `leads
 # .created_at`, `leads.updated_at`, `addons.created_at`, `templates
-# .created_at` and `contact_points.created_at`, each `timestamptz NOT NULL
-# DEFAULT now()`. Four of them came through `inspectdb`, which cannot
+# .created_at`, `contact_points.created_at` and `posts.collected_at`, each
+# `timestamptz NOT NULL DEFAULT now()`. Four of them came through `inspectdb`, which cannot
 # see a database-side default, so it emitted a bare `DateTimeField()` for each
 # of them — and a `NOT NULL` field with no default is a *required* admin form
 # field whose value Django always sends, so the database default could never
@@ -106,13 +114,16 @@ LEAD_STAGE_CHOICES = [
 #
 # ⚠️ `editable=False` also removes a column from the default *detail*-page
 # fieldsets, and `readonly_fields` alone does not bring it back (a readonly
-# field renders only when `fields`/`fieldsets` also names it). Five of the eight
-# stay in their changelists, which is where the operator scans them. The other
+# field renders only when `fields`/`fieldsets` also names it). Six of the nine
+# stay in their changelists, which is where the operator scans them (`posts
+# .collected_at` among them: `PostsAdmin` is view-only, but its changelist
+# carries the stamp as its 'collected' column). The other
 # three are the exceptions, stated rather than inherited: `AddonsAdmin`,
 # `TemplatesAdmin` and `ContactPointsAdmin` are view-only, so there is no form
 # for the column to leave, their changelists give the row to other columns
 # instead of to the stamp, and each admin's `readonly_fields` puts it on the
-# detail page.
+# detail page. `PostsAdmin` lists `collected_at` as well and names it readonly,
+# so its detail page shows the stamp too.
 
 
 class People(models.Model):
@@ -370,6 +381,67 @@ class Addons(models.Model):
         # what the detail page's title and breadcrumb say, and a paused add-on
         # is the row an operator is usually looking for.
         return f'{self.name} [{"active" if self.enabled else "paused"}]'
+
+
+
+class Posts(models.Model):
+    """A post, comment or repost stored for a person: read here and written by `soc post`.
+
+    Written by hand to the same conventions as `ContactPoints`. `schema.sql`
+    says what the table is: `person` names the people row the post belongs to,
+    `url` is the post's own address (unique, `posts_url_uniq`; `soc post`
+    upserts on it), and `kind` is `post`, `comment` or `repost`.
+
+    The nullable columns say "not observed" with NULL and nothing else:
+    `published_at` is never defaulted to now (`collected_at` is when WE stored
+    the row, a different fact), and `reactions` / `comments` are the counts as
+    last seen, so NULL is "not observed" and 0 is "observed zero".
+
+    `addon` is who filed the row (`soc post --addon <name>`): a claim the
+    add-on states about itself, last writer wins, NULL when none was named.
+    `editable=False` as on `Interactions.addon`: a record, read in the
+    changelist and on no form, `PROTECT` likewise.
+
+    The model exists so that Django's delete collector can see the reference.
+    `posts.person` is a plain `REFERENCES people(id)` with no ON DELETE, so
+    before this class existed the admin offered a confirm page for deleting a
+    person who had a post and the database then refused it as a bare 500.
+    `models.PROTECT` is the mirror of that refusal, as on `ContactPoints.person`.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    person = models.ForeignKey(
+        People, models.PROTECT, db_column='person', verbose_name='person'
+    )
+    url = models.TextField(verbose_name='link')
+    kind = models.TextField(choices=POST_KIND_CHOICES, verbose_name='kind')
+    text = models.TextField(blank=True, null=True, verbose_name='text')
+    # NULL = the date was not observed; never defaulted.
+    published_at = models.DateTimeField(blank=True, null=True, verbose_name='published')
+    # NULL = not observed, 0 = observed zero. The schema CHECKs both >= 0.
+    reactions = models.PositiveIntegerField(blank=True, null=True, verbose_name='reactions')
+    comments = models.PositiveIntegerField(blank=True, null=True, verbose_name='comments')
+    # What a comment or repost answers or repeats, when known.
+    parent_url = models.TextField(blank=True, null=True, verbose_name='parent link')
+    collected_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='collected')
+    addon = models.ForeignKey(
+        Addons,
+        models.PROTECT,
+        db_column='addon',
+        blank=True,
+        null=True,
+        editable=False,
+        verbose_name='add-on',
+    )
+
+    class Meta:
+        managed = False
+        db_table = 'posts'
+        verbose_name = 'post'
+        verbose_name_plural = 'posts'
+
+    def __str__(self):
+        return f'{self.kind}: {self.url}'
 
 
 class Drafts(models.Model):
