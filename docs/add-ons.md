@@ -612,6 +612,16 @@ and `--limit` are as in `needs-reply`. Like `needs-reply` it is a storage readou
 contract: `contract_version` is untouched. An add-on that follows up reads this list, files the follow-up as a
 draft, and the person drops off it the moment that draft is `waiting`.
 
+`soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]` is the read for the lead funnel
+joined to our drafts: a JSON array, one row per lead (`id`, `person`, `name`, `network`, `stage`, `stage_at`,
+`days_in_stage`, `open_drafts`, `sent_since_stage`, `last_sent_at`, `suppressed`), oldest stage first.
+`--untouched` keeps the leads with no open draft, no sent draft since `stage_at` and no `bounced` or `opted_out`
+contact point; `--stage connected --untouched` is "accepted and not written to". An add-on that opens
+conversations reads this list and files each opener as a draft; the lead drops off it the moment that draft
+exists. "Written to" is measured only by `drafts.sent_at`: a touch logged only as a free-text interaction is not
+seen. Like `needs-reply` it is a storage readout and is not part of the contract: `contract_version` is
+untouched.
+
 ## Exit codes and streams
 
 | Code | Meaning | stdout | stderr |
