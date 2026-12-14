@@ -1,8 +1,8 @@
 """The `DEFAULT now()` columns of `schema.sql`, mirrored in the models.
 
-`schema.sql` gives nine columns a database-side default — `people.created_at`,
+`schema.sql` gives ten columns a database-side default — `people.created_at`,
 `drafts.created_at`, `campaigns.created_at`, `leads.created_at`, `leads
-.updated_at`, `addons.created_at`, `templates.created_at`,
+.stage_at`, `leads.updated_at`, `addons.created_at`, `templates.created_at`,
 `contact_points.created_at` and `posts.collected_at`, each `timestamptz NOT NULL
 DEFAULT now()`. `inspectdb` cannot see a DB-side default, so the four adopted models
 declared theirs as a bare `DateTimeField()`, and a `NOT NULL` field with no
@@ -70,7 +70,7 @@ DB_DEFAULTED = {
     # written by hand — so it is the column that proves the convention is
     # followed deliberately rather than only repaired where it broke.
     'Campaigns': {'created_at': 'db_default'},
-    'Leads': {'created_at': 'db_default', 'updated_at': 'auto_now'},
+    'Leads': {'created_at': 'db_default', 'stage_at': 'db_default', 'updated_at': 'auto_now'},
     # Written by hand like `campaigns.created_at`, and on a VIEW-ONLY admin:
     # no form of `AddonsAdmin`'s can ever carry the stamp, so what this pins
     # is the declaration alone — that the mirror of `DEFAULT now()` is there

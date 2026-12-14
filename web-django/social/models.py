@@ -89,9 +89,9 @@ LEAD_STAGE_CHOICES = [
     ('dead', 'did not work out'),
 ]
 
-# Mirrors of the nine `DEFAULT now()` columns in schema.sql: `people
+# Mirrors of the ten `DEFAULT now()` columns in schema.sql: `people
 # .created_at`, `drafts.created_at`, `campaigns.created_at`, `leads
-# .created_at`, `leads.updated_at`, `addons.created_at`, `templates
+# .created_at`, `leads.stage_at`, `leads.updated_at`, `addons.created_at`, `templates
 # .created_at`, `contact_points.created_at` and `posts.collected_at`, each
 # `timestamptz NOT NULL DEFAULT now()`. Four of them came through `inspectdb`, which cannot
 # see a database-side default, so it emitted a bare `DateTimeField()` for each
@@ -116,7 +116,7 @@ LEAD_STAGE_CHOICES = [
 #
 # ⚠️ `editable=False` also removes a column from the default *detail*-page
 # fieldsets, and `readonly_fields` alone does not bring it back (a readonly
-# field renders only when `fields`/`fieldsets` also names it). Six of the nine
+# field renders only when `fields`/`fieldsets` also names it). Seven of the ten
 # stay in their changelists, which is where the operator scans them (`posts
 # .collected_at` among them: `PostsAdmin` is view-only, but its changelist
 # carries the stamp as its 'collected' column). The other
@@ -772,6 +772,10 @@ class Leads(models.Model):
     source_url = models.TextField(blank=True, null=True, verbose_name='found at')
     pain = models.TextField(blank=True, null=True, verbose_name='pain, in their words')
     next_step = models.TextField(blank=True, null=True, verbose_name='next step')
+    # Mapped READ-ONLY: `editable=False` keeps it off the forms, and the `leads_stage_at`
+    # trigger (schema.sql) discards any value written to it (it sets now() only when `stage`
+    # changes, and keeps the old value otherwise), so the admin's full-row UPDATE cannot move it.
+    stage_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='in stage since')
     created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='updated')
 

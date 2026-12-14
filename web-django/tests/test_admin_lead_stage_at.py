@@ -2,7 +2,8 @@
 
 `leads.stage_at` ("since when the lead has been at its current stage") is set by a
 database trigger, not by any writer: the admin saves every column its model maps
-(and `Leads` deliberately maps no `stage_at`), so a rule living in the app would either
+(`Leads` maps it read-only, `editable=False`, and the trigger discards any written value, so
+mapping it is safe), so a rule living in the app would either
 move the date on every unrelated save or never move it. These examples pin what that
 means at the operator's surface, each as a row read back from the database:
 
@@ -10,7 +11,9 @@ means at the operator's surface, each as a row read back from the database:
      the form changed;
   2. saving it with a new stage moves `stage_at`;
   3. `invited` is a stage the admin form accepts and a stored `invited` row renders as
-     itself on the changelist and the change page.
+     itself on the changelist and the change page;
+  4. the changelist's 'in stage' column shows the stored date and the whole days since it, on
+     the database clock, and the change page shows the date read-only.
 
 Scratch database built from `schema.sql` by `tests/_db.py`; with no reachable Postgres the
 examples skip honestly, like the sibling modules.
@@ -177,6 +180,33 @@ class LeadStageAtThroughTheAdminTest(unittest.TestCase):
         self.assertIn('<option value="invited" selected>invited</option>', pages['change'])
         self.assertIn('invited', pages['changelist'])
         self.assertIn('li:stage-anna', pages['changelist'])
+
+    def test_the_changelist_shows_the_planted_date_and_whole_days_in_stage(self):
+        _plant_stage_at('commented', LONG_AGO)
+        expected_days = database.sql(
+            'select floor(extract(epoch from now() - stage_at) / 86400)::int as d from leads '
+            'where id = %s',
+            (lead_id,),
+        )[0]['d']
+        result = run_probe(
+            ADMIN_GET, DATABASE_URL=database.url, SECRET_KEY=DUMMY_SECRET, PROBE_LEAD=str(lead_id)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pages = json.loads(result.stdout)
+        self.assertGreater(expected_days, 2000, 'the planted date is years ago')
+        self.assertIn(f'2020-01-02, {expected_days} d', pages['changelist'])
+        self.assertIn('2020', pages['change'])
+        self.assertNotIn('name="stage_at"', pages['change'], 'the date is read-only, not a form field')
+
+    def test_a_lead_23_hours_in_stage_is_zero_days(self):
+        database.sql('alter table leads disable trigger leads_stage_at')
+        database.sql("update leads set stage_at = now() - interval '23 hours' where id = %s", (lead_id,))
+        database.sql('alter table leads enable trigger leads_stage_at')
+        result = run_probe(
+            ADMIN_GET, DATABASE_URL=database.url, SECRET_KEY=DUMMY_SECRET, PROBE_LEAD=str(lead_id)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(', 0 d', json.loads(result.stdout)['changelist'])
 
 
 if __name__ == '__main__':
