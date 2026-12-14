@@ -13,10 +13,13 @@
 // max(published_at) replaced by the first row's value fails the last_published_at assertions; dropping
 // `nulls last` fails the undated-last test.
 //
-// Drafts leg (scout-300): `drafts` is the LAST key, every unsent draft (draft/waiting/approved) addressed to the
+// Drafts leg (scout-300): `drafts` (the key before the trailing `lead`, scout-308) is every unsent draft (draft/waiting/approved) addressed to the
 // person. Mutants run and recorded on the ticket: dropping the status filter (sent/skipped leak in), dropping
 // the target_person predicate (another person's draft leaks), restricting status to ('waiting','approved')
 // (the status-draft row disappears) -- each fails the drafts tests below.
+//
+// Lead leg (scout-308): `lead` is the LAST key -- the person's leads row with days_in_stage on the database
+// clock, or null. Stage dates are set by INSERT, because the leads trigger resets stage_at on any UPDATE.
 //
 // Run: npm test   (or: node --test test/soc-dossier.test.mjs)
 import test, { before, after } from 'node:test';
@@ -262,13 +265,14 @@ const addDraft = async (person, status, body, extra = {}) => (await sql(
   [status, person, body, extra.created_at ?? new Date().toISOString(), extra.target_url ?? null, extra.target_note ?? null,
    extra.question ?? null, extra.campaign_id ?? null, extra.approved_at ?? null, extra.fail_reason ?? null, extra.failed_at ?? null]))[0].id;
 
-test('a person with no drafts gets drafts [] as the LAST key, person/posts/interactions keep their positions', T, async t => {
+test('a person with no drafts gets drafts [] (and lead null), person/posts/interactions keep their positions', T, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
   await sql(`insert into people (id, name, network) values ('nodrafts','No Drafts','linkedin')`);
   const d = await dossier('nodrafts');
   assert.deepEqual(d.drafts, []);
-  assert.deepEqual(Object.keys(d), ['person', 'posts', 'interactions', 'drafts']);
-  assert.equal(Object.keys(d).at(-1), 'drafts');
+  assert.deepEqual(Object.keys(d), ['person', 'posts', 'interactions', 'drafts', 'lead']);
+  assert.equal(Object.keys(d).at(-1), 'lead');
+  assert.equal(d.lead, null);
 });
 
 test('drafts lists only draft/waiting/approved addressed to the person, ordered by created_at then id, with exactly the listed keys', T, async t => {
@@ -319,8 +323,94 @@ test('a failed draft (status waiting, approved_at null, fail_reason/failed_at se
 
 test('dossier writes nothing', T, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
-  const counts = async () => JSON.stringify(await sql(`select (select count(*) from people) p, (select count(*) from posts) po, (select count(*) from interactions) i, (select count(*) from drafts) d`));
+  const counts = async () => JSON.stringify(await sql(`select (select count(*) from people) p, (select count(*) from posts) po, (select count(*) from interactions) i, (select count(*) from drafts) d, (select count(*) from leads) l, (select md5(string_agg(l::text, '|' order by id)) from leads l) lh`));
   const before = await counts();
   await dossier('ann'); await dossier('bob');
   assert.equal(await counts(), before);
+});
+
+const LEAD_KEYS = ['id', 'stage', 'stage_at', 'days_in_stage', 'source_url', 'pain', 'next_step', 'created_at', 'updated_at'];
+const leadCli = async (...args) => new Promise((resolve, reject) => {
+  const c = spawn(process.execPath, [path.join(testDir, '..', 'bin', 'lead.mjs'), ...args], { env: { ...process.env, DATABASE_URL: dbUrl }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '';
+  c.stdout.on('data', d => { output += d; });
+  c.stderr.on('data', d => { output += d; });
+  c.on('exit', code => resolve({ code, output }));
+  c.on('error', reject);
+});
+
+test('lead: a person without a lead row gets lead null (the key is present, not omitted and not {})', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into people (id, name, network) values ('nolead','No Lead','linkedin')`);
+  const d = await dossier('nolead');
+  assert.ok('lead' in d);
+  assert.strictEqual(d.lead, null);
+});
+
+test('lead: exactly the listed keys, id a string, nulls stay null, stage_at/created_at serialized like drafts dates', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into people (id, name, network) values ('haslead','Has Lead','linkedin')`);
+  const [row] = await sql(
+    `insert into leads (person, stage, stage_at, source_url, pain, next_step, created_at, updated_at)
+     values ('haslead','talking', now() - interval '3 days 5 hours', 'https://x.example/l', 'slow reviews', 'call', '2026-12-01T10:00:00Z', '2026-12-02T10:00:00Z') returning id`);
+  const { lead } = await dossier('haslead');
+  assert.deepEqual(Object.keys(lead), LEAD_KEYS);
+  assert.equal(lead.id, String(row.id));
+  assert.equal(typeof lead.id, 'string');
+  assert.equal(lead.stage, 'talking');
+  assert.equal(lead.source_url, 'https://x.example/l');
+  assert.equal(lead.pain, 'slow reviews');
+  assert.equal(lead.next_step, 'call');
+  assert.equal(lead.created_at, '2026-12-01T10:00:00.000Z');
+  assert.equal(lead.updated_at, '2026-12-02T10:00:00.000Z');
+  assert.match(lead.stage_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  const bare = await sql(`insert into people (id, name, network) values ('barelead','Bare','linkedin') returning id`);
+  await sql(`insert into leads (person) values ($1)`, [bare[0].id]);
+  const b = (await dossier('barelead')).lead;
+  assert.deepEqual(Object.keys(b), LEAD_KEYS);
+  assert.equal(b.stage, 'candidate');
+  for (const k of ['source_url', 'pain', 'next_step']) assert.equal(b[k], null, `${k} stays null`);
+});
+
+test('lead: days_in_stage is whole days on the database clock (3 days 5 hours -> 3; 23 hours -> 0)', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into people (id, name, network) values ('days3','D3','linkedin'), ('days0','D0','linkedin')`);
+  await sql(`insert into leads (person, stage, stage_at) values ('days3','commented', now() - interval '3 days 5 hours'), ('days0','commented', now() - interval '23 hours')`);
+  assert.strictEqual((await dossier('days3')).lead.days_in_stage, 3);
+  assert.strictEqual((await dossier('days0')).lead.days_in_stage, 0);
+});
+
+test('lead: a stage change moves stage_at, a same-stage save through the real writers does not', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into people (id, name, network) values ('mover','Mover','linkedin')`);
+  const added = await leadCli('add', '--person', 'mover', '--stage', 'commented');
+  assert.equal(added.code, 0, added.output);
+  const leadId = (await dossier('mover')).lead.id;
+  // Backdate through a non-trigger route: disable the trigger just for the fixture write.
+  await sql(`alter table leads disable trigger leads_stage_at`);
+  try { await sql(`update leads set stage_at = now() - interval '10 days' where id = $1`, [leadId]); }
+  finally { await sql(`alter table leads enable trigger leads_stage_at`); }
+  const before = (await dossier('mover')).lead;
+  assert.equal(before.days_in_stage, 10);
+
+  const same = await leadCli('add', '--person', 'mover', '--stage', 'commented', '--pain', 'new words');
+  assert.equal(same.code, 0, same.output);
+  const afterSame = (await dossier('mover')).lead;
+  assert.equal(afterSame.pain, 'new words', 'the upsert did save');
+  assert.equal(afterSame.stage_at, before.stage_at, 'same-stage save leaves stage_at');
+  assert.equal(afterSame.days_in_stage, 10);
+
+  const moved = await leadCli('stage', leadId, '--stage', 'invited');
+  assert.equal(moved.code, 0, moved.output);
+  const afterMove = (await dossier('mover')).lead;
+  assert.equal(afterMove.stage, 'invited');
+  assert.notEqual(afterMove.stage_at, before.stage_at);
+  assert.equal(afterMove.days_in_stage, 0);
+});
+
+test('lead: an unknown person stays exit 3 with nothing on stdout', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const r = await soc(['dossier', 'nobody-at-all']);
+  assert.equal(r.code, 3);
+  assert.equal(r.stdout, '');
 });
