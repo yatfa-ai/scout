@@ -15,11 +15,15 @@ too, so both screens say it before the approver presses Approve; this is no long
 pace stamps are the same rule as `CAMPAIGN_SEND_WINDOW_SQL` and
 `social/campaign_pace.py`.
 
-⚠️ A declared parity deviation: the Node card renders neither `target_person`
-nor the message history, so it cannot say who a draft is for or whether they
-were contacted before. This card says both — the recipient in its meta row, one
-line about the person under the note — and the comments on those two elements
-carry what each costs and what it deliberately does not do.
+Parity on the recipient: the Node card renders the recipient and the message
+history too — `waiting()` in `web/index.html`, fed by the same waiting leg of
+`GET /api/state` in `web/server.mjs`, says who a draft is for and whether they
+were contacted before, worded exactly as this card says it; this is no longer a
+deviation. This card says both — the recipient in its meta row, one line about
+the person under the note — and the comments on those two elements carry what
+each costs and what it deliberately does not do. One difference by design: the
+Node screen has no person page, so its recipient is plain text where this one
+links to the admin change page.
 
 The nav row mirrors `TABS` in `web/index.html`, with the five panes the Node
 screen renders from `/api/state` pointing at the admin changelists that carry

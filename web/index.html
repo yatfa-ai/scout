@@ -20,6 +20,7 @@
   .meta { color:var(--mute); font-size:13px; display:flex; gap:10px; flex-wrap:wrap; margin-bottom:8px; }
   .tag { border:1px solid var(--line); border-radius:6px; padding:0 8px; }
   .note { margin:6px 0 10px; }
+  .contact { color:var(--mute); font-size:13px; margin:6px 0 10px; }
   pre.text, textarea { width:100%; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px; font:14px/1.55 "Segoe UI",system-ui,sans-serif; color:var(--ink); white-space:pre-wrap; margin:0; }
   textarea { min-height:140px; resize:vertical; }
   .facts, .ask { font-size:13px; color:var(--mute); margin-top:10px; }
@@ -100,15 +101,63 @@ function heldNotice(d) {
   return null;
 }
 
+// WHO the card is for and what happened with that person before — the two halves of queue.html's
+// one `.contact` line, on every open card (waiting AND approved): information for the approver,
+// and nothing more. Nothing here refuses or warns, Approve is the button it was, and whether to
+// act on a second contact is the owner's decision rather than this card's.
+//
+// The earlier half is SERVED: GET /api/state words the message history on the database's clock
+// («1 sent (Alpha), 1 reply», the Django card's own rule), and a null — a never-contacted person,
+// or a draft that names nobody — shows nothing, exactly `_contact_for`'s (None, None, None).
+function earlierLine(d) {
+  return d.earlier ? `Earlier with this person: ${esc(d.earlier)}` : null;
+}
+
+// The also-open half, computed HERE over S.waiting itself, which IS the Django card's population:
+// the whole open queue, this page's own drafts INCLUDED, so the card takes the draft it is
+// rendered on back out and what is left is its «also open». `_open_draft_segments`'s wording —
+// «1 draft in Beta», «2 drafts in Alpha», «1 draft with no campaign» — ordered by campaign name
+// with the campaign-less group last, so the line reads the same on every card that carries it.
+// Campaign names are not ts figures: this is the one ordering the browser may compute (the
+// Django card sorts it in Python, not in SQL). Null when nothing is left — a person whose only
+// open draft is this card says nothing here, and neither does a draft that names nobody.
+function alsoOpen(d) {
+  if (d.target_person == null) return null;
+  const counts = new Map();
+  for (const x of S.waiting) {
+    if (x.target_person !== d.target_person) continue;
+    const name = x.campaign_name || null;
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  const own = d.campaign_name || null;
+  counts.set(own, (counts.get(own) || 0) - 1);
+  const parts = [];
+  for (const [name, n] of [...counts.entries()].sort((a, b) =>
+    (a[0] === null) - (b[0] === null) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
+    if (!n) continue;
+    parts.push(`${n} draft${n === 1 ? '' : 's'}${name ? ` in ${name}` : ' with no campaign'}`);
+  }
+  return parts.join(', ') || null;
+}
+
 function waiting() {
   if (!S.waiting.length) return '<div class="empty">Nothing is waiting. The agent will bring new items here.</div>';
   return '<p class="help">"Approve" applies to this card only; other drafts are not touched. After you click it, the agent sends the text and moves the card to "sent" — unless the draft\'s campaign is paused or done: then the text is held until the campaign is active again. The same holds while an active campaign\'s send window is closed: the text goes out when the window opens. And while the campaign\'s daily cap or minimum gap leaves no room for it: the text goes out when there is.</p>' +
-    S.waiting.map(d => `
+    S.waiting.map(d => {
+      // queue.html's card word for word: the recipient in the meta row («for Ann (linkedin)»,
+      // plain text — the Node screen has no person page to link to, unlike queue.html's link),
+      // and one line about the person under the note, both halves esc()'d on the way out.
+      const earlier = earlierLine(d), also = alsoOpen(d);
+      const contact = earlier ? (also ? `${earlier}; also open: ${esc(also)}` : earlier)
+        : also ? `Also open to this person: ${esc(also)}` : null;
+      return `
     <div class="card ${d.status==='approved'?'approved':''}" id="d${d.id}">
       <div class="meta"><span class="tag">${NET[d.network]}</span><span class="tag">${KIND[d.kind]}</span>
+        ${d.person_name ? `<span class="recipient">for ${esc(d.person_name)} (${esc(d.person_network)})</span>` : ''}
         ${d.target_url ? `<a href="${esc(d.target_url)}" target="_blank" rel="noopener">target</a>` : ''}
         ${d.status==='approved' ? `<span class="stamp">${stamp(d)}</span>` : ''}</div>
       <div class="note">${esc(d.target_note)}</div>
+      ${contact ? `<div class="contact">${contact}</div>` : ''}
       <pre class="text" id="t${d.id}">${esc(d.body)}</pre>
       ${d.facts ? `<div class="facts"><b>Facts:</b> ${esc(d.facts)}</div>` : ''}
       ${d.status==='waiting' && heldNotice(d) ? `<div class="ask">${heldNotice(d)}</div>` : ''}
@@ -121,7 +170,7 @@ function waiting() {
              <button class="btn" onclick="skip(${d.id})">Skip</button>`
           : `<button class="btn" onclick="unapprove(${d.id})">Return to waiting</button>`}
       </div>
-    </div>`).join('');
+    </div>`; }).join('');
 }
 
 async function approve(id) {
