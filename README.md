@@ -42,6 +42,7 @@ cp .env.example .env            # set DATABASE_URL
 node bin/soc.mjs migrate        # apply schema.sql (idempotent)
 npm run web                     # http://127.0.0.1:4177
 node bin/soc.mjs help           # CLI reference (incl. `pace`: last send and sends in 24h, for add-ons that pace themselves)
+node bin/soc.mjs queue          # the drafts of one status (`--status waiting|approved|sent|skipped|draft|all`), one row each; the last key, `skip_reason`, is the stored decline reason cut to 200 characters, and `null` means none is stored, never that the draft was not declined
 node bin/soc.mjs campaigns      # the campaigns: id, name, purpose, status and limits (`soc campaign --name …` creates or changes one)
 node bin/soc.mjs templates      # the stored message templates (`soc template …` stores one; see Templates)
 ```
