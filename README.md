@@ -127,7 +127,7 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   behind them; a report filed with no `--addon` names none and says so. The people changelist says
   whose turn it is with each person — *needs a reply*, *reply being written* (an open draft
   waits in the queue), *waiting on them* or *no messages yet* — and filters by it, so a person
-  who replied and was never answered no longer looks like one still waiting on us. `drafts` is
+  who replied and was never answered no longer looks like one still waiting on us. A *follow-up due* filter (any age, or quiet 7, 14 or 30 days or more) and a *last sent* column on that changelist read the same definition as `soc waiting-on-them [--quiet-days N]`, aged by the database-clocked `drafts.sent_at`. `drafts` is
   listed
   there too, but view-only — the queue owns its writes, and it shows which campaign each draft
   belongs to. For a draft whose last send attempt came back failed it also says when and which
@@ -484,7 +484,7 @@ listed after every dated row without it. `--campaign` and `--network` behave as 
 unknown campaign is exit 3), `--limit` defaults to 50 (at most 500; exit 2 otherwise) and trims after the order
 `last_sent_at`, `last_out_ts`, `last_out_id`. A person with a later inbound message is not listed (that is
 `needs-reply`'s). "Latest" is a text sort on `ts`, so an approximate `~` stamp sorts last and can mask a real
-later reply. Storage readout only; not part of the add-on contract.
+later reply. Storage readout only; not part of the add-on contract. The People changelist's *follow-up due* filter and `last sent` column (`PeopleAdmin`) read this same definition, so the admin and this command list the same people at the same age.
 
 ## Person dossier
 
