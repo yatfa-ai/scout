@@ -484,7 +484,7 @@ test('an id-less in row derives the same id as soc inbound for the same fields, 
   assert.equal((await interactionRows()).length, 2);
 });
 
-test('people.created_at: a dump keeps each person\'s value through export -> truncate -> import, an id-less record defaults to now, and a re-run moves nothing', { timeout: 120_000 }, async t => {
+test('people.created_at: a dump keeps each person\'s value through export -> truncate -> import, a record without created_at defaults to now, and a re-run moves nothing', { timeout: 120_000 }, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
   await reset();
   await sql(`insert into people (id,name,network,created_at) values ('old','Old','x','2024-03-05T10:00:00Z')`);
@@ -502,7 +502,7 @@ test('people.created_at: a dump keeps each person\'s value through export -> tru
   // (b) an operator record without created_at lands at now(), not NULL and not rolled back.
   fs.appendFileSync(path.join(seedDir, 'people.jsonl'), JSON.stringify({ id: 'new', name: 'New', network: 'x' }) + '\n');
   const second = await runCli(importPath, []);
-  assert.equal(second.code, 0, `import with an id-less-created_at record failed:\n${second.output}`);
+  assert.equal(second.code, 0, `import with a created_at-less record failed:\n${second.output}`);
   const fresh = (await sql(`select extract(epoch from (now() - created_at)) as age from people where id='new'`))[0];
   assert.ok(fresh.age !== null && Math.abs(Number(fresh.age)) < 30, `created_at should be about now, age ${fresh.age}s`);
 

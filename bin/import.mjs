@@ -85,7 +85,7 @@ try {
        // above), else the import rolls back naming the line, as the posts leg does for `posts.addon`.
        p.addon ?? null,
        // `created_at` is the dump's own value (when the person entered the ledger), never the restore
-       // time: the People admin orders by it and `soc dossier` returns it. It is NOT NULL, so an absent
+       // time: the People admin orders by it. It is NOT NULL, so an absent
        // key (an operator-written record) must reach the column as now() through coalesce, not as an
        // explicit NULL, which would roll the whole import back.
        p.created_at ?? null]);
