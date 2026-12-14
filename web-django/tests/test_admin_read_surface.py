@@ -118,7 +118,7 @@ LIST_DISPLAY = {
     ],
     'People': [
         'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status',
-        'turn', 'interaction_count', 'first_seen', 'researched_at', 'job_hunting_state',
+        'turn', 'last_sent', 'interaction_count', 'first_seen', 'researched_at', 'job_hunting_state',
         'created_at', 'addon_name',
     ],
     'Leads': [

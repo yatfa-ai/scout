@@ -66,7 +66,7 @@ VOLUME_PREFIX = 'zz-research-person-'
 
 # `PeopleAdmin.list_display`, one cell per column after the action checkbox the admin renders first.
 PEOPLE_COLUMNS = [
-    'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status', 'turn',
+    'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status', 'turn', 'last_sent',
     'interaction_count', 'first_seen', 'researched_at', 'job_hunting_state', 'created_at',
     'addon_name',
 ]

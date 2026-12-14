@@ -59,6 +59,7 @@ from django.core.exceptions import ValidationError
 from django.db import connection
 from django.db.models import (
     Count,
+    DateTimeField,
     DurationField,
     Exists,
     ExpressionWrapper,
@@ -495,6 +496,29 @@ def _has_open_draft():
     )
 
 
+def _last_sent_at():
+    """When the newest SENT draft addressed to the outer `People` row went out.
+
+    A correlated `Max` over `drafts.sent_at` for `status='sent'` drafts of the
+    person (any campaign): one subquery, no join, so a person with several sent
+    drafts is still one row and costs no query per row. `sent_at` is the one
+    `timestamptz` clock in this chain; `interactions.ts` is free text and is
+    never read as an age (`WhoseTurnFilter`'s docstring). NULL for a person with
+    no sent draft: an unknown age, not zero and not today.
+
+    One definition: `PeopleAdmin.get_queryset` annotates it, the `last sent`
+    column shows it and `FollowUpDueFilter` ages by it.
+    """
+    return Subquery(
+        Drafts.objects.filter(target_person=OuterRef('pk'), status='sent')
+        .order_by()
+        .values('target_person')
+        .annotate(_latest=Max('sent_at'))
+        .values('_latest'),
+        output_field=DateTimeField(),
+    )
+
+
 def _awaiting_reply_people():
     """The primary keys of everyone whose turn it is with us: "needs a reply".
 
@@ -670,6 +694,66 @@ class WhoseTurnFilter(admin.SimpleListFilter):
         return queryset
 
 
+class FollowUpDueFilter(admin.SimpleListFilter):
+    """People we wrote to who have gone quiet: a follow-up is due, aged by `sent_at`.
+
+    The People changelist's answer to `soc waiting-on-them [--quiet-days N]`
+    (`bin/soc.mjs`, `commands['waiting-on-them']`, pinned by
+    `test/soc-waiting-on-them.test.mjs`): the same population, from the same
+    definition. It is deliberately WIDER than the ageless «waiting on them»
+    choice of `WhoseTurnFilter` (left untouched), which has no age, keeps a
+    person whose follow-up is already queued and ignores contact points. Here a
+    person is listed when
+
+      * their latest message is ours (`last_direction='out'`),
+      * no open draft is addressed to them (`has_open_draft` is false: `waiting`
+        or `approved` hides a person, `draft` does not), and
+      * none of their contact points is `bounced` or `opted_out`: chasing an
+        opt-out must never be invited.
+
+    Choices: `any` (any age) and `7`, `14`, `30` (quiet that many days or more).
+    A number additionally needs `last_sent_at <= now() - N days`, INCLUSIVE, on
+    the DATABASE clock (`Now()`), never Python's `timezone.now()` and never
+    `interactions.ts`, which is free text. A person with an out message but no
+    sent draft has an unknown age: `any` keeps them, a number excludes them.
+
+    An unknown value — `?due=abc`, `?due=` — narrows nothing and the changelist
+    still renders with every row. The parameter is claimed whatever its value,
+    which is what keeps it out of Django's `DisallowedModelAdminLookup` (a
+    redirect, not a page), the rule `WhoseTurnFilter` and `CampaignFilter` follow.
+    """
+
+    title = 'follow-up due'
+    parameter_name = 'due'
+
+    DAYS = {'7': 7, '14': 14, '30': 30}
+
+    def lookups(self, request, model_admin):
+        return (
+            ('any', 'any age'),
+            ('7', 'quiet 7+ days'),
+            ('14', 'quiet 14+ days'),
+            ('30', 'quiet 30+ days'),
+        )
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value != 'any' and value not in self.DAYS:
+            return queryset
+        queryset = queryset.filter(last_direction='out', has_open_draft=False).exclude(
+            Exists(
+                ContactPoints.objects.filter(
+                    person=OuterRef('pk'), status__in=('bounced', 'opted_out')
+                )
+            )
+        )
+        if value in self.DAYS:
+            queryset = queryset.filter(
+                last_sent_at__lte=Now() - timedelta(days=self.DAYS[value])
+            )
+        return queryset
+
+
 class CampaignFilter(admin.SimpleListFilter):
     """People a campaign has addressed — contacted in it, as a filter.
 
@@ -795,6 +879,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'segment',
         'status',
         'turn',
+        'last_sent',
         'interaction_count',
         'first_seen',
         'researched_at',
@@ -809,6 +894,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     # together are a campaign's reply worklist.
     list_filter = (
         WhoseTurnFilter,
+        FollowUpDueFilter,
         CampaignFilter,
         'network',
         'status',
@@ -1003,6 +1089,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
                 # reading it as a clock is `WhoseTurnFilter`'s docstring.
                 last_direction=_last_direction(),
                 has_open_draft=_has_open_draft(),
+                last_sent_at=_last_sent_at(),
             )
         )
 
@@ -1068,6 +1155,16 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         if obj.last_direction == 'in':
             return 'reply being written' if obj.has_open_draft else 'needs a reply'
         return 'waiting on them'
+
+    @admin.display(description='last sent', ordering='last_sent_at')
+    def last_sent(self, obj):
+        """When we last SENT this person a draft, or the empty marker if never.
+
+        Read off the row's `last_sent_at` annotation (`_last_sent_at`), the
+        clock `FollowUpDueFilter` ages by. A person with no sent draft has an
+        unknown age, so the cell is the admin's empty marker, never 0 or today.
+        """
+        return obj.last_sent_at
 
 
 SEND_DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')

@@ -305,6 +305,7 @@ PEOPLE_COLUMNS = [
     'segment',
     'status',
     'turn',
+    'last_sent',
     'interaction_count',
     'first_seen',
     'researched_at',
@@ -486,8 +487,8 @@ class WhoseTurnDeclarationTest(unittest.TestCase):
 
     def test_the_whose_turn_filter_is_first_on_the_changelist_and_is_a_simple_list_filter(self):
         # Whole and in order: "who is waiting on me" is the question the ledger
-        # exists to answer, so it leads, the per-campaign narrowing sits right
-        # after it (the two together are a campaign's reply worklist), and the
+        # exists to answer, so it leads, the age-aware follow-up filter sits
+        # right after it, the per-campaign narrowing follows (the two together are a campaign's reply worklist), and the
         # three descriptive filters stay beside them — the sidebar is how an
         # operator reaches them — the two research filters follow and the
         # add-on attribution filter closes the list.
@@ -497,8 +498,8 @@ class WhoseTurnDeclarationTest(unittest.TestCase):
                 for entry in self.declared['filters']
             ],
             [
-                'WhoseTurnFilter', 'CampaignFilter', 'network', 'status', 'segment',
-                'ResearchedFilter', 'JobHuntingFilter', 'addon',
+                'WhoseTurnFilter', 'FollowUpDueFilter', 'CampaignFilter', 'network', 'status',
+                'segment', 'ResearchedFilter', 'JobHuntingFilter', 'addon',
             ],
         )
         spec = self.declared['filters'][0]
