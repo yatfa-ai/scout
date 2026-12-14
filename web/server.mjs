@@ -68,9 +68,13 @@ const SEND_WINDOW_SQL = `(c.send_tz is null
 // worded `{count} {noun} ({campaign})` — «sent» never inflects, «reply»/«replies» by count, the
 // suffix dropped when the group names no campaign — joined with ", ". Groups ordered by their
 // latest stamp ASC, then direction, then campaign name: a DISPLAY order, never a clock — `ts` is
-// free text and an approximate «~» stamp sorts last; all text sorts in the database's own
-// collation, and Postgres' default NULLS LAST puts the campaign-less group after named ones at
-// equal ts. string_agg over no groups is NULL — the honest null for a person never contacted and
+// free text, so this is a text sort under the database's own collation, and where that collation
+// puts an approximate leading-«~» stamp is family-dependent (after every plain stamp under a C
+// family, digit-ordered under glibc locales, before them under ICU root — views.py's
+// `_prior_contact` scopes its own «sorts after every plain one» to C.UTF-8). Postgres' default
+// NULLS LAST puts the campaign-less group after named ones at equal ts. Both approval screens
+// read the same database, so they agree word for word under ANY collation. string_agg over no
+// groups is NULL — the honest null for a person never contacted and
 // for a draft naming nobody, exactly `_contact_for`'s (None, None, None). The card deliberately
 // groups a message through its DRAFT although every message has carried its own `campaign_id`
 // since the schema backfill: the Django card's rule predates the column, and this statement
@@ -80,7 +84,7 @@ const PRIOR_CONTACT_SQL = `
                         || case g.direction
                              when 'out' then 'sent'
                              when 'in' then case when g.cnt = 1 then 'reply' else 'replies' end
-                             else g.direction
+                             else g.direction   -- deliberately dead: schema.sql CHECKs direction in ('out','in'); kept to mirror views.py's EARLIER_MESSAGE.get(direction, ...) fallback
                            end
                         || case when g.cname is not null and g.cname <> '' then ' (' || g.cname || ')' else '' end,
                       ', '

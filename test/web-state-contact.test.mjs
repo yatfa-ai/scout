@@ -11,8 +11,12 @@
 // THE ORACLE is the Django card's own wording (web-django/tests/test_queue_prior_contact.py):
 // «1 sent (Alpha), 1 reply» — «sent» never inflects, «reply»/«replies» by count, the campaign
 // suffix dropped for the campaign-less group; groups ordered by their latest stamp ASC, then
-// direction, then campaign name — a DISPLAY order, never a clock (`ts` is free text and an
-// approximate «~» stamp sorts last), all text sorts in the database's own collation. The also-open
+// direction, then campaign name — a DISPLAY order, never a clock: `ts` is free text, so the order
+// is the database's own collation's text sort, and where that collation puts an approximate
+// leading-«~» stamp is family-dependent (after every plain stamp under a C family, digit-ordered
+// under glibc locales, before them under ICU root) — both approval screens read the SAME database,
+// so they agree word for word under ANY collation, and the «~» pins below pick their expected
+// string from a measured probe of this database's placement, never one family. The also-open
 // half is computed client-side over `S.waiting` itself (the whole open queue, this page's own
 // drafts INCLUDED, the card's own draft taken back out), worded per `_open_draft_segments`:
 // «1 draft in Beta», «2 drafts in Alpha», «1 draft with no campaign», campaign-less group last.
@@ -71,6 +75,7 @@ let dbUrl = null;
 let adminClient = null;
 let child = null;
 let baseUrl = null;
+let danaEarlier = null;  // Dana's expected line — where THIS database sorts the «~» stamp, measured in before()
 
 const camp = {};   // campaign name -> id
 const openIds = {};  // fixture key -> draft id
@@ -210,6 +215,28 @@ before(async () => {
   const migrated = await soc(['migrate']);
   assert.equal(migrated.code, 0, `soc migrate failed:\n${migrated.output}`);
 
+  // Where THIS database's collation sorts the fixture's leading-«~» stamp. `ts` is free text, so
+  // the group order is the database's own text sort — the same sort Django's `.order_by('last', …)`
+  // delegates to, and both approval screens read the same database, so they agree word for word
+  // under ANY collation. A real Postgres puts the stamp in one of THREE places by collation
+  // family, so the pins pick Dana's expected line from a measured probe instead of one family:
+  //   * C / C.UTF-8 (byte order): «~» (0x7E) sorts after every plain stamp — reply group LAST;
+  //   * glibc locales (en_US.utf8): punctuation carries reduced weight, so «~2026-12-03» orders
+  //     by its digits — reply group between the 12-02 and 12-05 groups;
+  //   * ICU root (und-x-icu): punctuation sorts before digits — reply group FIRST.
+  const stampOrder = (await sql(`select string_agg(s, ' | ' order by s) as ord from (values
+    ('~2026-12-03'::text), ('2026-12-01 09:00'), ('2026-12-02 10:00'), ('2026-12-05 09:00')) v(s)`))[0].ord;
+  danaEarlier = {
+    ['~2026-12-03 | 2026-12-01 09:00 | 2026-12-02 10:00 | 2026-12-05 09:00']:
+      '1 reply, 1 sent (Alpha), 2 replies (Beta), 1 sent (Beta)',
+    ['2026-12-01 09:00 | 2026-12-02 10:00 | ~2026-12-03 | 2026-12-05 09:00']:
+      '1 sent (Alpha), 2 replies (Beta), 1 reply, 1 sent (Beta)',
+    ['2026-12-01 09:00 | 2026-12-02 10:00 | 2026-12-05 09:00 | ~2026-12-03']:
+      '1 sent (Alpha), 2 replies (Beta), 1 sent (Beta), 1 reply',
+  }[stampOrder];
+  assert.ok(danaEarlier,
+    `this database sorts the «~» stamp in a placement these pins do not know (measured order: ${stampOrder})`);
+
   for (const name of ['Alpha', 'Beta']) await addCampaign(name);
 
   for (const [id, name, network] of Object.values(PEOPLE))
@@ -220,7 +247,10 @@ before(async () => {
   // campaign-less group instead of dropping out):
   //   Ann:   1 sent in Alpha, 1 reply with no draft            -> «1 sent (Alpha), 1 reply»
   //   Dana:  1 sent (Alpha) @12-01, 2 replies (Beta) @12-02, 1 sent (Beta) @12-05 and 1 reply
-  //          with no draft at a leading-«~» stamp              -> «~» sorts last, campaigns interleave
+  //          with no draft at a leading-«~» stamp              -> campaigns interleave; the «~»
+  //          group lands wherever this database's collation sorts its stamp (the probe in
+  //          before() measures that: last under a C family, digit-ordered under glibc, first
+  //          under ICU root)
   //   Eve:   2 sent in Alpha (the noun never inflects)         -> «2 sent (Alpha)»
   //   Frank: three groups at ONE stamp — reply (no draft), then sent Alpha, then sent Beta
   //          -> the direction key orders «in» before «out», the campaign key Alpha before Beta
@@ -228,14 +258,17 @@ before(async () => {
   await addMessage('msg-ann-out', '2026-12-08 09:00', 'out', 'ann', annSent);
   await addMessage('msg-ann-in', '2026-12-09 10:00', 'in', 'ann', null);
 
+  // Dana's groups are SEEDED OUT OF STAMP ORDER (the 12-05 group's rows first) so a dropped
+  // `order by g.last_ts` cannot coincide with the scan order under any collation family — the
+  // named mutant stays observable whatever this database sorts.
+  const danaSentB2 = await addSentDraft('dana', 'Beta');
+  await addMessage('msg-dana-b', '2026-12-05 09:00', 'out', 'dana', danaSentB2);
   const danaSentA = await addSentDraft('dana', 'Alpha');
   await addMessage('msg-dana-a', '2026-12-01 09:00', 'out', 'dana', danaSentA);
   const danaSentB = await addSentDraft('dana', 'Beta');
   await addMessage('msg-dana-in1', '2026-12-02 10:00', 'in', 'dana', danaSentB);
   await addMessage('msg-dana-in2', '2026-12-02 10:00', 'in', 'dana', danaSentB);
   await addMessage('msg-dana-in0', '~2026-12-03', 'in', 'dana', null);
-  const danaSentB2 = await addSentDraft('dana', 'Beta');
-  await addMessage('msg-dana-b', '2026-12-05 09:00', 'out', 'dana', danaSentB2);
 
   const eveSent1 = await addSentDraft('eve', 'Alpha');
   const eveSent2 = await addSentDraft('eve', 'Alpha');
@@ -289,8 +322,7 @@ const EXPECTED = () => ({
   [openIds['bob-beta']]: { person: 'bob', campaign: 'Beta', earlier: null },
   [openIds['carol-alpha']]: { person: 'carol', campaign: 'Alpha', earlier: null },
   [openIds['carol-none']]: { person: 'carol', campaign: null, earlier: null },
-  [openIds['dana-beta']]: { person: 'dana', campaign: 'Beta',
-    earlier: '1 sent (Alpha), 2 replies (Beta), 1 sent (Beta), 1 reply' },
+  [openIds['dana-beta']]: { person: 'dana', campaign: 'Beta', earlier: danaEarlier },
   [openIds['eve-alpha']]: { person: 'eve', campaign: 'Alpha', earlier: '2 sent (Alpha)' },
   [openIds['frank-beta']]: { person: 'frank', campaign: 'Beta',
     earlier: '1 reply, 1 sent (Alpha), 1 sent (Beta)' },
@@ -323,18 +355,18 @@ test('the waiting leg serves who each open draft is for, its campaign, and the p
     }
   });
 
-test('earlier groups order by their latest stamp — campaigns interleave and an approximate «~» stamp sorts last',
+test('earlier groups order by their latest stamp under the database\'s own collation — campaigns interleave and the «~» stamp lands where that collation sorts it',
   { timeout: 60_000 }, async t => {
     if (!dbUrl) return t.skip(dbNeeded);
     const { waiting } = await getState();
     const byId = new Map(waiting.map(d => [String(d.id), d]));
     // Dana's groups by latest stamp: Alpha-out 12-01, Beta-in 12-02, Beta-out 12-05, and the
-    // campaign-less reply at «~2026-12-03» — a text sort puts the «~» after every plain stamp,
-    // so the reply closes the line although its day is the third.
-    assert.equal(byId.get(openIds['dana-beta']).earlier,
-      '1 sent (Alpha), 2 replies (Beta), 1 sent (Beta), 1 reply');
+    // campaign-less reply at «~2026-12-03» — a text sort puts it wherever THIS database's
+    // collation sorts «~» against digits (the probe in before() measured that placement and
+    // danaEarlier carries the matching line), and the served line must read exactly it.
+    assert.equal(byId.get(openIds['dana-beta']).earlier, danaEarlier);
     // Frank's three groups share ONE stamp: the direction key reads «in» before «out», and the
-    // campaign key reads Alpha before Beta among the two sent groups.
+    // campaign key reads Alpha before Beta among the two sent groups — collation-free keys.
     assert.equal(byId.get(openIds['frank-beta']).earlier,
       '1 reply, 1 sent (Alpha), 1 sent (Beta)');
   });
