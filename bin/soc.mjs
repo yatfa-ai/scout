@@ -608,10 +608,14 @@ const commands = {
   },
 
   // soc queue [--status waiting|approved|sent|skipped|draft|all]
+  // The last key, skip_reason, is the approver's stored decline reason cut to 200 characters. null
+  // means NO reason is stored (a blank reason is stored as NULL, and only a skipped draft can have
+  // one), never that the draft was not declined.
   async queue() {
     const st = flag('status', 'waiting');
     const rows = await q(
-      `select id, network, kind, status, target_url, left(body, 90) as body, created_at
+      `select id, network, kind, status, target_url, left(body, 90) as body, created_at,
+              left(skip_reason, 200) as skip_reason
          from drafts where ($1 = 'all' or status = $1) order by id`, [st]);
     out(rows);
   },
@@ -2368,7 +2372,7 @@ const commands = {
   async help() {
     out(`soc <command>
   migrate                       apply the schema
-  queue [--status waiting|approved|sent|skipped|draft|all]
+  queue [--status waiting|approved|sent|skipped|draft|all]   (rows: id, network, kind, status, target_url, body (90 chars), created_at, skip_reason (200 chars; null = no reason stored, not "never declined"))
   show <id>
   add --network --kind --url --note --body-file|--body [--facts --question --person --campaign] [--status draft|waiting]
   revise <id> --body-file|--body   (waiting|approved only; sent/skipped/draft cannot be edited)
