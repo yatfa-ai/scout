@@ -22,10 +22,71 @@ const readBody = req => new Promise((resolve, reject) => {
   });
 });
 
+// THE WAITING LEG, with the campaign's HOLD computed by the database. An approved draft is not
+// always about to be sent: `commands.approved` in bin/soc.mjs withholds it while its campaign is
+// paused/done, while the campaign's send window is closed, and when the campaign's daily cap
+// balance or minimum gap leaves no room. The screen has to say so, and every figure it says it
+// with is computed HERE (the DB clock, `drafts.sent_at`), never by the browser. Nothing is gated:
+// the stamp is informational, approve/unapprove stay allowed.
+//
+// The fragments below MIRROR bin/soc.mjs (CAMPAIGN_PACE_SQL, CAMPAIGN_EFFECTIVE_CAP_SQL,
+// CAMPAIGN_SEND_WINDOW_SQL) and the hand-out's trailing `where` in commands.approved, and must
+// change with them; web-django/social/campaign_pace.py is the same rule for the Django queue, and
+// test/web-state-holds.test.mjs uses `soc approved` as the oracle. Same field names as the Django
+// template reads: campaign_status, send_window_closed, pace_hold ('cap' | 'gap' | null), pace_cap,
+// pace_sent_24h, pace_gap_min, pace_mins_since_last.
+//   * the rank is `row_number() over (partition by campaign_id order by approved_at, id)` among the
+//     approved drafts of ACTIVE campaigns with an OPEN window only (the hand-out's own filters
+//     come first), so it is NOT a rank over every approved draft;
+//   * daily_cap 0 is a measured zero that holds everything, NULL never holds;
+//   * a campaign that never sent has no pace row: sent_24h reads 0, mins_since_last stays NULL and
+//     the gap is skipped (never read as 0); the gap is `>=` inclusive;
+//   * no send_tz means no window (never closed); until-hour is exclusive.
+const PACE_SQL = `select campaign_id,
+         count(*) filter (where sent_at > now() - interval '24 hours')::int as sent_24h,
+         min(sent_at) as first_sent_at,
+         floor(extract(epoch from (now() - max(sent_at))) / 60)::int as mins_since_last
+    from drafts
+   where status = 'sent' and campaign_id is not null
+   group by campaign_id`;
+const EFFECTIVE_CAP_SQL = `case when c.ramp_days is null then c.daily_cap
+                                else (c.daily_cap::bigint
+                                      * least(greatest(1, coalesce(floor(extract(epoch from (now() - p.first_sent_at)) / 86400)::int + 1, 1)),
+                                              c.ramp_days)
+                                      + c.ramp_days - 1) / c.ramp_days
+                           end`;
+const SEND_WINDOW_SQL = `(c.send_tz is null
+                          or ((extract(hour from now() at time zone c.send_tz) >= coalesce(c.send_from_hour, 0)
+                               and extract(hour from now() at time zone c.send_tz) < coalesce(c.send_until_hour, 24))
+                              and (c.send_days is null
+                                   or (array['mon','tue','wed','thu','fri','sat','sun'])[extract(isodow from now() at time zone c.send_tz)::int] = any(c.send_days))))`;
+const WAITING_SQL = `
+  select d.*, pe.name as person_name,
+         c.status as campaign_status,
+         (c.id is not null and not coalesce(${SEND_WINDOW_SQL}, false)) as send_window_closed,
+         case when c.id is not null then coalesce(p.sent_24h, 0) end as pace_sent_24h,
+         p.mins_since_last as pace_mins_since_last,
+         c.min_gap_min as pace_gap_min,
+         ec.cap as pace_cap,
+         case when rk.rn is not null and ec.cap is not null and rk.rn > ec.cap - coalesce(p.sent_24h, 0) then 'cap'
+              when rk.rn is not null and c.min_gap_min is not null and p.mins_since_last is not null
+                   and p.mins_since_last < c.min_gap_min then 'gap'
+         end as pace_hold
+    from drafts d
+    left join people pe on pe.id = d.target_person
+    left join campaigns c on c.id = d.campaign_id
+    left join (${PACE_SQL}) p on p.campaign_id = d.campaign_id
+    left join lateral (select (${EFFECTIVE_CAP_SQL})::int as cap) ec on true
+    left join (select d2.id, row_number() over (partition by d2.campaign_id order by d2.approved_at, d2.id) as rn
+                 from drafts d2
+                 join campaigns c on c.id = d2.campaign_id
+                where d2.status = 'approved' and c.status = 'active' and ${SEND_WINDOW_SQL}) rk on rk.id = d.id
+   where d.status in ('waiting','approved')
+   order by d.id`;
+
 const routes = {
   'GET /api/state': async () => ({
-    waiting: await q(`select d.*, p.name as person_name from drafts d left join people p on p.id = d.target_person
-                      where d.status in ('waiting','approved') order by d.id`),
+    waiting: await q(WAITING_SQL),
     sent: await q(`select d.id, d.network, d.kind, d.body, d.sent_at, d.sent_url, d.target_note from drafts d
                    where d.status = 'sent' order by d.sent_at desc limit 50`),
     ledger: await q(`select * from ledger order by id desc limit 80`),

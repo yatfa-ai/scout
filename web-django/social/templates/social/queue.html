@@ -5,15 +5,16 @@ that redirects back here. The card fields and the button split mirror
 `waiting()` in `web/index.html`: «Approve / Edit / Skip» on a
 `waiting` draft, «Return to waiting» on an approved one.
 
-⚠️ A declared parity deviation: `web/index.html` has no campaign notion at
-all, so its card stamps every approved draft «the agent will send it» and
-cannot tell a held one from a flowing one. This page carries three sentences the
-Node screen has no counterpart for — the held stamp, the waiting card's warning
-and the help paragraph's exception — because `commands.approved` in
-`bin/soc.mjs` withholds an approved draft whose campaign is `paused` or `done`
-and the Node card would keep promising that send. The same sentences also
-cover an active campaign whose send window is shut (`CAMPAIGN_SEND_WINDOW_SQL`) and one whose
-daily cap balance or minimum gap withholds the draft (`social/campaign_pace.py`).
+⚠️ A declared parity deviation: the Node screen's approved stamp (`stamp()` in
+`web/index.html`, fed by the waiting leg of `GET /api/state` in `web/server.mjs`)
+says «held» for the same four reasons this card does — a campaign that is `paused`
+or `done`, a shut send window, a spent daily cap, an unpassed minimum gap — because
+`commands.approved` in `bin/soc.mjs` withholds such a draft. What it still lacks
+is the other two campaign sentences this page carries: the waiting card's warning
+and the help paragraph's exception, so on the Node screen «Approve» on a draft of
+a paused campaign, or one the pace would hold, still reads as promising the send
+until the card is approved. The window and pace stamps are the same rule as
+`CAMPAIGN_SEND_WINDOW_SQL` and `social/campaign_pace.py`.
 
 A second one, of the same kind: the Node card renders neither `target_person`
 nor the message history, so it cannot say who a draft is for or whether they

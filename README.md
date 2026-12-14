@@ -30,7 +30,9 @@ draft -> waiting -> approved -> sent
 
 `waiting` → (approver clicks *Send*) → `approved` → (sender posts, then `soc sent`) → `sent`.
 On the web screen, approving changes **exactly one row**; no other draft is touched. One text,
-one approval.
+one approval. An approved card says «held» instead of «the agent will send it» while its campaign is
+paused or done, its send window is closed, or its daily cap or minimum gap leaves no room for it
+(the same rule `soc approved` applies).
 
 ## Quick start
 
