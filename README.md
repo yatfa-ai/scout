@@ -541,7 +541,8 @@ stage, in order: `candidate` → `commented` (we commented, waiting for their mo
 (connection request sent, not accepted yet) → `connected` (connection accepted) → `talking`
 (they wrote first) → `client` | `dead`. The web screen shows them on the *Leads* tab.
 
-`leads.stage_at` says since when the lead has been at its current stage; `lead.mjs list` shows it.
+`leads.stage_at` says since when the lead has been at its current stage; `lead.mjs list` shows it, and so do `soc leads`, the `lead` key of `soc dossier`, the
+in-stage column of the Django Leads pane and the web screen's Leads tab.
 The database sets it (a trigger on `leads`): it moves when the stage changes and at no other time,
 so re-running `add` with the same stage, saving a lead in the Django admin, or editing `pain` /
 `next_step` leaves it alone, and no writer can set it by hand. For leads that existed before the
