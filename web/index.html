@@ -87,9 +87,22 @@ function stamp(d) {
   return at + 'the agent will send it';
 }
 
+// The waiting card's one warning, before the click: the same two sentences as queue.html, status
+// first (a paused or done campaign wins over a closed window), at most one per card. campaign_status
+// and send_window_closed come from GET /api/state (the database's clock, never this browser's);
+// a draft with no campaign has neither, so it gets none. cap/gap are not ranked for waiting drafts
+// and stay in the help line's general sentence. Informational only: approve, edit and skip stay allowed.
+function heldNotice(d) {
+  if (d.campaign_status && d.campaign_status !== 'active')
+    return `<b>Campaign is ${esc(d.campaign_status)}:</b> the agent will not send this text while the campaign is not active. Approve will hold it, not send it.`;
+  if (d.send_window_closed)
+    return `<b>Send window closed:</b> the agent will not send this text while the campaign's send window is closed. Approve will hold it until the window opens.`;
+  return null;
+}
+
 function waiting() {
   if (!S.waiting.length) return '<div class="empty">Nothing is waiting. The agent will bring new items here.</div>';
-  return '<p class="help">"Approve" applies to this card only; other drafts are not touched. After you click it, the agent sends the text and moves the card to "sent".</p>' +
+  return '<p class="help">"Approve" applies to this card only; other drafts are not touched. After you click it, the agent sends the text and moves the card to "sent" — unless the draft\'s campaign is paused or done: then the text is held until the campaign is active again. The same holds while an active campaign\'s send window is closed: the text goes out when the window opens. And while the campaign\'s daily cap or minimum gap leaves no room for it: the text goes out when there is.</p>' +
     S.waiting.map(d => `
     <div class="card ${d.status==='approved'?'approved':''}" id="d${d.id}">
       <div class="meta"><span class="tag">${NET[d.network]}</span><span class="tag">${KIND[d.kind]}</span>
@@ -98,6 +111,7 @@ function waiting() {
       <div class="note">${esc(d.target_note)}</div>
       <pre class="text" id="t${d.id}">${esc(d.body)}</pre>
       ${d.facts ? `<div class="facts"><b>Facts:</b> ${esc(d.facts)}</div>` : ''}
+      ${d.status==='waiting' && heldNotice(d) ? `<div class="ask">${heldNotice(d)}</div>` : ''}
       ${d.question ? `<div class="ask"><b>Question for you:</b> ${esc(d.question)}</div>` : ''}
       ${d.fail_reason ? `<div class="ask"><b>Last send attempt failed:</b> ${esc(d.fail_reason)}</div>` : ''}
       <div class="row" id="r${d.id}">

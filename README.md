@@ -32,7 +32,7 @@ draft -> waiting -> approved -> sent
 On the web screen, approving changes **exactly one row**; no other draft is touched. One text,
 one approval. An approved card says «held» instead of «the agent will send it» while its campaign is
 paused or done, its send window is closed, or its daily cap or minimum gap leaves no room for it
-(the same rule `soc approved` applies).
+(the same rule `soc approved` applies); a waiting card of a paused or done campaign, or of one whose send window is closed, carries one warning before the click («Campaign is paused», «Send window closed»), and the help line says the same exception.
 
 ## Quick start
 
