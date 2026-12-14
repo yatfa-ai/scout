@@ -55,9 +55,10 @@ first as its own positive control.
 rather than content: a changelist must not grow a query with its page. It
 covers seven of the eleven changelists this admin owns — the five that resolve
 something per row, through the two annotated values (the interaction's
-resolved person name, the person's message count) and the six
-`list_select_related` foreign-key hops (`interactions.draft` and the message's
-own `interactions.campaign`, then `leads.person`,
+resolved person name, the person's message count) and the seven
+`list_select_related` foreign-key hops (`interactions.draft`, the message's
+own `interactions.campaign` and the thread parent `interactions.in_reply_to`,
+then `leads.person`,
 `questions.asker`, `drafts.target_person` and `drafts.campaign`), plus
 `ledger`, whose only changed column is the replacement anchor, and
 `campaigns`, whose own columns are its row's — and `_add_bulk_rows` populates
@@ -110,7 +111,7 @@ OPERATOR = 'admin-read-tests-operator'
 LIST_DISPLAY = {
     'Interactions': [
         'id', 'ts', 'network', 'direction', 'kind', 'person_name', 'post_url_link',
-        'draft', 'campaign_name', 'addon_name', 'text_preview',
+        'in_reply_to_name', 'draft', 'campaign_name', 'addon_name', 'text_preview',
     ],
     'Questions': [
         'id', 'date', 'network', 'question_preview', 'url_link', 'asker_or_role', 'to_us',
@@ -140,7 +141,8 @@ LIST_DISPLAY = {
 # Every admin-callable column the changelists carry, per model, with the field
 # each one must sort by: the content previews and the resolved values first,
 # then the five anchors, the "asked by" fallback, and the columns the later
-# slices added — the interaction's add-on, the person's turn.
+# slices added — the interaction's add-on, the person's turn, the reply's
+# parent.
 NEW_COLUMNS = {
     'Interactions': {
         'person_name': 'person_label',
@@ -151,6 +153,9 @@ NEW_COLUMNS = {
         # The row's own add-on column: `addons.name` IS the key, so the cell
         # sorts by the column it reads and joins nothing.
         'addon_name': 'addon',
+        # What the reply answers, sorted by the parent row's own ts: one hop,
+        # and `list_select_related` carries the join.
+        'in_reply_to_name': 'in_reply_to__ts',
     },
     'Questions': {
         'question_preview': 'question',
@@ -817,7 +822,8 @@ def _add_bulk_rows(volume):
 
     ⚠️ Every bulk row POPULATES the foreign key its changelist displays — each
     question's `asker`, each draft's `target_person` AND `campaign_id`, and
-    each interaction's `draft_id`. A bulk row with a null foreign key costs no
+    each interaction's `draft_id` and its `in_reply_to` parent. A bulk row
+    with a null foreign key costs no
     per-row query, so seeding them empty would fill the measured page with
     cheap rows and the example would pass over a live N+1 — and worse, the
     cheap rows displace the fixture off page 1, which can make the count
@@ -826,16 +832,20 @@ def _add_bulk_rows(volume):
     unmeasured.
 
     ⚠️ That rule has a DEPTH, and the depth is as blinding as a null: a
-    changelist that resolves two foreign keys needs BOTH populated. The
-    interactions changelist renders the draft AND the message's own campaign,
-    so these rows name `targeted_draft_id` and carry the fixture `campaign_id`:
-    a null one resolves to `None` for free, exactly like a null `draft_id`
-    here. Measured against an admin whose `list_select_related` leaves
-    `campaign` out, the example fails on the per-row fetch it would hide
-    (`107 != 8` in the same harness before the column existed). A FALLING
-    count would be the displacement this warning opened with — cheap rows
-    pushing the one that had to be resolved off page 1 — never a reading of
-    the hop.
+    changelist that resolves three foreign keys needs ALL THREE populated. The
+    interactions changelist renders the draft, the message's own campaign AND
+    the parent a reply threads to, so these rows name `targeted_draft_id`,
+    carry the fixture `campaign_id` and point their `in_reply_to` at the
+    fixture out row `i-camp-out`: a null one resolves to `None` for free,
+    exactly like a null `draft_id` here — and a page of nulls would measure
+    nothing, because the column's accessor never touches a null parent.
+    Measured against an admin whose `list_select_related` leaves `campaign`
+    out, the example fails on the per-row fetch it would hide (`107 != 8` in
+    the same harness before the column existed); against one that leaves
+    `in_reply_to` out it fails the same way on the parents these rows name.
+    A FALLING count would be the displacement this warning opened with — cheap
+    rows pushing the one that had to be resolved off page 1 — never a reading
+    of the hop.
     """
     database.sql(
         """insert into people (id, name, network, headline, first_seen)
@@ -843,14 +853,15 @@ def _add_bulk_rows(volume):
            from generate_series(1, %s) g""",
         (BULK_PREFIX, volume),
     )
-    # `targeted_draft_id` and the fixture `campaign_id`: the interactions
-    # changelist renders the draft AND the message's own campaign, so the bulk
-    # rows must name both (see the depth warning above).
+    # `targeted_draft_id`, the fixture `campaign_id` and the fixture out row
+    # `i-camp-out` as the thread parent: the interactions changelist renders
+    # the draft, the message's own campaign AND the reply's parent, so the
+    # bulk rows must name all three (see the depth warning above).
     database.sql(
         """insert into interactions (id, ts, network, direction, kind, person, text, draft_id,
-                                     campaign_id)
+                                     campaign_id, in_reply_to)
            select %s || '-i:' || g, '2026-11-21 10:00', 'linkedin', 'in', 'reply',
-                  %s || ':' || g, 'bulk text ' || g, %s, %s
+                  %s || ':' || g, 'bulk text ' || g, %s, %s, 'i-camp-out'
            from generate_series(1, %s) g""",
         (BULK_PREFIX, BULK_PREFIX, targeted_draft_id, campaign_id, volume),
     )
@@ -985,12 +996,15 @@ class AdminListingTest(unittest.TestCase):
     def test_leads_load_the_person_with_the_lead(self):
         self.assertEqual(self.admins['Leads']['list_select_related'], ['person'])
 
-    def test_interactions_load_the_draft_and_their_own_campaign_with_the_interaction(self):
-        # The `draft` column renders the related draft and `campaign_name`
-        # reads the row's own `campaign`, so both foreign keys must ride the
-        # interaction's own query. Neither covers the other:
-        # `('draft',)` alone leaves `obj.campaign` a fetch per row — measured
-        # on this harness, a full page went from 8 queries to 107 without it.
+    def test_interactions_load_the_draft_their_campaign_and_the_reply_parent_with_the_interaction(
+        self,
+    ):
+        # The `draft` column renders the related draft, `campaign_name` reads
+        # the row's own `campaign`, and `in_reply_to_name` renders the parent
+        # a reply threads to — three separate joins and none covers another,
+        # so all three must ride the interaction's own query. Any one missing
+        # leaves its column a fetch per row — measured on this harness, a
+        # full page went from 8 queries to 107 without the campaign join.
         #
         # `addon` is deliberately ABSENT, and pinning the list whole is what
         # keeps it out: the add-on column reads `obj.addon_id` off the row it
@@ -998,7 +1012,7 @@ class AdminListingTest(unittest.TestCase):
         # never reads (`InteractionsAddonCostTest` measures that cell instead).
         self.assertEqual(
             self.admins['Interactions']['list_select_related'],
-            ['draft', 'campaign'],
+            ['draft', 'campaign', 'in_reply_to'],
         )
 
     def test_questions_load_the_asker_with_the_question(self):
@@ -1227,6 +1241,92 @@ class InteractionsCampaignTest(ChangelistTestCase):
             {CAMPAIGN_NAME},
             'and the column must agree with the filter it was selected by',
         )
+
+
+# A reply and the out row it answers: the two rows the thread examples read.
+# Seeded per example and removed after, so no other example sees a changelist
+# with a threaded reply on it. Dated after the fixture rows, so `-ts` puts
+# parent and reply on page 1 beside them.
+THREAD_PARENT = ('i-thread-parent', 'out', 'comment', 'our comment the reply answers')
+THREAD_REPLY = ('i-thread-reply', 'in', 'reply', 'the reply that names its parent')
+# The parent's own label, exactly as `Interactions.__str__` renders it
+# (`ts network direction/kind`) — the string the "in reply to" cell must carry.
+THREAD_PARENT_LABEL = '2026-11-22 12:00 linkedin out/comment'
+
+
+def seed_threaded_rows(case):
+    for interaction_id, direction, kind, text in (THREAD_PARENT, THREAD_REPLY):
+        database.sql(
+            """insert into interactions (id, ts, network, direction, kind, text, in_reply_to)
+               values (%s, '2026-11-22 12:00', 'linkedin', %s, %s, %s, %s)""",
+            (interaction_id, direction, kind, text,
+             THREAD_PARENT[0] if interaction_id == THREAD_REPLY[0] else None),
+        )
+    case.addCleanup(
+        database.sql,
+        'delete from interactions where id = any(%s)',
+        ([THREAD_REPLY[0], THREAD_PARENT[0]],),
+    )
+
+
+class InteractionsThreadTest(ChangelistTestCase):
+    """The changelist says what each reply answers.
+
+    `interactions.in_reply_to` is the thread link every writer fills (`soc
+    inbound --reply-to/--draft` resolves a draft to the out-interaction's id,
+    the import carries it in a second pass), and the `draft` column beside the
+    new one names only our own half of the correspondence — a reply carries no
+    draft, so until this column reading a reply could not tell which of our
+    messages it answers. The cell renders the parent row's own
+    `Interactions.__str__` label, ts included, so the parent is locatable in
+    this same list (ordered `-ts`) without a row-link.
+    `test_interactions_load_the_draft_their_campaign_and_the_reply_parent_with_the_interaction`
+    plus `NoQueryPerRowTest` are what keep that foreign key off the per-row
+    path: the bulk rows `NoQueryPerRowTest` measures name `i-camp-out` as
+    their parent, so a missing join grows a query per row there rather than
+    passing on a page of null parents.
+    """
+
+    def setUp(self):
+        super().setUp()
+        seed_threaded_rows(self)
+        self.page = self.changelist('Interactions')
+
+    def test_a_reply_names_the_message_it_answers_by_the_parents_own_label(self):
+        row = self.row_with(self.page, 'Interactions', 'id', THREAD_REPLY[0])
+        # A reply carries no draft, so the cell beside it cannot have answered
+        # this by side effect: the thread column is what names the parent.
+        self.assertEqual(
+            self.cell('Interactions', row, 'draft'),
+            '-',
+            f'{THREAD_REPLY[0]} must carry no draft, or this example proves nothing',
+        )
+        self.assertEqual(
+            self.cell('Interactions', row, 'in_reply_to_name'),
+            THREAD_PARENT_LABEL,
+            'the reply must name the message it answers, by the label the '
+            'parent row itself carries',
+        )
+        # The label is locatable in this same list: the parent renders a row
+        # of its own here, ordered `-ts` like everything else.
+        parent = self.row_with(self.page, 'Interactions', 'id', THREAD_PARENT[0])
+        self.assertEqual(
+            self.cell('Interactions', parent, 'in_reply_to_name'),
+            '-',
+            'the parent is an out row of ours and names no parent of its own',
+        )
+
+    def test_an_unthreaded_reply_and_a_send_show_the_marker(self):
+        # `i-anna-out` is a message of ours: every out row threads to nothing.
+        # `i-anna-in` is a reply written before `--reply-to` resolved a
+        # parent, and none can be guessed for it now.
+        for interaction_id in ('i-anna-out', 'i-anna-in'):
+            row = self.row_with(self.page, 'Interactions', 'id', interaction_id)
+            self.assertEqual(
+                self.cell('Interactions', row, 'in_reply_to_name'),
+                '-',
+                f'{interaction_id} threads to nothing, and "none" must not read as a parent',
+            )
 
 
 class InteractionsAddonTest(ChangelistTestCase):

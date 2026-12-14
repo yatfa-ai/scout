@@ -2094,6 +2094,7 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'kind',
         'person_name',
         'post_url_link',
+        'in_reply_to_name',
         'draft',
         'campaign_name',
         'addon_name',
@@ -2118,13 +2119,15 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     # stays first, because one click to the replies is the older question.
     list_filter = ('direction', 'network', 'kind', 'campaign', 'addon')
     search_fields = ('id', 'person', 'text', 'post_url')
-    # `draft` renders the related draft's own label and `campaign_name` reads
-    # the row's own `campaign`, so load BOTH foreign keys with the interaction:
-    # each is a separate join and neither covers the other. Dropping `campaign`
-    # leaves `obj.campaign` a fetch Django resolves per instance, taking a full
-    # page of rows from 8 queries to 107 (`NoQueryPerRowTest`, which measures
-    # exactly that).
-    list_select_related = ('draft', 'campaign')
+    # `draft` renders the related draft's own label, `campaign_name` reads the
+    # row's own `campaign`, and `in_reply_to_name` renders the parent row a
+    # reply threads to — three foreign keys, each a separate join and none
+    # covering another, so load all three with the interaction. Dropping one
+    # turns that column's read into a fetch Django resolves per instance,
+    # growing a full page of rows by a query per row (`NoQueryPerRowTest`,
+    # which measures exactly that; without the `campaign` join it measured a
+    # full page at 107 queries instead of 8).
+    list_select_related = ('draft', 'campaign', 'in_reply_to')
     ordering = ('-ts',)
 
     def get_queryset(self, request):
@@ -2168,6 +2171,34 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         """
         return _link(obj.post_url, 'link')
 
+    @admin.display(description='in reply to', ordering='in_reply_to__ts')
+    def in_reply_to_name(self, obj):
+        """Which of our messages this reply answers, read from the thread link.
+
+        `interactions.in_reply_to` is that link, and every writer fills it
+        (`soc inbound --reply-to/--draft` resolves a draft to the
+        out-interaction's id, the import carries it in a second pass): a reply
+        names the message it sits under. The `draft` column beside this one
+        names only our own half of the correspondence, and a reply carries no
+        draft, so until this column the record could not say which of our
+        messages a reply answers — the same question `campaign_name` answers
+        on the campaign axis. The cell renders the parent row's own
+        `Interactions.__str__` label ("2026-11-20 10:00 linkedin out/comment"),
+        ts included, so the parent is locatable in this same list (ordered
+        `-ts`) without a row-link.
+
+        Returns None, so the admin renders its own empty marker, for a message
+        that threads to nothing — every out row, an unlinked reply, a row
+        imported before threading was written. `list_select_related` carries
+        the foreign key, so the cell costs no query per row.
+
+        A custom method rather than the bare `in_reply_to` field, which would
+        render through the admin's own FK machinery: the cell must be the
+        parent's label — the same string the change form's select shows for
+        this column — and no second vocabulary gets minted.
+        """
+        return str(obj.in_reply_to) if obj.in_reply_to_id is not None else None
+
     @admin.display(description='campaign', ordering='campaign__name')
     def campaign_name(self, obj):
         """Which campaign the message belongs to, read from its own column.
@@ -2207,9 +2238,10 @@ class InteractionsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         add-on identifies itself by the name it passes to `soc approved
         --addon`), so the raw column already reads as the name — no join, and
         no fetch per row. The related object would cost exactly that fetch,
-        because `addon` is deliberately NOT in `list_select_related`: the draft
-        and its campaign are loaded with the row since two columns render them,
-        while this one column reads its value off the row it already has.
+        because `addon` is deliberately NOT in `list_select_related`: the draft,
+        the message's campaign and the reply's parent are loaded with the row
+        since three columns render them, while this one column reads its value
+        off the row it already has.
 
         None for the rows that honestly name nobody — every report written
         before attribution existed, and every one filed without `--addon` — so
