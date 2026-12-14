@@ -217,10 +217,22 @@ function leads() {
       (l.pain ? '<div class="facts"><b>Their pain:</b> ' + esc(l.pain) + '</div>' : '') +
       (l.next_step ? '<div class="ask"><b>Next step:</b> ' + esc(l.next_step) + '</div>' : '') + '</div>').join('');
 }
+// WHAT THE REPLY ANSWERS — the admin pane's *in reply to* column (InteractionsAdmin
+// .in_reply_to_name), on the tab that mirrors it. SERVED, like the earlier half: GET /api/state
+// words it in SQL as the parent interaction's own label (`ts network direction/kind`, the
+// parent's own __str__ string, ts included), and a null — a reply that threads to nothing —
+// shows nothing. The words are minted once, in SQL, and never re-spelled here.
+function inReplyLine(i) {
+  return i.in_reply_to_name ? `In reply to: ${esc(i.in_reply_to_name)}` : null;
+}
 function inbound() {
   if (!S.inbound.length) return '<div class="empty">No replies to us yet.</div>';
-  return S.inbound.map(i => `<div class="card"><div class="meta"><span class="tag">${NET[i.network]}</span><span>${esc(i.person_name || i.person)}</span><span>${esc(i.ts)}</span>
-    ${i.post_url?`<a href="${esc(i.post_url)}" target="_blank" rel="noopener">thread</a>`:''}</div><pre class="text">${esc(i.text)}</pre></div>`).join('');
+  return S.inbound.map(i => {
+    const inReply = inReplyLine(i);
+    return `<div class="card"><div class="meta"><span class="tag">${NET[i.network]}</span><span>${esc(i.person_name || i.person)}</span><span>${esc(i.ts)}</span>
+      ${i.post_url?`<a href="${esc(i.post_url)}" target="_blank" rel="noopener">thread</a>`:''}</div>
+      ${inReply?`<div class="contact">${inReply}</div>`:''}<pre class="text">${esc(i.text)}</pre></div>`;
+  }).join('');
 }
 
 function people() {

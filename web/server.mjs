@@ -136,8 +136,23 @@ const routes = {
                     from leads l join people p on p.id = l.person
                     order by case l.stage when 'talking' then 0 when 'connected' then 1 when 'invited' then 2
                     when 'commented' then 3 when 'candidate' then 4 else 5 end, l.id`),
-    inbound: await q(`select i.*, p.name as person_name from interactions i left join people p on p.id = i.person
-                      where i.direction = 'in' order by i.ts desc limit 30`),
+    // WHAT EACH REPLY ANSWERS, worded by the database exactly as the admin's column words it
+    // (web-django/social/admin.py `InteractionsAdmin.in_reply_to_name`, the parent's own
+    // `Interactions.__str__`: `{ts} {network} {direction}/{kind}`). This leg is the pane the
+    // web screen's `inbound` tab renders — the admin's «replies to us» pane-parallel — and a
+    // reply's parent can never be IN it (the leg filters `direction = 'in'`, a parent is an out
+    // row), so the label is joined here, server-side: `in_reply_to` rides every row of `i.*`
+    // and only this query can resolve it to the row it names. `ts`, `network`, `direction` and
+    // `kind` are all NOT NULL on `interactions`, so the concatenation is NULL iff the left join
+    // misses — the honest null for a reply that threads to nothing, exactly the rows the
+    // admin's column leaves empty. `in_reply_to` REFERENCES interactions(id) with no ON DELETE,
+    // so the join cannot dangle.
+    inbound: await q(`select i.*, p.name as person_name,
+                             pir.ts || ' ' || pir.network || ' ' || pir.direction || '/' || pir.kind as in_reply_to_name
+                        from interactions i
+                        left join people p on p.id = i.person
+                        left join interactions pir on pir.id = i.in_reply_to
+                       where i.direction = 'in' order by i.ts desc limit 30`),
   }),
 
   // Approve applies strictly to one draft; no other row is touched.
