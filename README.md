@@ -467,6 +467,25 @@ column counts. "Latest" is a text sort on `ts`, so an approximate `~` stamp sort
 50 (at most 500; exit 2 otherwise), an unknown campaign is exit 3. Storage readout only; not part of the
 add-on contract.
 
+`soc waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]` is the other half of
+that worklist: read-only, a JSON array with one row per person WE wrote to who went quiet (`id`, `name`,
+`network`, `status`, then `last_out_ts`, `last_out_id` and `campaign_id` of our latest message, `last_sent_at`
+and `days_quiet`), longest quiet first. A person is listed when their latest interaction is outbound, no
+`waiting` or `approved` draft is addressed to them (a `draft`-status row does not hide them) and none of their
+contact points is `bounced` or `opted_out`. That last rule is deliberately wider than the Django admin's
+«waiting on them» filter on People, which has no age, does not hide people with a follow-up already queued and
+ignores contact points; the admin filter is unchanged, and chasing an opt-out is never invited. `last_sent_at` is
+the newest `sent_at` over the person's `sent` drafts of any campaign (printed as `soc progress` prints it) and
+`days_quiet` the whole days since it, counted on the database clock; both are `null` for a person whose
+outbound message came from `soc import` with no sent draft. The age is never taken from `interactions.ts`, which
+is free text. `--quiet-days <n>` (a whole number from 1 to 3650, else exit 2) keeps only people whose
+`last_sent_at` is at least `n` days old, so a person with no sent draft (unknown age) is excluded with it and is
+listed after every dated row without it. `--campaign` and `--network` behave as in `soc needs-reply` (an
+unknown campaign is exit 3), `--limit` defaults to 50 (at most 500; exit 2 otherwise) and trims after the order
+`last_sent_at`, `last_out_ts`, `last_out_id`. A person with a later inbound message is not listed (that is
+`needs-reply`'s). "Latest" is a text sort on `ts`, so an approximate `~` stamp sorts last and can mask a real
+later reply. Storage readout only; not part of the add-on contract.
+
 ## Person dossier
 
 ```sh
