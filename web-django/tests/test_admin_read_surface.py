@@ -122,8 +122,8 @@ LIST_DISPLAY = {
         'created_at', 'addon_name',
     ],
     'Leads': [
-        'id', 'person', 'person_profile_link', 'stage', 'person_headline', 'pain_preview',
-        'next_step', 'created_at', 'updated_at',
+        'id', 'person', 'person_profile_link', 'stage', 'in_stage', 'person_headline',
+        'pain_preview', 'next_step', 'created_at', 'updated_at',
     ],
     # "Sent"'s own anchor: `url_link` REPLACES the plain `url` column it used
     # to carry, so the address the pane makes clickable is clickable here too.
@@ -173,6 +173,8 @@ NEW_COLUMNS = {
         'addon_name': 'addon',
     },
     'Leads': {
+        # The date the lead reached its stage; the cell adds whole days on the database clock.
+        'in_stage': 'stage_at',
         'person_headline': 'person__headline',
         'pain_preview': 'pain',
         'person_profile_link': 'person__profile',

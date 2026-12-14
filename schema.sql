@@ -186,7 +186,8 @@ ALTER TABLE leads ALTER COLUMN stage_at SET DEFAULT now();
 ALTER TABLE leads ALTER COLUMN stage_at SET NOT NULL;
 
 -- stage_at is set by the database, not by a writer: the Django admin saves every mapped column
--- (and cannot write one it does not map), and `lead.mjs add` re-writes `stage = excluded.stage`
+-- (it maps stage_at read-only, and this trigger discards whatever value is written, so mapping
+-- it is safe), and `lead.mjs add` re-writes `stage = excluded.stage`
 -- on every re-add, so a writer-side rule would move the date on edits that changed no stage.
 -- The trigger fires on every UPDATE (not only `UPDATE OF stage`), so an UPDATE that touches
 -- stage_at alone cannot move it either: the date changes when the stage changes and at no other time.

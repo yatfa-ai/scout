@@ -63,6 +63,7 @@ from django.db.models import (
     DurationField,
     Exists,
     ExpressionWrapper,
+    F,
     IntegerField,
     Max,
     Min,
@@ -2316,6 +2317,7 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'person',
         'person_profile_link',
         'stage',
+        'in_stage',
         'person_headline',
         'pain_preview',
         'next_step',
@@ -2324,6 +2326,9 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     )
     list_filter = ('stage',)
     search_fields = ('pain', 'next_step', 'source_url')
+    # `stage_at` is `editable=False` (the `leads_stage_at` trigger owns it), so it is in no
+    # default fieldset; naming it here is what puts the date on the change page, read-only.
+    readonly_fields = ('stage_at',)
     # The headline comes off the related `people` row, so load it with the
     # lead instead of once per row.
     list_select_related = ('person',)
@@ -2331,6 +2336,35 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     # annotated ordering here would override the operator's own column clicks.
     # Stage is a filter and every column is sortable instead.
     ordering = ('-updated_at',)
+
+    def get_queryset(self, request):
+        """Annotate how long each lead has been at its stage, on the DATABASE clock.
+
+        `time_in_stage` is `Now() - stage_at` computed in the same statement, the figure
+        `soc leads` and the `soc dossier` lead key derive as
+        `floor(extract(epoch from now() - stage_at) / 86400)`. It is never `timezone.now()`:
+        the stamp is set by the database's `now()`, so the age is read against that clock too.
+        An annotation, not a per-row lookup, so the changelist costs no extra query.
+        """
+        return (
+            super()
+            .get_queryset(request)
+            .annotate(
+                time_in_stage=ExpressionWrapper(
+                    Now() - F('stage_at'), output_field=DurationField()
+                )
+            )
+        )
+
+    @admin.display(description='in stage', ordering='stage_at')
+    def in_stage(self, obj):
+        """'<date>, <n> d': since when the lead is at its stage, and whole days since.
+
+        Whole days are the interval's day count (floored, so a lead 23h in stage is `0 d`),
+        read off the annotation `get_queryset` computed on the database clock.
+        """
+        days = obj.time_in_stage.days
+        return f'{timezone.localtime(obj.stage_at).date().isoformat()}, {days} d'
 
     @admin.display(description='profile', ordering='person__profile')
     def person_profile_link(self, obj):
