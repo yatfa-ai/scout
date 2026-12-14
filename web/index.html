@@ -127,7 +127,7 @@ function questions() {
       <td>${esc(q.asker_name || q.asker_role)}</td><td>${esc(q.topic)}</td><td>${esc(q.yatfa_answer)}</td></tr>`).join('') + '</table>';
 }
 
-const STAGE = {candidate:'candidate',commented:'commented (waiting for their move)',connected:'connection accepted',talking:'they wrote first',client:'client',dead:'closed'};
+const STAGE = {candidate:'candidate',commented:'commented (waiting for their move)',invited:'invited (connection request sent)',connected:'connection accepted',talking:'they wrote first',client:'client',dead:'closed'};
 function leads() {
   if (!S.leads.length) return '<div class="empty">No leads yet. The agent brings candidates; you decide whom to approach.</div>';
   return '<p class="help">The goal is for them to write first: we comment on their posts and wait for a reply; if the thread fades, a connection request with a note; a DM only after the connection is accepted. No mass DMs.</p>' +

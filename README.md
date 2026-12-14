@@ -500,9 +500,17 @@ positional or a bad `--posts` is exit 2 before any query.
 ## Lead funnel
 
 `people` holds contacts; `leads` holds one row per person (`leads.person` is unique) with a
-stage, in order: `candidate` → `commented` (we commented, waiting for their move) → `connected`
-(connection accepted) → `talking` (they wrote first) → `client` | `dead`. The web screen shows
-them on the *Leads* tab.
+stage, in order: `candidate` → `commented` (we commented, waiting for their move) → `invited`
+(connection request sent, not accepted yet) → `connected` (connection accepted) → `talking`
+(they wrote first) → `client` | `dead`. The web screen shows them on the *Leads* tab.
+
+`leads.stage_at` says since when the lead has been at its current stage; `lead.mjs list` shows it.
+The database sets it (a trigger on `leads`): it moves when the stage changes and at no other time,
+so re-running `add` with the same stage, saving a lead in the Django admin, or editing `pain` /
+`next_step` leaves it alone, and no writer can set it by hand. For leads that existed before the
+column, it starts as their `updated_at` (an upper bound, not a measurement). It is a single date, not
+a history: it keeps no earlier stages, so the date a connection request was sent is lost once the
+lead is `connected`. Remembering every stage change would need a history table, which does not exist yet.
 
 ```sh
 node bin/lead.mjs list                                      # leads by funnel stage

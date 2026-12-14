@@ -8,10 +8,10 @@ const { need, out } = makeGuards('throw');
 
 try {
   if (cmd === 'list') {
-    out(await q(`select l.id, p.name, p.network, l.stage, l.pain, l.next_step, p.profile
+    out(await q(`select l.id, p.name, p.network, l.stage, l.stage_at, l.pain, l.next_step, p.profile
                  from leads l join people p on p.id = l.person
                  order by case l.stage when 'talking' then 0 when 'connected' then 1
-                 when 'commented' then 2 when 'candidate' then 3 else 4 end, l.id`));
+                 when 'invited' then 2 when 'commented' then 3 when 'candidate' then 4 else 5 end, l.id`));
   } else if (cmd === 'add') {
     const row = await one(
       `insert into leads (person, stage, source_url, pain, next_step) values ($1,$2,$3,$4,$5)

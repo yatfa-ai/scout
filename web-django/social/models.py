@@ -82,6 +82,7 @@ INTERACTION_DIRECTION_CHOICES = [
 LEAD_STAGE_CHOICES = [
     ('candidate', 'candidate'),
     ('commented', 'commented'),
+    ('invited', 'invited'),
     ('connected', 'connected'),
     ('talking', 'talking'),
     ('client', 'client'),

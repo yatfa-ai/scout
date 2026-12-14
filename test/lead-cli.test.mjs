@@ -237,3 +237,131 @@ test('add for an unknown person prints one clean "error:" line (no stack) and in
     'the failure must be caught, not surface as an unhandled rejection');
   assert.deepEqual(await leadRows(), before, 'the failed add must not change the leads table');
 });
+
+// --- `invited` stage and leads.stage_at (database-set) -----------------------
+
+const INVITE_PERSON = 'p-invite-test';
+const LONG_AGO = '2020-01-02T03:04:05Z';
+const stageAt = async id => (await sql('select stage_at, extract(epoch from stage_at) as epoch from leads where id = $1', [id]))[0];
+
+test('add --stage invited and stage <id> --stage invited both reach the invited stage; list shows it with its stage_at', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const seeded = await runCli(socPath, ['person', '--id', INVITE_PERSON, '--name', 'Invitee', '--network', 'linkedin', '--segment', 'founder']);
+  assert.equal(seeded.code, 0, `soc person failed:\n${seeded.output}`);
+
+  const added = await lead(['add', '--person', INVITE_PERSON, '--stage', 'invited']);
+  assert.equal(added.code, 0, `lead add --stage invited failed:\n${added.output}`);
+  const id = JSON.parse(added.stdout).id;
+  assert.equal(JSON.parse(added.stdout).stage, 'invited');
+
+  const back = await lead(['stage', String(id), '--stage', 'commented']);
+  assert.equal(back.code, 0, `lead stage failed:\n${back.output}`);
+  const again = await lead(['stage', String(id), '--stage', 'invited']);
+  assert.equal(again.code, 0, `lead stage --stage invited failed:\n${again.output}`);
+  assert.equal(JSON.parse(again.stdout).stage, 'invited');
+
+  const listed = JSON.parse((await lead(['list'])).stdout);
+  const row = listed.find(r => r.id === id);
+  assert.equal(row.stage, 'invited');
+  assert.ok(row.stage_at, 'list must show since when the lead has been at this stage');
+  assert.equal(new Date(row.stage_at).toISOString(), (await stageAt(id)).stage_at.toISOString(),
+    'list shows the stored stage_at');
+});
+
+test('list orders invited between connected and commented', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  for (const [person, stage] of [['p-order-commented', 'commented'], ['p-order-connected', 'connected']]) {
+    const s = await runCli(socPath, ['person', '--id', person, '--name', person, '--network', 'linkedin', '--segment', 'founder']);
+    assert.equal(s.code, 0, s.output);
+    const a = await lead(['add', '--person', person, '--stage', stage]);
+    assert.equal(a.code, 0, a.output);
+  }
+  const listed = JSON.parse((await lead(['list'])).stdout);
+  const pos = person => listed.findIndex(r => r.name === person);
+  assert.ok(pos('p-order-connected') < pos('Invitee'), 'connected comes before invited');
+  assert.ok(pos('Invitee') < pos('p-order-commented'), 'invited comes before commented');
+});
+
+test('a bad stage is still refused by the CHECK and changes nothing', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const before = await sql('select id, stage, stage_at from leads order by id');
+  const [row] = before;
+  const r = await lead(['stage', String(row.id), '--stage', 'invitedd']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /leads_stage_check/);
+  assert.deepEqual(await sql('select id, stage, stage_at from leads order by id'), before);
+});
+
+test('stage_at: a same-stage update (re-add, full-row save) does not move it, and a writer cannot set it on such an update', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const id = (await sql('select id from leads where person = $1', [INVITE_PERSON]))[0].id;
+  await sql('alter table leads disable trigger leads_stage_at');
+  await sql('update leads set stage_at = $2 where id = $1', [id, LONG_AGO]);
+  await sql('alter table leads enable trigger leads_stage_at');
+  const pinned = (await stageAt(id)).epoch;
+
+  // `lead.mjs add` re-add: `stage = excluded.stage`, updated_at = now()
+  const re = await lead(['add', '--person', INVITE_PERSON, '--stage', 'invited', '--pain', 'new words']);
+  assert.equal(re.code, 0, re.output);
+  assert.equal((await stageAt(id)).epoch, pinned, 'a re-add of the same stage must not move stage_at');
+
+  // Django-style full-row save: every mapped column is written, stage with its old value
+  await sql(`update leads set person = person, stage = stage, source_url = source_url, pain = 'edited', next_step = next_step,
+             created_at = created_at, updated_at = now() where id = $1`, [id]);
+  assert.equal((await stageAt(id)).epoch, pinned, 'a full-row save with an unchanged stage must not move stage_at');
+
+  // a writer naming stage_at on a same-stage update (with and without naming stage)
+  await sql(`update leads set stage = stage, stage_at = '2031-05-05T00:00:00Z' where id = $1`, [id]);
+  assert.equal((await stageAt(id)).epoch, pinned, 'a made-up stage_at on a same-stage update must be ignored');
+  await sql(`update leads set stage_at = '2031-05-05T00:00:00Z' where id = $1`, [id]);
+  assert.equal((await stageAt(id)).epoch, pinned, 'an update naming only stage_at must be ignored too');
+});
+
+test('stage_at: a stage change moves it (even if the writer names another value); a pain/next_step edit does not', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const id = (await sql('select id from leads where person = $1', [INVITE_PERSON]))[0].id;
+  const pinned = (await stageAt(id)).epoch;
+
+  await sql(`update leads set pain = 'p', next_step = 'n', updated_at = now() where id = $1`, [id]);
+  assert.equal((await stageAt(id)).epoch, pinned, 'a pain/next_step edit must not move stage_at');
+
+  const moved = await lead(['stage', String(id), '--stage', 'connected']);
+  assert.equal(moved.code, 0, moved.output);
+  const afterMove = (await stageAt(id)).epoch;
+  assert.ok(afterMove > pinned + 1e8, 'a stage change must set stage_at to now()');
+  assert.ok(Math.abs(afterMove - Date.now() / 1000) < 300, 'stage_at after a change is the current time');
+
+  await sql(`update leads set stage = 'talking', stage_at = '2001-01-01T00:00:00Z' where id = $1`, [id]);
+  assert.ok(Math.abs((await stageAt(id)).epoch - Date.now() / 1000) < 300,
+    'a writer-supplied stage_at on a stage change is replaced by now()');
+});
+
+test('a new lead gets stage_at = now() by default', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const row = (await sql('select stage_at from leads where person = $1', ['p-order-commented']))[0];
+  assert.ok(Math.abs(row.stage_at.getTime() - Date.now()) < 300_000);
+});
+
+test('re-running `soc migrate` on a database that predates stage_at backfills it from updated_at and keeps the invited constraint', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const id = (await sql('select id from leads where person = $1', ['p-order-commented']))[0].id;
+  // Rebuild the pre-slice shape: no trigger, no column, the old constraint.
+  await sql('drop trigger leads_stage_at on leads');
+  await sql('alter table leads drop column stage_at');
+  await sql('alter table leads drop constraint leads_stage_check');
+  await sql(`update leads set stage = 'candidate' where stage = 'invited'`);
+  await sql(`alter table leads add constraint leads_stage_check check (stage in ('candidate','commented','connected','talking','client','dead'))`);
+  await sql(`update leads set updated_at = '2024-03-04T05:06:07Z' where id = $1`, [id]);
+
+  for (let run = 1; run <= 2; run++) { // twice: the migration is idempotent
+    const m = await runCli(socPath, ['migrate']);
+    assert.equal(m.code, 0, `soc migrate (run ${run}) failed:\n${m.output}`);
+  }
+  const row = (await sql('select stage_at, updated_at from leads where id = $1', [id]))[0];
+  assert.equal(row.stage_at.toISOString(), '2024-03-04T05:06:07.000Z', 'existing rows are backfilled from updated_at');
+  const col = (await sql(`select is_nullable, column_default from information_schema.columns where table_name = 'leads' and column_name = 'stage_at'`))[0];
+  assert.equal(col.is_nullable, 'NO');
+  assert.match(col.column_default, /now\(\)/);
+  const moved = await lead(['stage', String(id), '--stage', 'invited']);
+  assert.equal(moved.code, 0, `the invited stage is allowed again after the migration:\n${moved.output}`);
+});

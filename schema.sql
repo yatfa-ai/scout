@@ -169,6 +169,41 @@ CREATE TABLE IF NOT EXISTS leads (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS leads_person_uniq ON leads(person);
 
+-- Stage `invited` (a connection request was sent and nobody has accepted it yet) sits between
+-- `commented` and `connected`. Re-declared the way drafts_kind_check is: an older database
+-- already has the constraint without it.
+ALTER TABLE leads DROP CONSTRAINT IF EXISTS leads_stage_check;
+ALTER TABLE leads ADD CONSTRAINT leads_stage_check
+  CHECK (stage IN ('candidate','commented','invited','connected','talking','client','dead'));
+
+-- leads.stage_at: since when the lead has been at its CURRENT stage. Added nullable, backfilled,
+-- then made NOT NULL DEFAULT now(). The backfilled value is `updated_at` -- "the last time the row
+-- changed" -- which is an UPPER BOUND on the real date, not a measurement (the stage may have been
+-- reached earlier and the row touched since). Only the rows that exist when this runs get it.
+ALTER TABLE leads ADD COLUMN IF NOT EXISTS stage_at timestamptz;
+UPDATE leads SET stage_at = updated_at WHERE stage_at IS NULL;
+ALTER TABLE leads ALTER COLUMN stage_at SET DEFAULT now();
+ALTER TABLE leads ALTER COLUMN stage_at SET NOT NULL;
+
+-- stage_at is set by the database, not by a writer: the Django admin saves every mapped column
+-- (and cannot write one it does not map), and `lead.mjs add` re-writes `stage = excluded.stage`
+-- on every re-add, so a writer-side rule would move the date on edits that changed no stage.
+-- The trigger fires on every UPDATE (not only `UPDATE OF stage`), so an UPDATE that touches
+-- stage_at alone cannot move it either: the date changes when the stage changes and at no other time.
+CREATE OR REPLACE FUNCTION leads_set_stage_at() RETURNS trigger AS $$
+BEGIN
+  IF NEW.stage IS DISTINCT FROM OLD.stage THEN
+    NEW.stage_at := now();
+  ELSE
+    NEW.stage_at := OLD.stage_at;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS leads_stage_at ON leads;
+CREATE TRIGGER leads_stage_at BEFORE UPDATE ON leads
+  FOR EACH ROW EXECUTE FUNCTION leads_set_stage_at();
+
 -- Add-ons: the programs that do the sending and report back. One row per add-on,
 -- keyed by the name the add-on passes as `soc approved --addon <name>`. The name IS
 -- the key: an add-on identifies itself by it, so a surrogate id would need a second

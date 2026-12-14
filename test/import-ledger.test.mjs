@@ -201,11 +201,16 @@ test('export -> clean database -> import returns drafts, the interactions.draft_
   const lead = await runCli(path.join(repoRoot, 'bin', 'lead.mjs'),
     ['add', '--person', 'p-test', '--stage', 'commented', '--pain', 'pain', '--next', 'wait']);
   assert.equal(lead.code, 0, `lead add failed:\n${lead.output}`);
+  // stage_at is database-set, so a date that differs from created_at/updated_at (and from "now") can only be
+  // planted with the trigger off; without it the round trip could pass on a restore that merely re-defaulted it.
+  await sql('alter table leads disable trigger leads_stage_at');
+  await sql(`update leads set stage_at = '2025-02-03T04:05:06Z'`);
+  await sql('alter table leads enable trigger leads_stage_at');
 
   const snap = async () => ({
     drafts: await sql('select id, status, body, sent_url from drafts order by id'),
     links: await sql('select id, draft_id from interactions where draft_id is not null order by id'),
-    leads: await sql('select id, person, stage, pain, next_step from leads order by id'),
+    leads: await sql('select id, person, stage, stage_at, pain, next_step from leads order by id'),
   });
   const before = await snap();
   assert.ok(before.drafts.length > 0 && before.links.length > 0 && before.leads.length === 1, 'the seed created no rows');
@@ -218,6 +223,8 @@ test('export -> clean database -> import returns drafts, the interactions.draft_
   const imported = await runCli(importPath, []);
   assert.equal(imported.code, 0, `import failed:\n${imported.output}`);
   assert.deepEqual(await snap(), before, 'drafts, links or leads were not restored the way they were exported');
+  assert.equal((await sql('select stage_at from leads'))[0].stage_at.toISOString(), '2025-02-03T04:05:06.000Z',
+    'leads.stage_at must come back as exported, not re-defaulted to the restore time');
 
   // sequences are moved: a new draft and a new lead do not hit the PK
   const next = await runCli(socPath, ['add', '--network', 'linkedin', '--kind', 'comment', '--url', 'https://example.com/p2', '--note', 'n', '--body', 'b']);
@@ -328,4 +335,22 @@ test('soc pace counts only what was sent: the last send time and the 24-hour cou
   assert.ok(new Date(after.last_sent_at) >= new Date(before.last_sent_at ?? 0));
   const x = JSON.parse((await runCli(socPath, ['pace', '--network', 'x'])).output);
   assert.deepEqual(x, { last_sent_at: null, sent_24h: 0 }, 'linkedin sends must not count in pace for x');
+});
+
+test('import of a leads.jsonl written before stage_at existed (no such key) falls back to updated_at, then created_at', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql('insert into people (id, name, network) values ($1, $2, $3), ($4, $5, $6) on conflict do nothing',
+    ['p-old-1', 'Old One', 'linkedin', 'p-old-2', 'Old Two', 'linkedin']);
+  await sql('truncate leads restart identity');
+  fs.writeFileSync(path.join(seedDir, 'leads.jsonl'), [
+    { id: 901, person: 'p-old-1', stage: 'commented', created_at: '2024-01-01T00:00:00Z', updated_at: '2024-02-02T00:00:00Z' },
+    { id: 902, person: 'p-old-2', stage: 'dead', created_at: '2024-01-05T00:00:00Z' },
+  ].map(r => JSON.stringify(r)).join('\n') + '\n');
+  const imported = await runCli(importPath, []);
+  assert.equal(imported.code, 0, `import failed:\n${imported.output}`);
+  const rows = await sql('select id, stage_at from leads order by id');
+  assert.deepEqual(rows.map(r => [Number(r.id), r.stage_at.toISOString()]), [
+    [901, '2024-02-02T00:00:00.000Z'],
+    [902, '2024-01-05T00:00:00.000Z'],
+  ], 'an old-format backup without stage_at takes updated_at, else created_at (an upper bound, not a measurement)');
 });

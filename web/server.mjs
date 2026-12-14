@@ -32,8 +32,8 @@ const routes = {
     questions: await q(`select qn.*, p.name as asker_name from questions qn left join people p on p.id = qn.asker order by qn.date desc, qn.id desc`),
     people: await q(`select p.*, (select count(*) from interactions i where i.person = p.id) as n from people p order by p.first_seen desc, p.name`),
     leads: await q(`select l.*, p.name, p.network, p.profile, p.headline from leads l join people p on p.id = l.person
-                    order by case l.stage when 'talking' then 0 when 'connected' then 1 when 'commented' then 2
-                    when 'candidate' then 3 else 4 end, l.id`),
+                    order by case l.stage when 'talking' then 0 when 'connected' then 1 when 'invited' then 2
+                    when 'commented' then 3 when 'candidate' then 4 else 5 end, l.id`),
     inbound: await q(`select i.*, p.name as person_name from interactions i left join people p on p.id = i.person
                       where i.direction = 'in' order by i.ts desc limit 30`),
   }),
