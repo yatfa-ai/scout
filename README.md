@@ -127,7 +127,12 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   past contact the `campaign` it was written with, and a message with none (an unlinked reply,
   anything written before campaigns existed) names none and says so. It names the add-on each report was filed by as well, and
   its sidebar filters by one, so the figures the `addons` pane shows can be traced to the rows
-  behind them; a report filed with no `--addon` names none and says so. The people changelist says
+  behind them; a report filed with no `--addon` names none and says so. It says what each reply
+  answers as well — *in reply to* — read from the message's own `in_reply_to`, the thread link
+  every writer fills: a reply names the message it threads to by that message's own label
+  (`ts network direction/kind`, locatable in this same newest-first list), and a message that
+  threads to nothing (every out row, an unlinked reply, a row imported before threading was
+  written) names none and says so. The people changelist says
   whose turn it is with each person — *needs a reply*, *reply being written* (an open draft
   waits in the queue), *waiting on them* or *no messages yet* — and filters by it, so a person
   who replied and was never answered no longer looks like one still waiting on us. A *follow-up due* filter (any age, or quiet 7, 14 or 30 days or more) and a *last sent* column on that changelist read the same definition as `soc waiting-on-them [--quiet-days N]`, aged by the database-clocked `drafts.sent_at`. `drafts` is
