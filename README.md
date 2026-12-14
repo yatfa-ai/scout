@@ -512,15 +512,23 @@ object:
   maximum taken) as text in the byte-wise `C` collation.
 - `interactions`: `out_count`, `in_count` and `last_out_ts` over the interactions whose `person` is the id;
   `last_out_ts` is the maximum by text.
-- `drafts`: the last key. Every **unsent** draft addressed to the person (`drafts.target_person` is the id)
+- `drafts`: every **unsent** draft addressed to the person (`drafts.target_person` is the id)
   whose status is `draft`, `waiting` or `approved`; `sent` and `skipped` are left out. It shows what is
   already waiting for them before a second touch is queued. This is deliberately wider than `soc needs_reply`,
   which reads only `waiting` and `approved` and is unchanged. Each row has exactly `id`, `network`, `kind`,
   `status`, `campaign_id`, `target_url`, `target_note`, `body`, `question`, `created_at`, `approved_at`,
   `fail_reason`, `failed_at`, ordered by `created_at` then `id`; a NULL stays `null`, and `id` / `campaign_id`
   are strings (they are bigserials). A draft that `soc failed` sent back keeps status `waiting` with
-  `approved_at` null and `fail_reason` / `failed_at` set. No drafts means `[]`, never `null`. The key order of
-  the object (`person`, `posts`, `interactions`, `drafts`) is part of this contract.
+  `approved_at` null and `fail_reason` / `failed_at` set. No drafts means `[]`, never `null`.
+- `lead`: the last key. The person's `leads` row, so one call also answers "what stage, since when": `id`
+  (a string, a bigserial), `stage`, `stage_at`, `days_in_stage`, `source_url`, `pain`, `next_step`,
+  `created_at`, `updated_at`; a NULL stays `null`. `stage` is one of `candidate`, `commented`, `invited`,
+  `connected`, `talking`, `client`, `dead` (the database CHECK). `stage_at` is since when the lead has been at
+  this stage: it moves only when the stage changes, never on a same-stage save. `days_in_stage` is whole days
+  since `stage_at`, counted on the database clock (the same figure `soc leads` prints). A person with no
+  lead row gets `lead: null` (the key is never omitted and never `{}`). Sent counts and waiting drafts are not
+  repeated here: `soc leads` and `drafts` own those. The key order of the object (`person`, `posts`,
+  `interactions`, `drafts`, `lead`) is part of this contract.
 
 An unknown person id is exit 3 (`no such person ...` on stderr, nothing on stdout). A missing id, a second
 positional or a bad `--posts` is exit 2 before any query.
