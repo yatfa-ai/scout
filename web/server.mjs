@@ -60,8 +60,46 @@ const SEND_WINDOW_SQL = `(c.send_tz is null
                                and extract(hour from now() at time zone c.send_tz) < coalesce(c.send_until_hour, 24))
                               and (c.send_days is null
                                    or (array['mon','tue','wed','thu','fri','sat','sun'])[extract(isodow from now() at time zone c.send_tz)::int] = any(c.send_days))))`;
+// WHAT ALREADY HAPPENED WITH THIS PERSON, worded by the database exactly as the Django queue's
+// card words it (web-django/social/views.py: EARLIER_MESSAGE, _earlier_segment, _prior_contact):
+// the person's `interactions` rows grouped by (direction, campaign of the message's DRAFT —
+// `i2.draft_id` -> `drafts.campaign_id`, the card's rule, two LEFT joins so a reply with no draft
+// and a pre-campaign message land in the campaign-less group instead of dropping out), each group
+// worded `{count} {noun} ({campaign})` — «sent» never inflects, «reply»/«replies» by count, the
+// suffix dropped when the group names no campaign — joined with ", ". Groups ordered by their
+// latest stamp ASC, then direction, then campaign name: a DISPLAY order, never a clock — `ts` is
+// free text, so this is a text sort under the database's own collation, and where that collation
+// puts an approximate leading-«~» stamp is family-dependent (after every plain stamp under a C
+// family, digit-ordered under glibc locales, before them under ICU root — views.py's
+// `_prior_contact` scopes its own «sorts after every plain one» to C.UTF-8). Postgres' default
+// NULLS LAST puts the campaign-less group after named ones at equal ts. Both approval screens
+// read the same database, so they agree word for word under ANY collation. string_agg over no
+// groups is NULL — the honest null for a person never contacted and
+// for a draft naming nobody, exactly `_contact_for`'s (None, None, None). The card deliberately
+// groups a message through its DRAFT although every message has carried its own `campaign_id`
+// since the schema backfill: the Django card's rule predates the column, and this statement
+// mirrors the card so the two approval screens agree word for word.
+const PRIOR_CONTACT_SQL = `
+    select string_agg(g.cnt::text || ' '
+                        || case g.direction
+                             when 'out' then 'sent'
+                             when 'in' then case when g.cnt = 1 then 'reply' else 'replies' end
+                             else g.direction   -- deliberately dead: schema.sql CHECKs direction in ('out','in'); kept to mirror views.py's EARLIER_MESSAGE.get(direction, ...) fallback
+                           end
+                        || case when g.cname is not null and g.cname <> '' then ' (' || g.cname || ')' else '' end,
+                      ', '
+                      order by g.last_ts, g.direction, g.cname) as earlier
+      from (select count(*) as cnt, max(i2.ts) as last_ts, i2.direction, c2.name as cname
+              from interactions i2
+              left join drafts d2 on d2.id = i2.draft_id
+              left join campaigns c2 on c2.id = d2.campaign_id
+             where i2.person = d.target_person
+             group by i2.direction, c2.name) g`;
 const WAITING_SQL = `
   select d.*, pe.name as person_name,
+         pe.network as person_network,
+         c.name as campaign_name,
+         e.earlier as earlier,
          c.status as campaign_status,
          (c.id is not null and not coalesce(${SEND_WINDOW_SQL}, false)) as send_window_closed,
          case when c.id is not null then coalesce(p.sent_24h, 0) end as pace_sent_24h,
@@ -81,6 +119,7 @@ const WAITING_SQL = `
                  from drafts d2
                  join campaigns c on c.id = d2.campaign_id
                 where d2.status = 'approved' and c.status = 'active' and ${SEND_WINDOW_SQL}) rk on rk.id = d.id
+    left join lateral (${PRIOR_CONTACT_SQL}) e on true
    where d.status in ('waiting','approved')
    order by d.id`;
 
