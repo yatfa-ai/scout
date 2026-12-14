@@ -131,7 +131,7 @@ const STAGE = {candidate:'candidate',commented:'commented (waiting for their mov
 function leads() {
   if (!S.leads.length) return '<div class="empty">No leads yet. The agent brings candidates; you decide whom to approach.</div>';
   return '<p class="help">The goal is for them to write first: we comment on their posts and wait for a reply; if the thread fades, a connection request with a note; a DM only after the connection is accepted. No mass DMs.</p>' +
-    S.leads.map(l => '<div class="card"><div class="meta"><span class="tag">' + (STAGE[l.stage]||l.stage) + '</span><span>' + esc(l.name) + ' · ' + NET[l.network] + '</span>' +
+    S.leads.map(l => '<div class="card"><div class="meta"><span class="tag">' + (STAGE[l.stage]||l.stage) + '</span><span>' + esc(String(l.stage_at).slice(0,10)) + ', ' + l.days_in_stage + ' d</span><span>' + esc(l.name) + ' · ' + NET[l.network] + '</span>' +
       (l.profile ? '<a href="' + esc(l.profile) + '" target="_blank" rel="noopener">profile</a>' : '') + '</div>' +
       '<div class="note">' + esc(l.headline) + '</div>' +
       (l.pain ? '<div class="facts"><b>Their pain:</b> ' + esc(l.pain) + '</div>' : '') +
