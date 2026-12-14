@@ -125,6 +125,7 @@ A reply to something your add-on sent should carry `--draft <the id it was hande
 a `--file` line): Scout resolves it to the out-interaction `soc sent` minted and threads the reply to
 it, so you need not keep the send receipt (the example's step 3 does this with its `draft` CSV column). The same reply by `--draft` or by `--reply-to <that
 interaction id>` is one row, so a retry stays safe either way.
+To read back what was said with a person, and how a reply is threaded, an operator can run `soc messages <person-id>` (a storage readout, not part of the contract).
 Several replies at once go in one call, `soc inbound --file <path|->`: one JSON object per line, one
 transaction for the whole file, and the same retry-safety line by line (`"inserted": 0` when the whole
 file is sent again). Give every line an `id` of your own, as the example does, and a retry is safe for
