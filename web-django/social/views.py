@@ -60,6 +60,7 @@ from django.urls import reverse
 from django.views.decorators.http import require_POST
 
 from . import queue
+from .campaign_pace import apply_pace_holds, pace_annotations
 from .addon_figures import annotate_figures, handout_now, unattributed_figures
 from .links import web_href
 from .models import Addons, Drafts, Interactions, Templates
@@ -456,11 +457,17 @@ def queue_page(request):
                 F('campaign__send_from_hour'),
                 F('campaign__send_until_hour'),
                 F('campaign__send_days'),
-            )
+            ),
+            **pace_annotations(),
         )
         .filter(status__in=queue.OPEN_STATUSES)
         .order_by('id')
     )
+    # The campaign's PACE, judged on the whole open queue and BEFORE the
+    # narrowing below: a draft's rank is among all its campaign's approved
+    # drafts, so a `?campaign=` or `?needs=me` view must not miscount it. The
+    # figures are annotations on the statement above; see `social/campaign_pace.py`.
+    apply_pace_holds(drafts)
     open_campaigns = _open_campaigns(drafts)
     # Before the narrowing, from the whole open queue: «also open» is about the
     # person and not about the filtered slice, and whether to read the
