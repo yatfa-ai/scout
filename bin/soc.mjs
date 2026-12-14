@@ -288,6 +288,10 @@ const countFlag = name => {
   return Number(v);
 };
 
+// The lead stages of schema.sql `leads_stage_check`; test/soc-leads.test.mjs pins this list to the
+// constraint's definition in the database.
+const LEAD_STAGES = ['candidate', 'commented', 'invited', 'connected', 'talking', 'client', 'dead'];
+
 const isoFlag = name => {
   const v = optionalValue(name, '<ISO 8601>');
   if (v === null) return null;
@@ -1762,6 +1766,66 @@ const commands = {
       [network, campaign === null ? null : campaign.id, quietDays, limit]));
   },
 
+  // soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]
+  //
+  // Read-only: one JSON array, one row per LEAD, answering "who accepted and has not been written
+  // to" by a query (`--stage connected --untouched`). Keys, in order: id (the lead id, a string:
+  // bigserial), person, name, network, stage, stage_at, days_in_stage, open_drafts,
+  // sent_since_stage, last_sent_at, suppressed.
+  //   * days_in_stage = floor(days since leads.stage_at) as an int on the DATABASE clock, never
+  //     Date.now(). stage_at is NOT NULL and set by a trigger (schema.sql leads_set_stage_at).
+  //   * open_drafts = drafts addressed to the person (`target_person`) with status draft, waiting
+  //     or approved: the same set as the `drafts` key of `soc dossier`. A draft with a NULL
+  //     target_person matches nobody.
+  //   * sent_since_stage = the person's `sent` drafts with sent_at >= stage_at (INCLUSIVE, both
+  //     timestamptz). A connect request sent BEFORE the lead moved to `connected` is therefore not
+  //     a touch of the connected stage. last_sent_at = max(sent_at) over the person's sent drafts of
+  //     any time (null if none), printed as `soc progress` prints it.
+  //   * suppressed = true when any contact point of the person is `bounced` or `opted_out`.
+  //   * "Written to" is measured ONLY through drafts.sent_at / status. `interactions.ts` is free
+  //     text (`~` stamps) and cannot age anything: a touch logged only as an interaction is NOT seen.
+  // Filters AND together; --limit trims after the order (stage_at asc, id asc):
+  //   --stage <s>            one of LEAD_STAGES (schema leads_stage_check), else exit 2 before any query
+  //   --stage-before <ISO>   EXCLUSIVE: stage_at < the bound; missing or unparseable is exit 2
+  //   --untouched            only open_drafts = 0 and sent_since_stage = 0 and not suppressed
+  //   --limit <n>            default 50, 1..500, else exit 2
+  // Counts are aggregated per lead (correlated subselects), so several drafts never multiply rows.
+  // Storage readout only: nothing reads it to approve or send, it is not part of the add-on
+  // contract, it is not in CONTRACT_FLAGS and contract_version is untouched.
+  async leads() {
+    const stage = optionalValue('stage', '<stage>');
+    if (stage !== null && !LEAD_STAGES.includes(stage)) usage(`--stage "${stage}": expected ${LEAD_STAGES.join(', ')}`);
+    const stageBefore = isoFlag('stage-before');
+    const untouched = rest.includes('--untouched');
+    let limit = 50;
+    if (rest.includes('--limit')) {
+      const v = need(flag('limit'), '--limit <n>');
+      if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 500) usage(`--limit "${v}": expected a whole number from 1 to 500`);
+      limit = Number(v);
+    }
+    out(await q(
+      `select id, person, name, network, stage, stage_at, days_in_stage,
+              open_drafts, sent_since_stage, last_sent_at, suppressed
+         from (select l.id, l.person, p.name, p.network, l.stage, l.stage_at,
+                      floor(extract(epoch from now() - l.stage_at) / 86400)::int as days_in_stage,
+                      (select count(*)::int from drafts d
+                        where d.target_person = l.person and d.status in ('draft', 'waiting', 'approved')) as open_drafts,
+                      (select count(*)::int from drafts d
+                        where d.target_person = l.person and d.status = 'sent' and d.sent_at >= l.stage_at) as sent_since_stage,
+                      (select max(d.sent_at) from drafts d
+                        where d.target_person = l.person and d.status = 'sent') as last_sent_at,
+                      exists (select 1 from contact_points cp
+                               where cp.person = l.person and cp.status in ('bounced', 'opted_out')) as suppressed
+                 from leads l
+                 join people p on p.id = l.person) x
+        where ($1::text is null or stage = $1)
+          and ($2::timestamptz is null or stage_at < $2::timestamptz)
+          and (not $3::boolean or (open_drafts = 0 and sent_since_stage = 0 and not suppressed))
+        order by stage_at asc, id asc
+        limit $4`,
+      [stage, stageBefore, untouched, limit]));
+  },
+
   // soc progress [--campaign <id|name>]
   //
   // Read-only: one JSON array, one row per campaign in id order (--campaign keeps one), the
@@ -2313,6 +2377,7 @@ const commands = {
   people [--network <n>] [--status <s>] [--addon <name>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --addon keeps only the people that add-on attributed (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed people never match); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)
   needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]   read-only JSON array, one row per person WE wrote to who went quiet, longest quiet first: id, name, network, status, last_out_ts, last_out_id, campaign_id, last_sent_at, days_quiet (the person's latest interaction is outbound, last_out_ts, last_out_id and campaign_id being that message's; last_sent_at is the newest sent_at of their sent drafts of any campaign and days_quiet the whole days since it on the database clock, both null when they have none, never aged from the free-text ts); a person is listed when no waiting or approved draft is addressed to them and none of their contact points is bounced or opted_out (wider than the Django admin's "waiting on them" filter, which ignores both); --quiet-days <n> (1..3650, else exit 2) keeps only people whose last_sent_at is at least n days old, so a person with no sent draft is excluded with it and listed last without it; --campaign and --network as in needs-reply (an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
+  leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]   read-only JSON array, one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, stage, stage_at, days_in_stage (whole days since stage_at on the database clock), open_drafts (drafts addressed to the person in draft, waiting or approved), sent_since_stage (their sent drafts with sent_at >= stage_at), last_sent_at (newest sent_at of their sent drafts, null if none), suppressed (a contact point is bounced or opted_out); --stage is one of candidate, commented, invited, connected, talking, client, dead (else exit 2), --stage-before is an exclusive upper bound on stage_at (missing or unparseable is exit 2), --untouched keeps only leads with no open draft, none sent since stage_at and not suppressed (--stage connected --untouched is "accepted and not written to"); "written to" is measured only by drafts.sent_at, never by the free-text interactions.ts; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   progress [--campaign <id|name>]   read-only JSON array, one row per campaign in id order (--campaign keeps one; an unknown campaign is exit 3, any other flag exit 2): id, name, status, drafts, waiting, approved, sent, skipped, sent_24h, last_sent_at, contacted, replied, needs_reply -- lifetime counts of its drafts by status, sent_24h on the database clock, and the people figures of the Django admin's Campaigns pane (contacted: a sent draft of it or an out interaction naming it; replied: contacted people with an inbound message naming it or naming none; needs_reply: contacted people whose latest interaction is inbound and who have no waiting or approved draft, as soc needs-reply --campaign lists them); a campaign with nothing prints zeros and a null last_sent_at; storage readout only, not part of the add-on contract
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--addon <name>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at, addon (the registered add-on that filed the post, null when none); --since is inclusive and drops undated rows; --addon keeps only the posts that add-on attributed (an unregistered name is exit 3); --limit defaults to 50, max 500 (exit 2 otherwise)

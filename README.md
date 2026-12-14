@@ -549,6 +549,22 @@ node bin/lead.mjs stage <id> --stage <stage>                # move a lead to ano
 `add` is an upsert: calling it again updates the lead; without `--stage` the stage returns to
 `candidate`, and `--pain` / `--next` overwrite only when given.
 
+`soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]` is read-only and prints a JSON
+array, one row per lead, oldest stage first (`stage_at`, then `id`): `id` (the lead id, a string), `person`, `name`,
+`network`, `stage`, `stage_at`, `days_in_stage` (whole days on the database clock), `open_drafts` (drafts addressed
+to the person with status `draft`, `waiting` or `approved`, the set `soc dossier` shows under `drafts`),
+`sent_since_stage` (their `sent` drafts with `sent_at >= stage_at`), `last_sent_at` (the newest `sent_at` of their
+sent drafts, any time; `null` with none) and `suppressed` (a contact point of the person is `bounced` or
+`opted_out`). `--stage` takes one of the seven stages (else exit 2), `--stage-before` is an exclusive upper bound on
+`stage_at` (missing or unparseable is exit 2), `--limit` defaults to 50 (at most 500; exit 2 otherwise) and trims
+after the order; the filters are ANDed. `--untouched` keeps only leads with no open draft, nothing sent since
+`stage_at` and no suppressed contact point, so `soc leads --stage connected --untouched` is "accepted and not
+written to"; a lead with a bounced or opted-out contact point is listed without it (`suppressed: true`) so that
+an opt-out is never offered for a first message. A draft sent before the lead reached its current stage (a connection request, for a `connected`
+lead) is not a touch of this stage. **Limit:** "written to" is measured only through `drafts.sent_at` and status.
+`interactions.ts` is free text (approximate `~` stamps) and cannot age anything, so a touch logged only as an
+interaction, with no sent draft, is not seen. Storage readout only; not part of the add-on contract.
+
 The funnel is built around inbound interest: comment on their post, wait for a reaction, send a
 connection note if the thread goes quiet, message directly only after the connection is
 accepted. Texts for the funnel go through the same draft queue as everything else, as the
