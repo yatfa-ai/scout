@@ -13,6 +13,11 @@
 // max(published_at) replaced by the first row's value fails the last_published_at assertions; dropping
 // `nulls last` fails the undated-last test.
 //
+// Drafts leg (scout-300): `drafts` is the LAST key, every unsent draft (draft/waiting/approved) addressed to the
+// person. Mutants run and recorded on the ticket: dropping the status filter (sent/skipped leak in), dropping
+// the target_person predicate (another person's draft leaks), restricting status to ('waiting','approved')
+// (the status-draft row disappears) -- each fails the drafts tests below.
+//
 // Run: npm test   (or: node --test test/soc-dossier.test.mjs)
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -248,6 +253,68 @@ test('an unknown person is exit 3 with "no such person" on stderr and an empty s
   assert.equal(r.code, 3, r.output);
   assert.equal(r.stdout, '');
   assert.match(r.stderr, /no such person.*nobody/);
+});
+
+const DRAFT_KEYS = ['id', 'network', 'kind', 'status', 'campaign_id', 'target_url', 'target_note', 'body', 'question', 'created_at', 'approved_at', 'fail_reason', 'failed_at'];
+const addDraft = async (person, status, body, extra = {}) => (await sql(
+  `insert into drafts (network, kind, status, target_person, body, created_at, target_url, target_note, question, campaign_id, approved_at, fail_reason, failed_at)
+   values ('linkedin','comment',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`,
+  [status, person, body, extra.created_at ?? new Date().toISOString(), extra.target_url ?? null, extra.target_note ?? null,
+   extra.question ?? null, extra.campaign_id ?? null, extra.approved_at ?? null, extra.fail_reason ?? null, extra.failed_at ?? null]))[0].id;
+
+test('a person with no drafts gets drafts [] as the LAST key, person/posts/interactions keep their positions', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into people (id, name, network) values ('nodrafts','No Drafts','linkedin')`);
+  const d = await dossier('nodrafts');
+  assert.deepEqual(d.drafts, []);
+  assert.deepEqual(Object.keys(d), ['person', 'posts', 'interactions', 'drafts']);
+  assert.equal(Object.keys(d).at(-1), 'drafts');
+});
+
+test('drafts lists only draft/waiting/approved addressed to the person, ordered by created_at then id, with exactly the listed keys', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into people (id, name, network) values ('dd','DD','linkedin'), ('other','Other','linkedin')`);
+  const [camp] = await sql(`insert into campaigns (name) values ('dossier-camp') returning id`);
+  const approvedId = await addDraft('dd', 'approved', 'third by time', { created_at: '2026-12-03T10:00:00Z', approved_at: '2026-12-04T10:00:00Z', campaign_id: camp.id, target_url: 'https://x.example/p', target_note: 'note', question: 'ok?' });
+  const waitingId = await addDraft('dd', 'waiting', 'second by time', { created_at: '2026-12-02T10:00:00Z' });
+  const draftId = await addDraft('dd', 'draft', 'first by time', { created_at: '2026-12-01T10:00:00Z' });
+  const tieA = await addDraft('dd', 'waiting', 'tie a', { created_at: '2026-12-05T10:00:00Z' });
+  const tieB = await addDraft('dd', 'draft', 'tie b', { created_at: '2026-12-05T10:00:00Z' });
+  await addDraft('dd', 'sent', 'already sent', { created_at: '2026-12-01T09:00:00Z' });
+  await addDraft('dd', 'skipped', 'already skipped', { created_at: '2026-12-01T08:00:00Z' });
+  await addDraft('other', 'waiting', 'for someone else', { created_at: '2026-12-01T07:00:00Z' });
+  await addDraft(null, 'waiting', 'addressed to nobody', { created_at: '2026-12-01T06:00:00Z' });
+  const d = await dossier('dd');
+  assert.deepEqual(d.drafts.map(x => x.body), ['first by time', 'second by time', 'third by time', 'tie a', 'tie b']);
+  assert.deepEqual(d.drafts.map(x => x.status), ['draft', 'waiting', 'approved', 'waiting', 'draft']);
+  assert.equal(BigInt(tieA) < BigInt(tieB), true);
+  for (const row of d.drafts) assert.deepEqual(Object.keys(row), DRAFT_KEYS);
+  const ids = d.drafts.map(x => x.id);
+  assert.deepEqual(ids, [draftId, waitingId, approvedId, tieA, tieB].map(String));
+  for (const id of ids) assert.equal(typeof id, 'string', 'bigserial ids come back as strings');
+  const approved = d.drafts[2];
+  assert.equal(approved.campaign_id, String(camp.id));
+  assert.equal(typeof approved.campaign_id, 'string');
+  assert.equal(approved.target_url, 'https://x.example/p');
+  assert.equal(approved.target_note, 'note');
+  assert.equal(approved.question, 'ok?');
+  assert.equal(approved.approved_at, '2026-12-04T10:00:00.000Z');
+  assert.equal(approved.created_at, '2026-12-03T10:00:00.000Z');
+  const bare = d.drafts[0];
+  for (const k of ['campaign_id', 'target_url', 'target_note', 'question', 'approved_at', 'fail_reason', 'failed_at']) assert.equal(bare[k], null, `${k} stays null`);
+  const o = await dossier('other');
+  assert.deepEqual(o.drafts.map(x => x.body), ['for someone else'], 'a person sees only their own draft');
+});
+
+test('a failed draft (status waiting, approved_at null, fail_reason/failed_at set) shows both failure columns', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into people (id, name, network) values ('failed-p','Failed','linkedin')`);
+  await addDraft('failed-p', 'waiting', 'retry me', { fail_reason: 'page gone', failed_at: '2026-12-06T12:00:00Z' });
+  const [row] = (await dossier('failed-p')).drafts;
+  assert.equal(row.status, 'waiting');
+  assert.equal(row.approved_at, null);
+  assert.equal(row.fail_reason, 'page gone');
+  assert.equal(row.failed_at, '2026-12-06T12:00:00.000Z');
 });
 
 test('dossier writes nothing', T, async t => {

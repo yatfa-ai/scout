@@ -493,6 +493,15 @@ object:
   maximum taken) as text in the byte-wise `C` collation.
 - `interactions`: `out_count`, `in_count` and `last_out_ts` over the interactions whose `person` is the id;
   `last_out_ts` is the maximum by text.
+- `drafts`: the last key. Every **unsent** draft addressed to the person (`drafts.target_person` is the id)
+  whose status is `draft`, `waiting` or `approved`; `sent` and `skipped` are left out. It shows what is
+  already waiting for them before a second touch is queued. This is deliberately wider than `soc needs_reply`,
+  which reads only `waiting` and `approved` and is unchanged. Each row has exactly `id`, `network`, `kind`,
+  `status`, `campaign_id`, `target_url`, `target_note`, `body`, `question`, `created_at`, `approved_at`,
+  `fail_reason`, `failed_at`, ordered by `created_at` then `id`; a NULL stays `null`, and `id` / `campaign_id`
+  are strings (they are bigserials). A draft that `soc failed` sent back keeps status `waiting` with
+  `approved_at` null and `fail_reason` / `failed_at` set. No drafts means `[]`, never `null`. The key order of
+  the object (`person`, `posts`, `interactions`, `drafts`) is part of this contract.
 
 An unknown person id is exit 3 (`no such person ...` on stderr, nothing on stdout). A missing id, a second
 positional or a bad `--posts` is exit 2 before any query.
