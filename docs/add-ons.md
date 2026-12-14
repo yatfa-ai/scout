@@ -600,6 +600,18 @@ twice on purpose (two runtimes): the SQL is tied to `_awaiting_reply_people` and
 the eight commands, so `contract_version` is untouched. Known limit: "latest" is a text sort on `ts`
 (then `id`), so an approximate `~` stamp sorts last; only people that exist in `people` appear.
 
+`soc waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]` is the read for
+the people WE wrote to who went quiet, the half of the worklist `needs-reply` does not cover: a JSON array,
+one row per person whose latest interaction is outbound, with no open draft (`waiting` or `approved`) addressed
+to them and no `bounced` or `opted_out` contact point. A row carries `id`, `name`, `network`, `status`,
+`last_out_ts`, `last_out_id`, `campaign_id` (that message's own campaign, `null` if none), `last_sent_at` (the
+newest `sent_at` of their sent drafts, any campaign) and `days_quiet` (whole days since it, on the database
+clock; both `null` when no draft of theirs was ever sent), longest quiet first. `--quiet-days <n>` (1..3650)
+keeps only people quiet for at least `n` days and drops those with an unknown age; `--campaign`, `--network`
+and `--limit` are as in `needs-reply`. Like `needs-reply` it is a storage readout and is not part of the
+contract: `contract_version` is untouched. An add-on that follows up reads this list, files the follow-up as a
+draft, and the person drops off it the moment that draft is `waiting`.
+
 ## Exit codes and streams
 
 | Code | Meaning | stdout | stderr |

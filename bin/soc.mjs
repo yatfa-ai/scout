@@ -1682,6 +1682,86 @@ const commands = {
       [network, campaign === null ? null : campaign.id, limit]));
   },
 
+  // soc waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]
+  //
+  // Read-only: the other half of the worklist `needs-reply` starts, as one JSON array with one row
+  // per PERSON: people WE wrote to who went quiet. A sibling of `needs-reply`, whose conventions it
+  // copies exactly: the same latest-interaction lateral join (`order by i.ts desc, i.id desc limit
+  // 1`), the same open-draft rule (`waiting`|`approved` hides a person, a `draft`-status row does
+  // not), the same two EXISTS arms for --campaign (a SENT draft of it addressed to the person, or an
+  // `out` interaction naming it), --network, --limit (default 50, 1..500, else exit 2) and an
+  // unknown campaign as exit 3 (campaignByRef).
+  //
+  // Population: the person's latest interaction is `out`; no `waiting`/`approved` draft is addressed
+  // to them; and NO contact point of theirs is `bounced` or `opted_out`. That last rule is
+  // deliberately WIDER than the Django admin's «waiting on them» filter (web-django/social/admin.py
+  // `WhoseTurnFilter`), which has no age, does not hide people with a follow-up already queued and
+  // ignores contact points; the admin filter is untouched. Chasing an opt-out must never be invited.
+  //
+  // Keys, in order: id, name, network, status, last_out_ts, last_out_id, campaign_id (that last out
+  // message's own campaign, null if none), last_sent_at, days_quiet.
+  //   * `last_sent_at` = max(drafts.sent_at) over the person's `sent` drafts of ANY campaign,
+  //     printed as `soc progress` prints it. `days_quiet` = floor(days since it) as an int on the
+  //     DATABASE clock, null when there is no sent draft.
+  //   * The age is NEVER taken from `interactions.ts`: it is free text (`~` approximate stamps,
+  //     imported history), shown only as `last_out_ts`.
+  //   * --quiet-days <n> (whole number 1..3650, else exit 2 before any query) keeps only rows with
+  //     `last_sent_at <= now() - n days`, again on the database clock, never Date.now(). A null
+  //     `last_sent_at` (an out message from `soc import` with no sent draft) is an UNKNOWN age: it
+  //     is excluded with the flag and listed after every dated row without it.
+  //   * Order: last_sent_at asc nulls last, last_out_ts asc, last_out_id asc; --limit trims after.
+  //   * "latest" is a TEXT sort on `ts`, so a `~` stamp sorts last and can mask a real later reply;
+  //     inherited from needs-reply and the admin, documented and not fixed.
+  //   * `interactions.person` has no foreign key: only people that exist in `people` appear.
+  // Storage readout only: nothing reads it to approve or send, it is not in CONTRACT_FLAGS and
+  // contract_version is untouched.
+  async 'waiting-on-them'() {
+    const ref = optionalValue('campaign', '<id|name>');
+    const network = optionalValue('network', '<network>');
+    let limit = 50;
+    if (rest.includes('--limit')) {
+      const v = need(flag('limit'), '--limit <n>');
+      if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 500) usage(`--limit "${v}": expected a whole number from 1 to 500`);
+      limit = Number(v);
+    }
+    let quietDays = null;
+    if (rest.includes('--quiet-days')) {
+      const v = need(flag('quiet-days'), '--quiet-days <n>');
+      if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 3650) usage(`--quiet-days "${v}": expected a whole number from 1 to 3650`);
+      quietDays = Number(v);
+    }
+    const campaign = ref === null ? null : await campaignByRef(ref);
+    out(await q(
+      `select p.id, p.name, p.network, p.status,
+              lo.ts as last_out_ts, lo.id as last_out_id, lo.campaign_id,
+              ls.last_sent_at,
+              floor(extract(epoch from now() - ls.last_sent_at) / 86400)::int as days_quiet
+         from people p
+         join lateral (select i.id, i.ts, i.direction, i.campaign_id
+                         from interactions i
+                        where i.person = p.id
+                        order by i.ts desc, i.id desc
+                        limit 1) lo on true
+         left join lateral (select max(d.sent_at) as last_sent_at
+                              from drafts d
+                             where d.target_person = p.id and d.status = 'sent') ls on true
+        where lo.direction = 'out'
+          and not exists (select 1 from drafts d
+                           where d.target_person = p.id and d.status in ('waiting', 'approved'))
+          and not exists (select 1 from contact_points cp
+                           where cp.person = p.id and cp.status in ('bounced', 'opted_out'))
+          and ($1::text is null or p.network = $1)
+          and ($2::bigint is null
+               or exists (select 1 from drafts d
+                           where d.target_person = p.id and d.campaign_id = $2::bigint and d.status = 'sent')
+               or exists (select 1 from interactions o
+                           where o.person = p.id and o.direction = 'out' and o.campaign_id = $2::bigint))
+          and ($3::int is null or ls.last_sent_at <= now() - $3::int * interval '1 day')
+        order by ls.last_sent_at asc nulls last, lo.ts asc, lo.id asc
+        limit $4`,
+      [network, campaign === null ? null : campaign.id, quietDays, limit]));
+  },
+
   // soc progress [--campaign <id|name>]
   //
   // Read-only: one JSON array, one row per campaign in id order (--campaign keeps one), the
@@ -2232,6 +2312,7 @@ const commands = {
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [--addon <name>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. --addon <name> (optional) attributes the person to a registered add-on, as on post (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract). Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2
   people [--network <n>] [--status <s>] [--addon <name>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --addon keeps only the people that add-on attributed (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed people never match); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)
   needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
+  waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]   read-only JSON array, one row per person WE wrote to who went quiet, longest quiet first: id, name, network, status, last_out_ts, last_out_id, campaign_id, last_sent_at, days_quiet (the person's latest interaction is outbound, last_out_ts, last_out_id and campaign_id being that message's; last_sent_at is the newest sent_at of their sent drafts of any campaign and days_quiet the whole days since it on the database clock, both null when they have none, never aged from the free-text ts); a person is listed when no waiting or approved draft is addressed to them and none of their contact points is bounced or opted_out (wider than the Django admin's "waiting on them" filter, which ignores both); --quiet-days <n> (1..3650, else exit 2) keeps only people whose last_sent_at is at least n days old, so a person with no sent draft is excluded with it and listed last without it; --campaign and --network as in needs-reply (an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   progress [--campaign <id|name>]   read-only JSON array, one row per campaign in id order (--campaign keeps one; an unknown campaign is exit 3, any other flag exit 2): id, name, status, drafts, waiting, approved, sent, skipped, sent_24h, last_sent_at, contacted, replied, needs_reply -- lifetime counts of its drafts by status, sent_24h on the database clock, and the people figures of the Django admin's Campaigns pane (contacted: a sent draft of it or an out interaction naming it; replied: contacted people with an inbound message naming it or naming none; needs_reply: contacted people whose latest interaction is inbound and who have no waiting or approved draft, as soc needs-reply --campaign lists them); a campaign with nothing prints zeros and a null last_sent_at; storage readout only, not part of the add-on contract
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--addon <name>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at, addon (the registered add-on that filed the post, null when none); --since is inclusive and drops undated rows; --addon keeps only the posts that add-on attributed (an unregistered name is exit 3); --limit defaults to 50, max 500 (exit 2 otherwise)
