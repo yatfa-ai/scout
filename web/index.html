@@ -70,6 +70,23 @@ function render() {
 }
 function go(t) { tab = t; render(); }
 
+// The approved card's stamp. Every fact in it (campaign status, closed window, cap and gap figures)
+// is computed by GET /api/state; this only renders it. The held branches mirror queue.html's
+// sentences and the order of its checks (status, window, cap, gap): bin/soc.mjs commands.approved
+// is the rule. Informational only: approve and unapprove stay allowed whatever it says.
+function stamp(d) {
+  const at = `approved ${when(d.approved_at)} — `;
+  if (d.campaign_status && d.campaign_status !== 'active')
+    return at + `held: the agent will not send it while the campaign is ${esc(d.campaign_status)}`;
+  if (d.send_window_closed)
+    return at + `held: the campaign's send window is closed; the agent will send it when the window opens`;
+  if (d.pace_hold === 'cap')
+    return at + `held: the campaign's daily cap leaves no room for it (${esc(d.pace_sent_24h)} sent in the last 24 hours, cap now ${esc(d.pace_cap)}); the agent will send it when there is room`;
+  if (d.pace_hold === 'gap')
+    return at + `held: the campaign's minimum gap between sends has not passed (last send ${esc(d.pace_mins_since_last)} min ago, gap ${esc(d.pace_gap_min)} min); the agent will send it when it has`;
+  return at + 'the agent will send it';
+}
+
 function waiting() {
   if (!S.waiting.length) return '<div class="empty">Nothing is waiting. The agent will bring new items here.</div>';
   return '<p class="help">"Approve" applies to this card only; other drafts are not touched. After you click it, the agent sends the text and moves the card to "sent".</p>' +
@@ -77,7 +94,7 @@ function waiting() {
     <div class="card ${d.status==='approved'?'approved':''}" id="d${d.id}">
       <div class="meta"><span class="tag">${NET[d.network]}</span><span class="tag">${KIND[d.kind]}</span>
         ${d.target_url ? `<a href="${esc(d.target_url)}" target="_blank" rel="noopener">target</a>` : ''}
-        ${d.status==='approved' ? `<span class="stamp">approved ${when(d.approved_at)} - the agent will send it</span>` : ''}</div>
+        ${d.status==='approved' ? `<span class="stamp">${stamp(d)}</span>` : ''}</div>
       <div class="note">${esc(d.target_note)}</div>
       <pre class="text" id="t${d.id}">${esc(d.body)}</pre>
       ${d.facts ? `<div class="facts"><b>Facts:</b> ${esc(d.facts)}</div>` : ''}
