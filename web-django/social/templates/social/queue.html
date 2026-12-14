@@ -12,7 +12,8 @@ Node screen has no counterpart for — the held stamp, the waiting card's warnin
 and the help paragraph's exception — because `commands.approved` in
 `bin/soc.mjs` withholds an approved draft whose campaign is `paused` or `done`
 and the Node card would keep promising that send. The same sentences also
-cover an active campaign whose send window is shut (`CAMPAIGN_SEND_WINDOW_SQL`).
+cover an active campaign whose send window is shut (`CAMPAIGN_SEND_WINDOW_SQL`) and one whose
+daily cap balance or minimum gap withholds the draft (`social/campaign_pace.py`).
 
 A second one, of the same kind: the Node card renders neither `target_person`
 nor the message history, so it cannot say who a draft is for or whether they
@@ -141,7 +142,7 @@ in `bin/soc.mjs` withholds an approved draft whose campaign is `paused` or
 `done`, so on that card «the agent sends the text» is not what happens next.
 The sentence about «Edit» is unchanged and stays last: it is the other action on
 the same row. {% endcomment %}
-<p class="help">«Approve» applies to this card only: other drafts are not touched. After you press it, the agent sends the text and moves the card to «Sent» — unless the draft's campaign is paused or done: then the text is held until the campaign is active again. The same holds while an active campaign's send window is closed: the text goes out when the window opens. «Edit» returns the card to waiting: you will have to approve it again.</p>
+<p class="help">«Approve» applies to this card only: other drafts are not touched. After you press it, the agent sends the text and moves the card to «Sent» — unless the draft's campaign is paused or done: then the text is held until the campaign is active again. The same holds while an active campaign's send window is closed: the text goes out when the window opens. And while the campaign's daily cap or minimum gap leaves no room for it: the text goes out when there is. «Edit» returns the card to waiting: you will have to approve it again.</p>
 {% for draft in drafts %}
 <article class="card{% if draft.status == 'approved' %} approved{% endif %}">
   <div class="meta">
@@ -208,11 +209,22 @@ the same row. {% endcomment %}
     guard for the same reason as above (it is False for a campaign-less draft and
     for a campaign with no `send_tz`, so those are never held).
 
+    ⚠️ The stamp has a third and fourth held branch, for the campaign's PACE
+    limits, which are the trailing `where` of the hand-out: the daily cap
+    balance (`draft.pace_hold == 'cap'`: the draft's rank among the campaign's
+    approved drafts exceeds `effective_cap - sent_24h`) and the minimum gap
+    (`'gap'`: the last send was fewer than `min_gap_min` whole minutes ago).
+    `draft.pace_hold` is set by `social/campaign_pace.py` from figures the
+    database computes on its own clock in the drafts statement; it is only ever
+    set for an approved draft of an ACTIVE campaign with an OPEN window, so both
+    branches come after the status and window ones — one stamp, in that order,
+    cap before gap — and carry the `draft.campaign and` guard.
+
     The stamp keeps the approved card's green (`.approved .stamp`): *approved* is
     a true statement about the draft, *held* the truth about sending.
     `tests/test_queue_held.py` pins this branch, the waiting notice below and the
     help paragraph above. {% endcomment %}
-    {% if draft.status == 'approved' and draft.campaign and draft.campaign.status != 'active' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — held: the agent will not send it while the campaign is {{ draft.campaign.status }}</span>{% elif draft.status == 'approved' and draft.campaign and draft.send_window_closed %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — held: the campaign's send window is closed; the agent will send it when the window opens</span>{% elif draft.status == 'approved' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — agent will send</span>{% endif %}
+    {% if draft.status == 'approved' and draft.campaign and draft.campaign.status != 'active' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — held: the agent will not send it while the campaign is {{ draft.campaign.status }}</span>{% elif draft.status == 'approved' and draft.campaign and draft.send_window_closed %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — held: the campaign's send window is closed; the agent will send it when the window opens</span>{% elif draft.status == 'approved' and draft.campaign and draft.pace_hold == 'cap' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — held: the campaign's daily cap leaves no room for it ({{ draft.pace_sent_24h }} sent in the last 24 hours, cap now {{ draft.pace_cap }}); the agent will send it when there is room</span>{% elif draft.status == 'approved' and draft.campaign and draft.pace_hold == 'gap' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — held: the campaign's minimum gap between sends has not passed (last send {{ draft.pace_mins_since_last }} min ago, gap {{ draft.pace_gap_min }} min); the agent will send it when it has</span>{% elif draft.status == 'approved' %}<span class="stamp">approved {{ draft.approved_at|date:"d.m H:i" }} — agent will send</span>{% endif %}
   </div>
   {% if draft.target_note %}<div class="note">{{ draft.target_note }}</div>{% endif %}
   {% comment %} What happened with this person before, beyond this draft:
