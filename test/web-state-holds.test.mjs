@@ -56,6 +56,7 @@ let baseUrl = null;
 const seeded = [];      // { id, expect } for every approved draft; expect is the hold's name or null
 const camp = {};        // campaign name -> id
 let waitingId = null;   // a waiting draft of a paused campaign, for the informational-stamp example
+const seededWaiting = []; // { id, expect, campaign } for waiting drafts beyond the two above
 let baseline = [];
 
 // --- harness ----------------------------------------------------------------
@@ -243,6 +244,14 @@ before(async () => {
     [camp.paused]))[0].id);
   await sql(`insert into drafts (network, kind, status, body, campaign_id) values ('linkedin', 'comment', 'waiting', 'also waits', $1)`, [camp.capped]);
 
+  // Waiting drafts of the other campaign states, for the card warning (heldNotice).
+  for (const [name, expect] of [['done', 'done'], ['closed-window', 'window'], ['flowing', null], ['closed-day', 'window']]) {
+    const id = String((await sql(
+      `insert into drafts (network, kind, status, body, campaign_id) values ('linkedin', 'comment', 'waiting', $1, $2) returning id`,
+      [`waits ${name}`, camp[name]]))[0].id);
+    seededWaiting.push({ id, expect, campaign: name });
+  }
+
   baseline = await sql('select id, status, approved_at from drafts order by id');
 
   let port = 40000 + Math.floor(Math.random() * 20000);
@@ -293,6 +302,13 @@ function loadStamp() {
   return new Function(`${esc}\n${when}\n${fn}\nreturn stamp;`)();
 }
 
+function loadHeldNotice() {
+  const esc = indexHtml.match(/^const esc = .*$/m)?.[0];
+  const fn = indexHtml.match(/^function heldNotice\(d\) \{[\s\S]*?^\}$/m)?.[0];
+  assert.ok(esc && fn, 'web/index.html must define esc and heldNotice(d)');
+  return new Function(`${esc}\n${fn}\nreturn heldNotice;`)();
+}
+
 // --- the payload ------------------------------------------------------------
 
 test('every approved draft carries its hold in /api/state, named exactly as the fixture seeded it',
@@ -305,7 +321,7 @@ test('every approved draft carries its hold in /api/state, named exactly as the 
       assert.ok(d, `approved draft ${id} (${campaign}) must be in the waiting leg`);
       assert.equal(holdOf(d), expect, `draft ${id} of ${campaign}: ${JSON.stringify(d)}`);
     }
-    assert.equal(waiting.length, seeded.length + 2, 'the two waiting drafts ride the same leg');
+    assert.equal(waiting.length, seeded.length + 2 + seededWaiting.length, 'the waiting drafts ride the same leg');
     assert.deepEqual(waiting.map(d => Number(d.id)), [...waiting.map(d => Number(d.id))].sort((a, b) => a - b),
       'the leg keeps its `order by d.id`');
   });
@@ -418,3 +434,63 @@ test('approve and unapprove stay allowed on a draft of a paused campaign', { tim
   const u = await post('/api/unapprove', { id: waitingId });
   assert.deepEqual(u.json, { id: waitingId, status: 'waiting' });
 });
+
+// --- the waiting card's warning (heldNotice) ---------------------------------
+
+test('heldNotice() warns on a paused or done campaign with the queue.html sentence', () => {
+  const heldNotice = loadHeldNotice();
+  for (const status of ['paused', 'done']) {
+    assert.equal(heldNotice({ campaign_status: status, send_window_closed: false }),
+      `<b>Campaign is ${status}:</b> the agent will not send this text while the campaign is not active. Approve will hold it, not send it.`);
+  }
+});
+
+test('heldNotice() warns on a closed send window with the queue.html sentence', () => {
+  const heldNotice = loadHeldNotice();
+  assert.equal(heldNotice({ campaign_status: 'active', send_window_closed: true }),
+    `<b>Send window closed:</b> the agent will not send this text while the campaign's send window is closed. Approve will hold it until the window opens.`);
+});
+
+test('heldNotice() gives the status sentence only when the campaign is paused AND the window is closed', () => {
+  const heldNotice = loadHeldNotice();
+  const s = heldNotice({ campaign_status: 'paused', send_window_closed: true });
+  assert.match(s, /^<b>Campaign is paused:<\/b>/);
+  assert.doesNotMatch(s, /Send window closed/);
+});
+
+test('heldNotice() is null for an active campaign with an open window and for no campaign', () => {
+  const heldNotice = loadHeldNotice();
+  assert.equal(heldNotice({ campaign_status: 'active', send_window_closed: false }), null);
+  assert.equal(heldNotice({ campaign_status: null, send_window_closed: false }), null);
+  assert.equal(heldNotice({}), null);
+});
+
+test('heldNotice() renders the campaign status through esc()', () => {
+  const s = loadHeldNotice()({ campaign_status: '<i>x</i>', send_window_closed: false });
+  assert.match(s, /&lt;i&gt;x&lt;\/i&gt;/);
+  assert.doesNotMatch(s, /<i>/);
+});
+
+test('the help line carries the paused-or-done, closed-window and cap/gap exception', () => {
+  const help = indexHtml.match(/<p class="help">"Approve" applies[^\n]*<\/p>/)?.[0];
+  assert.ok(help, 'waiting() must render the Approve help line');
+  assert.match(help, /unless the draft\\'s campaign is paused or done: then the text is held until the campaign is active again/);
+  assert.match(help, /send window is closed: the text goes out when the window opens/);
+  assert.match(help, /daily cap or minimum gap leaves no room for it/);
+});
+
+test('waiting drafts of paused, done and window-closed campaigns yield the notice; a flowing one yields none',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const heldNotice = loadHeldNotice();
+    const { waiting } = await getState();
+    const all = [{ id: waitingId, expect: 'paused', campaign: 'paused' }, ...seededWaiting];
+    for (const { id, expect, campaign } of all) {
+      const d = waiting.find(x => String(x.id) === id);
+      assert.ok(d, `waiting draft ${id} (${campaign}) must be in the waiting leg`);
+      const n = heldNotice(d);
+      if (expect === null) { assert.equal(n, null, `${campaign}: ${JSON.stringify(d)}`); continue; }
+      assert.ok(n, `${campaign} must warn`);
+      assert.match(n, expect === 'window' ? /^<b>Send window closed:<\/b>/ : new RegExp(`^<b>Campaign is ${expect}:</b>`));
+    }
+  });
