@@ -536,6 +536,25 @@ object:
 An unknown person id is exit 3 (`no such person ...` on stderr, nothing on stdout). A missing id, a second
 positional or a bad `--posts` is exit 2 before any query.
 
+## Person messages
+
+```sh
+node bin/soc.mjs messages <person-id> [--campaign <id|name>] [--limit 50]
+```
+
+The rows behind `soc dossier`'s `interactions` counts: one JSON array of the person's `interactions` rows
+(`interactions.person` is the id), **both directions, oldest first**. Each row has exactly these keys in this
+order: `id`, `ts`, `direction`, `network`, `kind`, `campaign_id`, `in_reply_to`, `draft_id`, `post_url`, `addon`,
+`text`, `note`. A NULL stays `null`; `campaign_id` and `draft_id` are strings (bigserials). `in_reply_to` is the
+id of the message a reply is threaded to, so this is where a reply's thread link can be read. The order is
+`ts` then `id` as text in the byte-wise `C` collation, never cast: an approximate `~` stamp sorts last.
+`--limit` defaults to 50 (1 to 500, otherwise exit 2) and keeps the **newest** n messages, printed oldest first.
+`--campaign` (id or name; an unknown campaign is exit 3) keeps only messages whose own `campaign_id` is that
+campaign, so a message naming no campaign is excluded when it is given. An unknown person is exit 3 (`no such
+person ...` on stderr, nothing on stdout); a person with no messages is `[]`; a missing or extra id, an unknown
+flag or a bad `--limit` is exit 2. It runs in one read-only snapshot and writes nothing. Storage readout only;
+not part of the add-on contract (`soc contract` does not list it, `contract_version` is unchanged).
+
 ## Lead funnel
 
 `people` holds contacts; `leads` holds one row per person (`leads.person` is unique) with a

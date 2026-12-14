@@ -2015,7 +2015,8 @@ const commands = {
   //                 direction, as {id, ts, direction, kind, draft_id}, ordered by ts then id. ts is
   //                 text and sometimes approximate ("~"), so it is never cast: ordering and max() use
   //                 the byte-wise "C" collation, which makes the order independent of the server locale.
-  //   interactions  { out_count, in_count, last_out_ts } over interactions.person = the id.
+  //   interactions  { out_count, in_count, last_out_ts } over interactions.person = the id (counts only;
+  //                 `soc messages` gives the rows).
   //   drafts        every UNSENT draft addressed to the person (drafts.target_person = the
   //                 id, status 'draft', 'waiting' or 'approved'; 'sent' and 'skipped' are left out), so
   //                 what is already waiting is visible before a second touch is queued. Deliberately
@@ -2112,6 +2113,74 @@ const commands = {
       process.exit(3);
     }
     out(result);
+  },
+
+  // soc messages <person-id> [--campaign <id|name>] [--limit <n>]
+  //
+  // Read-only, writes nothing: the person's `interactions` rows (interactions.person = the id), BOTH
+  // directions, as ONE JSON array, oldest first. `soc dossier`'s `interactions` gives counts; this
+  // gives the rows (and is the only console reader of `in_reply_to`). STORAGE READOUT ONLY: nothing
+  // reads it to render, approve or send, it is not in CONTRACT_FLAGS and contract_version is untouched.
+  //   keys     id, ts, direction, network, kind, campaign_id, in_reply_to, draft_id, post_url, addon,
+  //            text, note -- in that order, an explicit list; a NULL stays null, the bigserial
+  //            campaign_id / draft_id are strings (as `dossier`'s touches rows print draft_id).
+  //   order    `ts collate "C", id`, the convention of `dossier`'s touches. ts is text and sometimes
+  //            approximate ("~"), so it is never cast and an approximate stamp sorts last.
+  //   --limit  defaults to 50, 1..500, anything else is exit 2 (as `needs-reply`). It keeps the NEWEST
+  //            n messages (selected `ts desc, id desc`) and prints them oldest first.
+  //   --campaign  resolved through campaignByRef (unknown is exit 3); filters on the message's OWN
+  //            interactions.campaign_id, so a message naming no campaign is excluded when it is given.
+  // A usage problem (no id, a second positional, an unknown flag, a bad --limit) is exit 2 before any
+  // query. An unknown person is exit 3, "no such person ..." on stderr and nothing on stdout
+  // (`interactions.person` has no foreign key, so existence is checked against `people`); a person
+  // with no messages is `[]`.
+  async messages() {
+    const positional = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--campaign' || rest[i] === '--limit') { i++; continue; }   // value read below
+      if (rest[i].startsWith('--')) usage(`unknown flag ${rest[i]}: soc messages takes --campaign and --limit`);
+      positional.push(rest[i]);
+    }
+    if (positional.length === 0) usage('required: <person-id>');
+    if (positional.length > 1) usage(`expected one person id, got ${positional.length}: ${positional.join(' ')}`);
+    const id = positional[0];
+    const ref = optionalValue('campaign', '<id|name>');
+    let limit = 50;
+    if (rest.includes('--limit')) {
+      const v = need(flag('limit'), '--limit <n>');
+      if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 500) usage(`--limit "${v}": expected a whole number from 1 to 500`);
+      limit = Number(v);
+    }
+    const campaign = ref === null ? null : await campaignByRef(ref);
+
+    // One read-only snapshot, so the existence check and the rows describe the same moment.
+    const c = await db.pool.connect();
+    let rows = null;
+    try {
+      await c.query('begin transaction isolation level repeatable read read only');
+      const exists = (await c.query('select 1 from people where id = $1', [id])).rows.length > 0;
+      if (exists) {
+        rows = (await c.query(
+          `select id, ts, direction, network, kind, campaign_id, in_reply_to, draft_id, post_url, addon, text, note
+             from (select * from interactions
+                    where person = $1 and ($2::bigint is null or campaign_id = $2::bigint)
+                    order by ts collate "C" desc, id desc
+                    limit $3) newest
+            order by ts collate "C", id`,
+          [id, campaign === null ? null : campaign.id, limit])).rows;
+      }
+      await c.query('commit');
+    } catch (e) {
+      await c.query('rollback').catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
+    if (!rows) {
+      console.error(`no such person "${id}"`);
+      process.exit(3);
+    }
+    out(rows);
   },
 
   // soc contact --person <id> --channel <c> --address <a> [--label l] [--status active|bounced|opted_out] [--reason r] [--addon <name>]
@@ -2399,6 +2468,7 @@ const commands = {
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--addon <name>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at, addon (the registered add-on that filed the post, null when none); --since is inclusive and drops undated rows; --addon keeps only the posts that add-on attributed (an unregistered name is exit 3); --limit defaults to 50, max 500 (exit 2 otherwise)
   dossier <person-id> [--posts <n>]   read-only, writes nothing: one JSON object with everything stored about a person (storage readout only: nothing reads it to approve or send; not part of the add-on contract): person (the whole people row, nulls stay null; addon, the add-on that attributed the person, is the last key), posts {count, last_published_at (over every kind, comments and reposts included), last_collected_at, recent (the newest --posts, default 10, 1..100, in the posts order, each with the posts keys (addon included, null when none) plus touches: our interactions whose post_url equals the post's url exactly, as {id, ts, direction, kind, draft_id} ordered by ts text then id)}, interactions {out_count, in_count, last_out_ts (max by text)}, then drafts [every unsent draft addressed to the person: status draft, waiting or approved, oldest first, as {id, network, kind, status, campaign_id, target_url, target_note, body, question, created_at, approved_at, fail_reason, failed_at}; [] when none], then, last, lead (the person's leads row or null: {id, stage (candidate, commented, invited, connected, talking, client, dead), stage_at (since when at this stage; moves only on a stage change), days_in_stage (whole days on the database clock), source_url, pain, next_step, created_at, updated_at}; null when the person has no lead); an unknown person is exit 3, a missing or extra id or a bad --posts is exit 2
+  messages <person-id> [--campaign <id|name>] [--limit <n>]   read-only JSON array of the person's interactions, both directions, oldest first: id, ts, direction, network, kind, campaign_id, in_reply_to, draft_id, post_url, addon, text, note (nulls stay null; campaign_id and draft_id are strings); --limit keeps the NEWEST n (default 50, 1..500, else exit 2) and prints them oldest first; --campaign filters on the message's own campaign_id (a message naming none is excluded; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; an unknown person is exit 3, a person with no messages is []; storage readout only, not part of the add-on contract
   contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>] [--addon <name>]   store where a person can be reached (storage only: nothing reads it to approve or send); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; --addon <name> (optional) attributes the contact point to a registered add-on, as on person (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract); the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or a bad status is exit 2
   contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--addon <name>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id: id, person, channel, address, label, status, status_reason, created_at, addon (the add-on that attributed the contact point, null when none; always the last key) (--address: case-insensitive exact match; --addon keeps only that add-on's contact points (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed rows never match); --limit 1..1000, default 100)
   suppressed [--channel <c>]   read-only plain text, not JSON: the bounced and opted_out contact addresses of a channel (default email), lowercase, sorted, one per line, nothing when there are none -- the file for \`scout_mail send --suppress-file\`; an address that file's reader would misread (whitespace, a control character, a leading #) is exit 3 naming the contact point ids, with nothing printed; a bad --channel is exit 2
