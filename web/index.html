@@ -50,7 +50,7 @@
 
 <script>
 const TABS = [['waiting','waiting'],['sent','sent'],['leads','leads'],['questions','questions'],['inbound','inbound'],['people','people']];
-let S = null, tab = 'waiting', onlyUs = false;
+let S = null, tab = 'waiting', onlyUs = false, onlyMine = false;
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const when = s => s ? new Date(s).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
 const NET = { linkedin:'LinkedIn', x:'X', reddit:'Reddit' };
@@ -140,10 +140,19 @@ function alsoOpen(d) {
   return parts.join(', ') || null;
 }
 
+// «Needs you» — the Django queue's own rule (web-django/social/views.py, `queue_page`'s
+// needs_human branch): «Needs a human next» is the waiting half of the open queue. An `approved`
+// draft is waiting on the agent to send it, not on the operator to decide anything. The same
+// population the tab badge counts (`d.status === 'waiting'`).
+function needsYou(rows, on) { return on ? rows.filter(d => d.status === 'waiting') : rows; }
+
 function waiting() {
   if (!S.waiting.length) return '<div class="empty">Nothing is waiting. The agent will bring new items here.</div>';
-  return '<p class="help">"Approve" applies to this card only; other drafts are not touched. After you click it, the agent sends the text and moves the card to "sent" — unless the draft\'s campaign is paused or done: then the text is held until the campaign is active again. The same holds while an active campaign\'s send window is closed: the text goes out when the window opens. And while the campaign\'s daily cap or minimum gap leaves no room for it: the text goes out when there is.</p>' +
-    S.waiting.map(d => {
+  const rows = needsYou(S.waiting, onlyMine);
+  return `<div class="filter"><label><input type="checkbox" ${onlyMine?'checked':''} onchange="onlyMine=this.checked;render()"> only those waiting on you</label>
+    <span class="meta">${rows.length} of ${S.waiting.length}</span></div>` +
+    '<p class="help">"Approve" applies to this card only; other drafts are not touched. After you click it, the agent sends the text and moves the card to "sent" — unless the draft\'s campaign is paused or done: then the text is held until the campaign is active again. The same holds while an active campaign\'s send window is closed: the text goes out when the window opens. And while the campaign\'s daily cap or minimum gap leaves no room for it: the text goes out when there is.</p>' +
+    rows.map(d => {
       // queue.html's card word for word: the recipient in the meta row («for Ann (linkedin)»,
       // plain text — the Node screen has no person page to link to, unlike queue.html's link),
       // and one line about the person under the note, both halves esc()'d on the way out.

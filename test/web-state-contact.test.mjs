@@ -397,7 +397,7 @@ test('an approved draft carries the same person fields — the leg is the whole 
 
 // --- the client helpers, DB-free --------------------------------------------
 
-// esc, when, NET, KIND, stamp, heldNotice, earlierLine, alsoOpen and waiting lifted out of
+// esc, when, NET, KIND, stamp, heldNotice, earlierLine, alsoOpen, needsYou and waiting lifted out of
 // web/index.html with the suite's new Function loader. The returned `set` installs the S the
 // helpers and waiting() read.
 function loadContact() {
@@ -410,11 +410,12 @@ function loadContact() {
     indexHtml.match(/^function heldNotice\(d\) \{[\s\S]*?^\}$/m)?.[0],
     indexHtml.match(/^function earlierLine\(d\) \{[\s\S]*?^\}$/m)?.[0],
     indexHtml.match(/^function alsoOpen\(d\) \{[\s\S]*?^\}$/m)?.[0],
+    indexHtml.match(/^function needsYou\(rows, on\) \{[^\n]*\}$/m)?.[0],
     indexHtml.match(/^function waiting\(\) \{[\s\S]*?^\}$/m)?.[0],
   ];
   assert.ok(pieces.every(Boolean),
-    'web/index.html must define esc, when, NET, KIND, stamp, heldNotice, earlierLine, alsoOpen and waiting');
-  return new Function(`${pieces.join('\n')}\nlet S = null;\nreturn { set: rows => { S = { waiting: rows }; }, earlierLine, alsoOpen, waiting };`)();
+    'web/index.html must define esc, when, NET, KIND, stamp, heldNotice, earlierLine, alsoOpen, needsYou and waiting');
+  return new Function(`${pieces.join('\n')}\nlet S = null, onlyMine = false;\nreturn { set: rows => { S = { waiting: rows }; }, earlierLine, alsoOpen, waiting };`)();
 }
 
 test('earlierLine() words the served half exactly as queue.html does and shows nothing for a null',
