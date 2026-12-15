@@ -1151,8 +1151,9 @@ const commands = {
   // soc template --campaign <id|name> --name <n> --network <n> --kind <k> (--body "..." | --body-file f) [--status draft|waiting]
   //
   // Store a template, or revise one: upsert on (campaign, name), templates_campaign_name_uniq.
-  // A template's text is approved by a human on the web page /queue/templates/ -- never by a
-  // command (approval stays human-in-the-queue only) -- and nothing creates a draft from a
+  // A template's text is approved by a human on the web page /queue/templates/ or the Node
+  // screen's templates tab -- never by a command
+  // (approval stays human-in-the-queue only) -- and nothing creates a draft from a
   // template: this command substitutes no `{{field}}` (the read-only preview is
   // `soc template render`, below), and `drafts` -- whose rows are approved one text at a time --
   // is not touched by this command.

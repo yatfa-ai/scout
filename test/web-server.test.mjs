@@ -102,7 +102,7 @@ test('an unknown route answers a 404 envelope { error: "no such route" } with Ca
   assert.equal(r.cacheControl, 'no-store');
 });
 
-// The parity surface is exactly five API endpoints plus GET / (invariant 6, knowledge
+// The parity surface is exactly seven API endpoints plus GET / (invariant 6, knowledge
 // scout-2), so a path outside it must answer the unknown-route 404 envelope.
 // /chart.png is a probe path for image serving: the pin keeps it out of the route
 // table so that file serving (let alone from a directory outside the repository) does not
@@ -115,13 +115,15 @@ test('GET /chart.png is not served: the unknown-route 404 envelope, not an image
   assert.ok(!r.contentType.startsWith('image/'), `content-type: ${r.contentType}`);
 });
 
-test('the five API endpoints are registered: each answers JSON and never the unknown-route 404 envelope', async () => {
+test('the seven API endpoints are registered: each answers JSON and never the unknown-route 404 envelope', async () => {
   const probes = [
     ['GET', '/api/state', undefined],
     ['POST', '/api/approve', { id: 1 }],
     ['POST', '/api/unapprove', { id: 1 }],
     ['POST', '/api/edit', { id: 1, body: 'probe' }],
     ['POST', '/api/skip', { id: 1, reason: 'probe' }],
+    ['POST', '/api/template-approve', { id: 1 }],
+    ['POST', '/api/template-unapprove', { id: 1 }],
   ];
   for (const [method, url, body] of probes) {
     const r = await request(method, url, body);
@@ -149,11 +151,12 @@ function safeJson(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
-// Body-parsing contract (readBody in web/server.mjs). All four POST routes
+// Body-parsing contract (readBody in web/server.mjs). All six POST routes
 // take their body from the same readBody, so the pin covers the whole set rather than
 // one route: a parse error must REJECT the promise so the route's outer catch
 // sees it; otherwise the process either crashes or hangs forever.
-const POST_ROUTES = ['/api/approve', '/api/unapprove', '/api/edit', '/api/skip'];
+const POST_ROUTES = ['/api/approve', '/api/unapprove', '/api/edit', '/api/skip',
+  '/api/template-approve', '/api/template-unapprove'];
 const BODY_NOT_JSON_ENVELOPE = { error: 'request body is not JSON' };
 
 // Raw body: request() always sends JSON.stringify, but here non-JSON is exactly what is needed.

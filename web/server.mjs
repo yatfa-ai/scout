@@ -153,6 +153,16 @@ const routes = {
                         left join people p on p.id = i.person
                         left join interactions pir on pir.id = i.in_reply_to
                        where i.direction = 'in' order by i.ts desc limit 30`),
+    // The TEMPLATES pane: the Django page's own queryset (web-django/social/views.py#templates_page,
+    // `queue.OPEN_STATUSES` = waiting + approved, by id; a `draft` template is not listed). The
+    // campaign label is worded by the database exactly as `Campaigns.__str__` words it
+    // (`{name} [{status}]`), minted once here and never re-spelled in the browser.
+    // `templates.campaign_id` is NOT NULL, so the inner join is exact.
+    templates: await q(`select t.id, t.campaign_id, t.name, t.network, t.kind, t.body, t.status, t.approved_at,
+                               c.name || ' [' || c.status || ']' as campaign_label
+                          from templates t join campaigns c on c.id = t.campaign_id
+                         where t.status in ('waiting','approved')
+                         order by t.id`),
   }),
 
   // Approve applies strictly to one draft; no other row is touched.
@@ -164,6 +174,15 @@ const routes = {
     `update drafts set body = $2, status = 'waiting', approved_at = null where id = $1 and status in ('waiting','approved') returning id, status`, [id, body]),
   'POST /api/skip': async ({ id, reason }) => one(
     `update drafts set status = 'skipped', skip_reason = $2 where id = $1 and status in ('waiting','approved') returning id, status`, [id, reason || null]),
+
+  // A template's TEXT is approved once, one row at a time (web-django/social/queue.py
+  // approve_template / unapprove_template, verbatim): the status precondition is in the WHERE,
+  // the stamp is the database's clock, and a refusal is the same no-change envelope. A `draft`
+  // template is not approvable. Nothing here creates a draft or sends anything.
+  'POST /api/template-approve': async ({ id }) => one(
+    `update templates set status = 'approved', approved_at = now() where id = $1 and status = 'waiting' returning id, status`, [id]),
+  'POST /api/template-unapprove': async ({ id }) => one(
+    `update templates set status = 'waiting', approved_at = null where id = $1 and status = 'approved' returning id, status`, [id]),
 };
 
 http.createServer(async (req, res) => {
