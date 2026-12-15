@@ -7,12 +7,14 @@ git-ignored env file read by a small parser (path in SCOUT_ENV_FILE, default
     SCOUT_SMTP_HOST       required
     SCOUT_SMTP_PORT       default 587 (starttls), 465 (ssl), 25 (none)
     SCOUT_SMTP_SECURITY   starttls (default) | ssl | none; none only for loopback
-    SCOUT_SMTP_USER       with SCOUT_SMTP_PASSWORD, or neither
-    SCOUT_SMTP_PASSWORD
+    SCOUT_SMTP_USER       with SCOUT_SMTP_PASSWORD or SCOUT_SMTP_TOKEN, or neither
+    SCOUT_SMTP_PASSWORD   the relay password; or SCOUT_SMTP_TOKEN, never both
+    SCOUT_SMTP_TOKEN      an OAuth access token the caller already holds (XOAUTH2; Scout
+                          performs no OAuth exchange of its own)
 
 An empty value counts as unset, so the placeholders in `.env.example` are inert.
-The password never appears in an exception message: errors name variables, not
-values, and everything raised from `deliver` is scrubbed.
+Neither the password nor the token appears in an exception message: errors name
+variables, not values, and everything raised from `deliver` is scrubbed.
 
 `deliver` is a library function. The only command that reaches it is `python3 -m scout_mail send
 --send` (`sendpass.run_send_pass`), which refuses every item that is not approved with the literal
@@ -40,7 +42,7 @@ class ConfigError(ValueError):
 
 
 class DeliveryError(Exception):
-    """Delivery failed. The message has the password scrubbed out of it.
+    """Delivery failed. The message has the password or the token scrubbed out of it.
 
     `refused` is the per-recipient mapping when every recipient was refused.
     """
@@ -57,6 +59,7 @@ class SmtpConfig:
     security: str
     user: str = None
     password: str = dataclasses.field(default=None, repr=False)
+    token: str = dataclasses.field(default=None, repr=False)
 
 
 def parse_env_file(text):
@@ -139,9 +142,15 @@ def load_config(environ=None):
             raise ConfigError('SCOUT_SMTP_PORT must be between 1 and 65535')
     user = get('SCOUT_SMTP_USER')
     password = merged.get('SCOUT_SMTP_PASSWORD') or None
-    if (user is None) != (password is None):
+    token = merged.get('SCOUT_SMTP_TOKEN') or None
+    if password is not None and token is not None:
+        raise ConfigError('SCOUT_SMTP_PASSWORD and SCOUT_SMTP_TOKEN must not both be set')
+    if token is not None:
+        if user is None:
+            raise ConfigError('SCOUT_SMTP_USER is required with SCOUT_SMTP_PASSWORD or SCOUT_SMTP_TOKEN')
+    elif (user is None) != (password is None):
         raise ConfigError('SCOUT_SMTP_USER and SCOUT_SMTP_PASSWORD must be set together')
-    return SmtpConfig(host=host, port=port, security=security, user=user, password=password)
+    return SmtpConfig(host=host, port=port, security=security, user=user, password=password, token=token)
 
 
 def xoauth2_sasl(user, token):
@@ -160,6 +169,16 @@ def _scrubber(config):
         secrets.append(config.password)
         for raw in (config.password, '\0%s\0%s' % (config.user or '', config.password)):
             secrets.append(base64.b64encode(raw.encode('utf-8')).decode('ascii'))
+    if config.token:
+        # The forms a server's echo can give the token, longest first: the raw token, the base64 of
+        # its whole XOAUTH2 SASL string (what AUTH carries on the wire, which a hostile server can
+        # echo back), and the base64 of the token alone.
+        forms = [
+            config.token,
+            base64.b64encode(xoauth2_sasl(config.user, config.token)).decode('ascii'),
+            base64.b64encode(config.token.encode('utf-8')).decode('ascii'),
+        ]
+        secrets.extend(sorted(forms, key=len, reverse=True))
 
     def scrub(text):
         for secret in secrets:
@@ -201,13 +220,25 @@ def deliver(message, config, timeout=DEFAULT_TIMEOUT, suppressed=()):
             smtp = smtplib.SMTP_SSL(
                 config.host, config.port, timeout=timeout, context=ssl.create_default_context()
             )
+            if config.token is not None:
+                smtp.ehlo()
         else:
             smtp = smtplib.SMTP(config.host, config.port, timeout=timeout)
             if config.security == 'starttls':
                 smtp.ehlo()
                 smtp.starttls(context=ssl.create_default_context())
                 smtp.ehlo()
-        if config.user:
+            elif config.token is not None:
+                smtp.ehlo()
+        # Token mode greets like the password path does: `login` sends EHLO itself, but `auth`
+        # does not, so without the explicit greeting above AUTH XOAUTH2 is the session's first
+        # command and servers refuse it until EHLO (verified against Python 3.11).
+        if config.token is not None:
+            # The token branch mirrors imap._login's, reusing `xoauth2_sasl`. smtplib's authobject
+            # contract is a str it ascii-encodes and base64s itself (returning the raw bytes raises
+            # AttributeError, verified on Python 3.11), so hand it the decoded string.
+            smtp.auth('XOAUTH2', lambda challenge=None: xoauth2_sasl(config.user, config.token).decode('ascii'))
+        elif config.user:
             smtp.login(config.user, config.password)
         return smtp.sendmail(sender, recipients, data)
     except smtplib.SMTPRecipientsRefused as error:

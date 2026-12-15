@@ -20,6 +20,7 @@ from scout_mail.transport import xoauth2_sasl
 from .fake_smtp import FakeSmtpServer
 
 PASSWORD = 'hunter2-sentinel-password'
+TOKEN = 'ya29.smtp-sentinel-token'
 
 
 def make_message(**extra):
@@ -104,6 +105,48 @@ class ConfigTest(unittest.TestCase):
             load_config(self.env(SCOUT_SMTP_PASSWORD=PASSWORD, **host))
         config = load_config(self.env(SCOUT_SMTP_USER='u', SCOUT_SMTP_PASSWORD=PASSWORD, **host))
         self.assertEqual((config.user, config.password), ('u', PASSWORD))
+
+    def test_a_token_only_config_loads_and_hides_the_token_from_the_repr(self):
+        config = load_config(
+            self.env(SCOUT_SMTP_HOST='mx.example.org', SCOUT_SMTP_USER='u', SCOUT_SMTP_TOKEN=TOKEN)
+        )
+        self.assertEqual((config.user, config.password, config.token), ('u', None, TOKEN))
+        self.assertNotIn(TOKEN, repr(config))
+
+    def test_the_password_and_the_token_are_refused_together(self):
+        with self.assertRaisesRegex(ConfigError, 'must not both be set'):
+            load_config(
+                self.env(
+                    SCOUT_SMTP_HOST='mx.example.org',
+                    SCOUT_SMTP_USER='u',
+                    SCOUT_SMTP_PASSWORD=PASSWORD,
+                    SCOUT_SMTP_TOKEN=TOKEN,
+                )
+            )
+
+    def test_a_token_without_a_user_is_refused(self):
+        with self.assertRaisesRegex(ConfigError, 'SCOUT_SMTP_USER'):
+            load_config(self.env(SCOUT_SMTP_HOST='mx.example.org', SCOUT_SMTP_TOKEN=TOKEN))
+
+    def test_an_empty_token_counts_as_unset(self):
+        # The user without either credential is still the pair refusal.
+        with self.assertRaisesRegex(ConfigError, 'together'):
+            load_config(self.env(SCOUT_SMTP_HOST='mx.example.org', SCOUT_SMTP_USER='u', SCOUT_SMTP_TOKEN=''))
+        # And a host-only environment still loads as an anonymous relay.
+        config = load_config(self.env(SCOUT_SMTP_HOST='mx.example.org', SCOUT_SMTP_TOKEN=''))
+        self.assertEqual((config.user, config.token), (None, None))
+
+    def test_no_config_error_carries_the_token(self):
+        host = {'SCOUT_SMTP_HOST': 'mx.example.org', 'SCOUT_SMTP_TOKEN': TOKEN}
+        for extra in (
+            {'SCOUT_SMTP_PASSWORD': PASSWORD},  # both credentials: refused without naming the token
+            {'SCOUT_SMTP_PORT': 'x'},
+            {'SCOUT_SMTP_SECURITY': 'none'},
+        ):
+            with self.subTest(extra=extra):
+                with self.assertRaises(ConfigError) as caught:
+                    load_config(self.env(**dict(host, **extra)))
+                self.assertNotIn(TOKEN, str(caught.exception))
 
     def test_env_file_is_read_and_the_environment_wins(self):
         path = self.write_env(
@@ -201,6 +244,46 @@ class FakeServerDeliveryTest(unittest.TestCase):
         self.assertEqual(commands[:3], ['EHLO', 'AUTH', 'MAIL'])
         self.assertEqual(len(server.sessions[0]['messages']), 1)
 
+    # Token-mode mutants, each named and tied to the example that kills it:
+    #   * `deliver` skips the token branch and falls back to the password login (or no auth at
+    #     all): killed by test_token_auth_is_used_when_a_token_is_set_and_precedes_mail_from (no
+    #     AUTH XOAUTH2 in the session, and the fake refuses the send) and by
+    #     test_starttls_token_mode_authenticates_with_xoauth2_in_the_same_order (no auth call).
+    #   * `deliver` drops the token-mode EHLO greeting (auth() does not greet, login() does):
+    #     killed by test_token_auth_is_used_when_a_token_is_set_and_precedes_mail_from, whose
+    #     session loses its leading EHLO.
+    #   * `_scrubber` drops one of the three token forms (raw, base64 of the whole SASL string,
+    #     base64 of the token alone): killed by
+    #     test_the_token_is_scrubbed_from_an_error_raised_by_the_library, which embeds all three
+    #     forms in the raised error and asserts each absent; the base64-SASL form alone is also
+    #     killed by the echoed-refusal example, whose server repeats the client's wire answer.
+    def test_token_auth_is_used_when_a_token_is_set_and_precedes_mail_from(self):
+        with FakeSmtpServer(credentials=('scout', None), token=TOKEN) as server:
+            deliver(make_message(), self.config(server, user='scout', token=TOKEN), timeout=5)
+        commands = server.sessions[0]['commands']
+        self.assertEqual(commands[:3], ['EHLO', 'AUTH XOAUTH2', 'MAIL'])
+        self.assertEqual(len(server.sessions[0]['messages']), 1)
+
+    def test_a_rejected_token_leaves_no_token_form_in_the_error_when_the_server_echoes_it(self):
+        with FakeSmtpServer(credentials=('scout', None), token='real-send-token', echo_token=True) as server:
+            with self.assertRaises(DeliveryError) as caught:
+                deliver(
+                    make_message(),
+                    self.config(server, user='scout', token='wrong-oauth-send-token'),
+                    timeout=5,
+                )
+        text = str(caught.exception)
+        self.assertIn('535', text)
+        self.assertIn('***', text)
+        sasl = b'user=scout\x01auth=Bearer %s\x01\x01' % 'wrong-oauth-send-token'.encode('utf-8')
+        for leaked in (
+            'wrong-oauth-send-token',
+            base64.b64encode(sasl).decode('ascii'),
+            base64.b64encode('wrong-oauth-send-token'.encode('utf-8')).decode('ascii'),
+        ):
+            self.assertNotIn(leaked, text)
+        self.assertEqual(server.sessions[0]['messages'], [])
+
     def test_a_rejected_recipient_is_returned_in_the_mapping_and_the_rest_are_delivered(self):
         with FakeSmtpServer(reject=['bob@example.net']) as server:
             refused = deliver(make_message(), self.config(server), timeout=5)
@@ -272,6 +355,21 @@ class SecurityPathTest(unittest.TestCase):
         self.assertIsInstance(double.starttls.call_args.kwargs['context'], ssl.SSLContext)
         double.login.assert_called_once_with('u', PASSWORD)
 
+    def test_starttls_token_mode_authenticates_with_xoauth2_in_the_same_order(self):
+        double = self.smtp_double()
+        with mock.patch.object(smtplib, 'SMTP', return_value=double) as plain, mock.patch.object(
+            smtplib, 'SMTP_SSL'
+        ) as wrapped:
+            deliver(make_message(), SmtpConfig('mx.example.org', 587, 'starttls', 'u', token=TOKEN), timeout=7)
+        plain.assert_called_once_with('mx.example.org', 587, timeout=7)
+        wrapped.assert_not_called()
+        names = [call[0] for call in double.method_calls]
+        self.assertEqual(names, ['ehlo', 'starttls', 'ehlo', 'auth', 'sendmail', 'quit'])
+        self.assertEqual(double.auth.call_args.args[0], 'XOAUTH2')
+        # The authobject hands smtplib the raw SASL string as a str (the stdlib base64-encodes it
+        # on the wire); pre-encoded base64 would double-encode.
+        self.assertEqual(double.auth.call_args.args[1](None), xoauth2_sasl('u', TOKEN).decode('ascii'))
+
     def test_starttls_without_credentials_does_not_log_in(self):
         double = self.smtp_double()
         with mock.patch.object(smtplib, 'SMTP', return_value=double):
@@ -333,6 +431,22 @@ class SecurityPathTest(unittest.TestCase):
                 self.assertNotIn(secret, str(caught.exception))
                 self.assertNotIn(PASSWORD, repr(caught.exception.args))
                 double.close.assert_not_called()
+
+    def test_the_token_is_scrubbed_from_an_error_raised_by_the_library(self):
+        token = 'library-error-token'
+        sasl = b'user=u\x01auth=Bearer %s\x01\x01' % token.encode('utf-8')
+        forms = (
+            token,
+            base64.b64encode(sasl).decode('ascii'),
+            base64.b64encode(token.encode('utf-8')).decode('ascii'),
+        )
+        config = SmtpConfig('127.0.0.1', 25, 'none', 'u', password=None, token=token)
+        with mock.patch.object(smtplib, 'SMTP', side_effect=OSError('boom %s' % ' '.join(forms))):
+            with self.assertRaises(DeliveryError) as caught:
+                deliver(make_message(), config)
+        for form in forms:
+            self.assertNotIn(form, str(caught.exception))
+        self.assertNotIn(token, repr(caught.exception.args))
 
     def test_the_connection_is_closed_when_quit_fails(self):
         double = self.smtp_double()
