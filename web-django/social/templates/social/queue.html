@@ -117,8 +117,9 @@ working after a decision.
   <a href="{% url 'admin:social_questions_changelist' %}">Questions</a>
   <a href="{% url 'admin:social_interactions_changelist' %}?direction__exact=in">Inbound</a>
   <a href="{% url 'admin:social_people_changelist' %}">People</a>
-  {% comment %} Not a tab of the Node screen: the page where a template's TEXT
-  is approved, which has no counterpart in `web/index.html`. {% endcomment %}
+  {% comment %} Not a tab of this page's own row: the page where a template's TEXT
+  is approved. Its Node counterpart is the `templates` tab of `web/index.html`
+  (`POST /api/template-approve` and `/api/template-unapprove` in `web/server.mjs`). {% endcomment %}
   <a href="{% url 'queue_templates' %}">Templates</a>
   <a href="{% url 'queue_addons' %}">Add-ons</a>
   <a href="{% url 'admin:index' %}">Admin</a>

@@ -32,8 +32,9 @@ Three details below are parity with the Node routes rather than style:
   clears `approved_at`, so text A cannot be approved and text B sent. That
   invariant is pinned on the Node side by `test/web-approval-gate.test.mjs`.
 
-`approve_template` and `unapprove_template` at the bottom have no Node
-counterpart: they apply the same rules to a `templates` row (see them).
+`approve_template` and `unapprove_template` at the bottom apply the same rules to a
+`templates` row; their Node counterparts are `POST /api/template-approve` and
+`/api/template-unapprove` in `web/server.mjs` (see them).
 
 One deviation from a literal reading of the Node routes, and the reason it is
 parity rather than a departure: `edit` normalises the submitted body's line

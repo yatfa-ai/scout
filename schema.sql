@@ -372,7 +372,8 @@ ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS send_days       text[];
 -- Templates: a place to STORE the text of an outreach message that is written once for a
 -- campaign and meant for many targets. Nothing reads this table to build a draft and nothing
 -- substitutes a placeholder. A human approves a template's TEXT, once, on the web page
--- /queue/templates/ (web-django/social/queue.py#approve_template, one guarded single-row update);
+-- /queue/templates/ (web-django/social/queue.py#approve_template, one guarded single-row update)
+-- or on the Node screen's templates tab (web/server.mjs, the same guarded update);
 -- that creates no draft and sends nothing, so `drafts` is still the only table whose rows are
 -- approved, one text at a time, to be sent (web-django/social/queue.py#approve).
 --
@@ -382,8 +383,8 @@ ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS send_days       text[];
 -- by `soc template` before it writes), nothing is ever filled in.
 --
 -- `status` is the template's own review state: `soc template` creates a template as `draft` or
--- `waiting`, and only the web page /queue/templates/ sets `approved` (waiting -> approved, and
--- back again on "Withdraw approval"; a `draft` is not approvable). Revising the body of an
+-- `waiting`, and only the web sets `approved`, on the page /queue/templates/ or the Node screen's
+-- templates tab (waiting -> approved, and back again on "Withdraw approval"; a `draft` is not approvable). Revising the body of an
 -- `approved` template with `soc template` puts it back to `waiting` and clears `approved_at`,
 -- the rule `soc revise` applies to a draft.
 --

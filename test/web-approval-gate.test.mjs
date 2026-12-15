@@ -1,5 +1,7 @@
-// Pins the APPROVAL GATE of web/server.mjs — the four POST routes in its `routes`
-// table (/api/approve, /api/unapprove, /api/edit, /api/skip). Each of them carries its
+// Pins the APPROVAL GATE of web/server.mjs — the four draft POST routes in its `routes`
+// table (/api/approve, /api/unapprove, /api/edit, /api/skip) and, at the bottom of this file,
+// the two TEMPLATE routes (/api/template-approve, /api/template-unapprove, the `GET /api/state`
+// `templates` leg beside them). Each of them carries its
 // own status precondition inside its SQL `where` clause, and that condition is the only
 // enforcement point for the project's core rule, stated in the file's own header: the
 // "send" button moves exactly ONE drafts row to approved, and publishing happens only
@@ -21,7 +23,7 @@
 // SQL that changes what the operator's button does. The CLI's writes to drafts.status
 // are already pinned (test/soc-add-status-guard.test.mjs, test/soc-revise-guard.test.mjs
 // — whose header notes that "POST /api/edit … sits on a different surface"); this suite
-// is that surface. test/web-server.test.mjs covers the same five endpoints for
+// is that surface. test/web-server.test.mjs covers the same seven endpoints for
 // transport only — registration, content type, the 404 envelope, the readBody parse
 // contract — running against a dummy DSN where every POST is a 500 from pg, so no
 // example there asserts what a route does to a row. None of that is re-pinned here.
@@ -74,6 +76,8 @@ let child = null;       // the web server under test
 let baseUrl = null;
 
 const ids = {};         // status -> draft id, filled by before()
+const tpl = {};         // template status -> template id, filled by before()
+let tplBaseline = [];   // the seeded templates as before() left them
 let baseline = [];      // the seeded rows as before() left them, restored after each test
 
 const SENT_URL = 'https://linkedin.example/posts/sent-one';
@@ -130,6 +134,20 @@ async function addDraft(status, body) {
   return Number(JSON.parse(r.stdout).id);
 }
 
+// A template needs a campaign first (`templates.campaign_id` is NOT NULL). `soc template` can only
+// create draft or waiting rows; `approved` is set with SQL, as for drafts.
+async function seedCampaign(name) {
+  const r = await soc(['campaign', '--name', name]);
+  assert.equal(r.code, 0, `soc campaign failed:\n${r.output}`);
+  return Number(JSON.parse(r.stdout).id);
+}
+async function seedTemplate(campaignId, name, status, body) {
+  const r = await soc(['template', '--campaign', String(campaignId), '--name', name, '--network', 'linkedin',
+    '--kind', 'dm', '--body', body, '--status', status]);
+  assert.equal(r.code, 0, `soc template failed:\n${r.output}`);
+  return Number(JSON.parse(r.stdout).id);
+}
+
 // Wait for the boot line «scout: http://127.0.0.1:<port>»; fail if the process dies
 // first (EADDRINUSE, for instance) — the caller then retries once on another port.
 // Copied from test/web-server.test.mjs, which pins the same server's transport.
@@ -183,6 +201,14 @@ const post = async (urlPath, body) => {
 const DRAFT_COLUMNS = 'id, network, kind, status, body, approved_at, sent_at, sent_url, skip_reason';
 const draft = async id => (await sql(`select ${DRAFT_COLUMNS} from drafts where id = $1`, [id]))[0];
 const allDrafts = () => sql(`select ${DRAFT_COLUMNS} from drafts order by id`);
+const TEMPLATE_COLUMNS = 'id, campaign_id, name, network, kind, status, body, approved_at';
+const template = async id => (await sql(`select ${TEMPLATE_COLUMNS} from templates where id = $1`, [id]))[0];
+const allTemplates = () => sql(`select ${TEMPLATE_COLUMNS} from templates order by id`);
+const getState = async () => {
+  const res = await fetch(`${baseUrl}/api/state`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(res.status, 200);
+  return JSON.parse(await res.text());
+};
 const ledgerCount = async () => Number((await sql('select count(*)::int as n from ledger'))[0].n);
 
 before(async () => {
@@ -218,6 +244,14 @@ before(async () => {
 
   baseline = await allDrafts();
 
+  const camp = await seedCampaign('Gate Camp');
+  tpl.waiting = await seedTemplate(camp, 'first', 'waiting', 'text one');
+  tpl.sibling = await seedTemplate(camp, 'second', 'waiting', 'text two');
+  tpl.draft = await seedTemplate(camp, 'third', 'draft', 'text three');
+  tpl.approved = await seedTemplate(camp, 'fourth', 'waiting', 'text four');
+  await sql(`update templates set status = 'approved', approved_at = now() where id = $1`, [tpl.approved]);
+  tplBaseline = await allTemplates();
+
   let port = 40000 + Math.floor(Math.random() * 20000);
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
@@ -235,6 +269,10 @@ before(async () => {
 // Put every seeded row back as before() left it, so the examples are order-independent.
 afterEach(async () => {
   if (!dbUrl || baseline.length === 0) return;
+  for (const row of tplBaseline) {
+    await sql(`update templates set status = $2, approved_at = $3, body = $4 where id = $1`,
+      [row.id, row.status, row.approved_at, row.body]);
+  }
   for (const row of baseline) {
     await sql(
       `update drafts set status = $2, body = $3, approved_at = $4, sent_at = $5, sent_url = $6, skip_reason = $7
@@ -396,4 +434,88 @@ test('approve changes exactly one row: a sibling waiting draft is not swept alon
       }
       assert.deepEqual(row, was, `draft ${row.id} must be untouched by an approve of draft ${ids.waiting}`);
     }
+  });
+
+// --- the template gate ------------------------------------------------------
+//
+// POST /api/template-approve and /api/template-unapprove are web-django/social/queue.py's
+// approve_template / unapprove_template on the Node surface: one guarded UPDATE each, the
+// precondition in the WHERE, the stamp the database's clock, a refusal the same no-change
+// envelope. A `draft` template is not approvable (`soc template` can only create draft or waiting).
+
+test('template-approve moves a waiting template to approved, stamps approved_at and answers the row',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const before = await template(tpl.waiting);
+    assert.equal(before.status, 'waiting');
+    assert.equal(before.approved_at, null);
+
+    succeeded(await post('/api/template-approve', { id: tpl.waiting }), tpl.waiting, 'approved');
+
+    const row = await template(tpl.waiting);
+    assert.equal(row.status, 'approved');
+    assert.ok(row.approved_at instanceof Date, `approved_at must be stamped, got ${row.approved_at}`);
+    assert.equal(row.body, before.body, 'approving must not touch the approved text');
+  });
+
+test('template-approve refuses a draft and an already approved template: the no-change envelope, the row untouched',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    for (const status of ['draft', 'approved']) {
+      const id = tpl[status];
+      const before = await template(id);
+      assert.equal(before.status, status);
+      refused(await post('/api/template-approve', { id }), `template-approve on ${status}`);
+      assert.deepEqual(await template(id), before, `template-approve on a ${status} template must change no column`);
+    }
+  });
+
+test('template-approve changes exactly one row and creates no draft',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const templatesBefore = await allTemplates();
+    const draftsBefore = await allDrafts();
+
+    succeeded(await post('/api/template-approve', { id: tpl.waiting }), tpl.waiting, 'approved');
+
+    const after = await allTemplates();
+    assert.equal(after.length, templatesBefore.length);
+    for (const [i, row] of after.entries()) {
+      if (Number(row.id) === tpl.waiting) continue;
+      assert.deepEqual(row, templatesBefore[i], `template ${row.id} must be untouched`);
+    }
+    assert.deepEqual(await allDrafts(), draftsBefore, 'approving a template must not touch drafts');
+  });
+
+test('template-unapprove returns an approved template to waiting, clears approved_at, and refuses draft and waiting',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    succeeded(await post('/api/template-unapprove', { id: tpl.approved }), tpl.approved, 'waiting');
+    const row = await template(tpl.approved);
+    assert.equal(row.status, 'waiting');
+    assert.equal(row.approved_at, null, 'withdrawing must clear the approval stamp');
+
+    for (const status of ['draft', 'waiting']) {
+      const id = tpl[status];
+      const before = await template(id);
+      refused(await post('/api/template-unapprove', { id }), `template-unapprove on ${status}`);
+      assert.deepEqual(await template(id), before, `template-unapprove on a ${status} template must change no column`);
+    }
+  });
+
+test('GET /api/state lists the waiting and approved templates by id with the campaign label, and not a draft one',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const state = await getState();
+    assert.deepEqual(state.templates.map(r => Number(r.id)),
+      [tpl.waiting, tpl.sibling, tpl.approved].sort((a, b) => a - b));
+    assert.ok(!state.templates.some(r => Number(r.id) === tpl.draft), 'a draft template must not be listed');
+    for (const r of state.templates) {
+      assert.equal(r.campaign_label, 'Gate Camp [active]', 'the label is Campaigns.__str__: name [status]');
+    }
+    const approved = state.templates.find(r => Number(r.id) === tpl.approved);
+    assert.equal(approved.status, 'approved');
+    assert.ok(approved.approved_at, 'the stamp rides the leg');
+    const waiting = state.templates.find(r => Number(r.id) === tpl.waiting);
+    assert.equal(waiting.body, 'text one');
   });

@@ -32,7 +32,7 @@ draft -> waiting -> approved -> sent
 On the web screen, approving changes **exactly one row**; no other draft is touched. One text,
 one approval. An approved card says «held» instead of «the agent will send it» while its campaign is
 paused or done, its send window is closed, or its daily cap or minimum gap leaves no room for it
-(the same rule `soc approved` applies); a waiting card of a paused or done campaign, or of one whose send window is closed, carries one warning before the click («Campaign is paused», «Send window closed»), and the help line says the same exception. Every card also says who it is for and what happened with that person before: the recipient («for Ann (linkedin)»), and, when there is something beyond this draft to say, one line under the note — «Earlier with this person: 1 sent (Alpha), 1 reply; also open: 1 draft in Beta». The replies pane says what each reply answers as well — *in reply to* — read from the message's own `in_reply_to`, the parent's own label (`ts network direction/kind`, the same string the admin pane shows); a reply that threads to nothing names nothing. The waiting pane can be narrowed to the drafts waiting on the operator (*only those waiting on you*, with an «N of M» count) — the approved drafts, which the agent will send, drop out of the list.
+(the same rule `soc approved` applies); a waiting card of a paused or done campaign, or of one whose send window is closed, carries one warning before the click («Campaign is paused», «Send window closed»), and the help line says the same exception. Every card also says who it is for and what happened with that person before: the recipient («for Ann (linkedin)»), and, when there is something beyond this draft to say, one line under the note — «Earlier with this person: 1 sent (Alpha), 1 reply; also open: 1 draft in Beta». The replies pane says what each reply answers as well — *in reply to* — read from the message's own `in_reply_to`, the parent's own label (`ts network direction/kind`, the same string the admin pane shows); a reply that threads to nothing names nothing. The waiting pane can be narrowed to the drafts waiting on the operator (*only those waiting on you*, with an «N of M» count) — the approved drafts, which the agent will send, drop out of the list. A *templates* tab approves a template's text the same way the Django page `/queue/templates/` does: *Approve* moves one waiting template to approved, *Withdraw approval* returns it, a draft template is not listed, and nothing is created or sent.
 
 ## Quick start
 
@@ -343,7 +343,8 @@ a draft. A placeholder is `{{field}}` with `field` matching `[a-z][a-z0-9_]*`; a
 unbalanced or malformed `{{…}}` is refused (exit 2) naming the token. The `templates` rows are
 exported and restored with everything else, and the Django admin lists them view-only.
 
-**A template's text is approved once, by a person, on `/queue/templates/`.** The page (staff-only,
+**A template's text is approved once, by a person, on `/queue/templates/` (or on the Node screen's
+*templates* tab, which runs the same two guarded updates).** The page (staff-only,
 in the Django app: *Templates* in the queue's nav) lists the `waiting` and `approved` templates
 with the whole body, `{{field}}` placeholders visible, and one button per card: *Approve*
 (`waiting` → `approved`, stamping `approved_at` in the database) or *Withdraw approval* (back to

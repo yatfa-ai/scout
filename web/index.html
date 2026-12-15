@@ -49,12 +49,12 @@
 <main id="view"></main>
 
 <script>
-const TABS = [['waiting','waiting'],['sent','sent'],['leads','leads'],['questions','questions'],['inbound','inbound'],['people','people']];
+const TABS = [['waiting','waiting'],['sent','sent'],['leads','leads'],['questions','questions'],['inbound','inbound'],['people','people'],['templates','templates']];
 let S = null, tab = 'waiting', onlyUs = false, onlyMine = false;
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const when = s => s ? new Date(s).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
 const NET = { linkedin:'LinkedIn', x:'X', reddit:'Reddit' };
-const KIND = { post:'post', comment:'comment', reply:'reply', thread:'thread' };
+const KIND = { post:'post', comment:'comment', reply:'reply', thread:'thread', connect:'connection request', dm:'direct message' };
 
 async function api(path, body) {
   const r = await fetch(path, body ? { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) } : {});
@@ -67,7 +67,7 @@ function render() {
   document.getElementById('sub').textContent = `${waitingN} waiting · ${S.waiting.length - waitingN} approved · ${S.sent.length} sent`;
   document.getElementById('tabs').innerHTML = TABS.map(([k, t]) =>
     `<button class="${k===tab?'on':''}" onclick="go('${k}')">${t}${k==='waiting'&&waitingN?`<span class="badge">${waitingN}</span>`:''}</button>`).join('');
-  document.getElementById('view').innerHTML = ({ waiting, sent, leads, questions, inbound, people })[tab]();
+  document.getElementById('view').innerHTML = ({ waiting, sent, leads, questions, inbound, people, templates })[tab]();
 }
 function go(t) { tab = t; render(); }
 
@@ -249,6 +249,33 @@ function people() {
     S.people.map(p => `<tr><td>${p.profile?`<a href="${esc(p.profile)}" target="_blank" rel="noopener">${esc(p.name)}</a>`:esc(p.name)}</td>
       <td>${esc(p.network)}</td><td>${esc(p.headline)}</td><td>${esc(p.status)}</td><td>${p.n}</td></tr>`).join('') + '</table>';
 }
+
+// TEMPLATES — the Django page /queue/templates/'s card for card: a template's TEXT is approved
+// once, one row at a time. S.templates is that page's own population (waiting + approved, by id;
+// a draft template is never served) and carries the campaign label worded by the database
+// (`Campaigns.__str__`), so nothing here re-spells it. The counts are this pane's own, not the
+// header's (which describe drafts). Approving creates no draft and sends nothing.
+function templates() {
+  const waitingN = S.templates.filter(t => t.status === 'waiting').length;
+  const counts = `<div class="filter"><span class="meta">${waitingN} waiting · ${S.templates.length - waitingN} approved</span></div>`;
+  const help = '<p class="help">Approving a template approves its TEXT, once. It creates no draft and sends nothing: drafts are still approved one text at a time on the queue. If <code>soc template</code> revises an approved template, it returns to waiting and has to be approved again. A template still in <em>draft</em> is not listed here.</p>';
+  if (!S.templates.length)
+    return counts + help + '<div class="empty">No template is waiting for approval. A template is stored with <code>soc template</code>.</div>';
+  return counts + help + S.templates.map(t => `
+    <div class="card ${t.status==='approved'?'approved':''}" id="tpl${t.id}">
+      <div class="meta"><span class="tag">${esc(t.campaign_label)}</span><span class="tag">${esc(t.name)}</span>
+        <span class="tag">${esc(NET[t.network])}</span><span class="tag">${esc(KIND[t.kind])}</span>
+        ${t.status==='approved' ? `<span class="stamp">approved ${esc(when(t.approved_at))}</span>` : '<span class="tag">waiting</span>'}</div>
+      <pre class="text">${esc(t.body)}</pre>
+      <div class="row">
+        ${t.status==='waiting'
+          ? `<button class="btn go" onclick="templateApprove(${t.id})">Approve</button>`
+          : `<button class="btn" onclick="templateUnapprove(${t.id})">Withdraw approval</button>`}
+      </div>
+    </div>`).join('');
+}
+async function templateApprove(id) { await api('/api/template-approve', { id }); load(); }
+async function templateUnapprove(id) { await api('/api/template-unapprove', { id }); load(); }
 load();
 </script>
 </body>
