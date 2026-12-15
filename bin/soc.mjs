@@ -2413,7 +2413,7 @@ const commands = {
   async export() {
     const dir = flag('dir', db.dataDir);
     fs.mkdirSync(dir, { recursive: true });
-    for (const [t, order] of [['addons', 'name'], ['people', 'id'], ['posts', 'id'], ['contact_points', 'id'], ['campaigns', 'id'], ['templates', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
+    for (const [t, order] of [['channels', 'name'], ['addons', 'name'], ['people', 'id'], ['posts', 'id'], ['contact_points', 'id'], ['campaigns', 'id'], ['templates', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
       const rows = await q(`select * from ${t} order by ${order}`);
       fs.writeFileSync(path.join(dir, t + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
     }

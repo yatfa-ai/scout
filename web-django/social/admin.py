@@ -2,8 +2,9 @@
 
 Per the v2 conventions (knowledge scout-3) the admin is how people, leads,
 questions, campaigns and the send log are maintained; only the approval queue
-gets a custom UI, and it has one: `/queue/`. All eleven tables are registered
-here: `drafts` view-only because that queue owns its writes (see
+gets a custom UI, and it has one: `/queue/`. All eleven models are registered
+here (twelve tables in the schema; the `channels` table, the `network`
+vocabulary, has no model yet): `drafts` view-only because that queue owns its writes (see
 `DraftsAdmin`), `templates` view-only because their text is written by `soc template` and
 approved on `/queue/templates/` (see `TemplatesAdmin`), `contact_points` view-only because
 `soc contact` owns their rules (see `ContactPointsAdmin`), `posts` view-only because
