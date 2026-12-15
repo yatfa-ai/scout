@@ -1,4 +1,12 @@
-"""An in-process fake SMTP server on 127.0.0.1 for the transport tests (socketserver only)."""
+"""An in-process fake SMTP server on 127.0.0.1 for the transport tests (socketserver only).
+
+EHLO advertises `AUTH XOAUTH2` when `token` is set (else `AUTH PLAIN` when credentials are) and
+the AUTH handler answers XOAUTH2 in the one-line form smtplib sends -- the base64 XOAUTH2 SASL
+string on the AUTH line itself -- or, on a mismatch, the provider failure flow: a base64 error
+continuation, one more client line (whatever smtplib sends for it -- the fake does not validate
+it), then 535, echoing the client's answer back in the refusal when `echo_token` is set. Token
+mode expects the SASL user in `credentials[0]` (the password slot is unused there).
+"""
 
 import base64
 import socketserver
@@ -14,7 +22,7 @@ class _Handler(socketserver.StreamRequestHandler):
         server = self.server
         session = {'commands': [], 'messages': [], 'rcpt': [], 'refused': [], 'sender': None, 'mail_lines': []}
         server.sessions.append(session)
-        authed = not server.credentials
+        authed = not server.credentials and server.token is None
         self.reply('220 fake.local ESMTP')
         while True:
             raw = self.rfile.readline()
@@ -25,20 +33,48 @@ class _Handler(socketserver.StreamRequestHandler):
             session['commands'].append(verb if verb != 'AUTH' else 'AUTH ' + line.split(' ')[1].upper())
             if verb == 'EHLO':
                 self.wfile.write(b'250-fake.local\r\n')
-                if server.credentials:
+                if server.token is not None:
+                    self.wfile.write(b'250-AUTH XOAUTH2\r\n')
+                elif server.credentials:
                     self.wfile.write(b'250-AUTH PLAIN\r\n')
                 if server.eightbitmime:
                     self.wfile.write(b'250-8BITMIME\r\n')
                 self.reply('250 SIZE 10485760')
             elif verb == 'AUTH':
-                _, mechanism, blob = line.split(' ', 2)
-                parts = base64.b64decode(blob).split(b'\0')
-                if mechanism.upper() == 'PLAIN' and (parts[1].decode(), parts[2].decode()) == server.credentials:
-                    authed = True
-                    self.reply('235 2.7.0 ok')
+                fields = line.split(' ', 2)
+                mechanism = fields[1].upper() if len(fields) > 1 else ''
+                if mechanism == 'XOAUTH2':
+                    if server.token is None:
+                        self.reply('504 5.5.4 mechanism not supported')
+                        continue
+                    expected = base64.b64encode(
+                        b'user=%s\x01auth=Bearer %s\x01\x01'
+                        % (server.credentials[0].encode('utf-8'), server.token.encode('utf-8'))
+                    ).decode('ascii')
+                    answer = fields[2] if len(fields) > 2 else ''
+                    if answer == expected:
+                        authed = True
+                        self.reply('235 2.7.0 ok')
+                    else:
+                        # The provider XOAUTH2 failure flow: a base64 error continuation, one more
+                        # client line (whatever smtplib sends for it -- the fake does not validate
+                        # it), then the refusal. echo_token repeats the client's answer back in the
+                        # refusal, the hostile-server analogue of the PLAIN echo below.
+                        self.reply(
+                            '334 %s' % base64.b64encode(b'{"status":"400","schemes":"Bearer"}').decode('ascii')
+                        )
+                        continuation = self.rfile.readline().rstrip(b'\r\n').decode('latin-1')
+                        echo = ' rejected %s' % continuation if server.echo_token else ''
+                        self.reply('535 5.7.8 authentication failed%s' % echo)
                 else:
-                    # A hostile server: echo the secret it was given back in the refusal.
-                    self.reply('535 5.7.8 rejected %s' % parts[2].decode())
+                    _, mechanism, blob = fields
+                    parts = base64.b64decode(blob).split(b'\0')
+                    if mechanism.upper() == 'PLAIN' and (parts[1].decode(), parts[2].decode()) == server.credentials:
+                        authed = True
+                        self.reply('235 2.7.0 ok')
+                    else:
+                        # A hostile server: echo the secret it was given back in the refusal.
+                        self.reply('535 5.7.8 rejected %s' % parts[2].decode())
             elif verb == 'MAIL':
                 if not authed:
                     self.reply('530 5.7.0 authentication required')
@@ -75,11 +111,13 @@ class FakeSmtpServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, credentials=None, reject=(), eightbitmime=True):
+    def __init__(self, credentials=None, reject=(), eightbitmime=True, token=None, echo_token=False):
         super().__init__(('127.0.0.1', 0), _Handler)
         self.credentials = credentials
         self.eightbitmime = eightbitmime
         self.reject = set(reject)
+        self.token = token  # the XOAUTH2 credential; None means AUTH XOAUTH2 is not advertised
+        self.echo_token = echo_token
         self.sessions = []
         self._thread = threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
 

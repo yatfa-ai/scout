@@ -26,10 +26,13 @@ address itself, an empty recipient list and a missing attachment are refused.
 ## Transport
 
 `scout_mail.load_config(environ)` reads `SCOUT_SMTP_HOST`, `SCOUT_SMTP_PORT`,
-`SCOUT_SMTP_SECURITY` (`starttls` default, `ssl`, `none`), `SCOUT_SMTP_USER` and
-`SCOUT_SMTP_PASSWORD` from the environment and from an optional git-ignored env file
+`SCOUT_SMTP_SECURITY` (`starttls` default, `ssl`, `none`), `SCOUT_SMTP_USER` with one of
+`SCOUT_SMTP_PASSWORD` or `SCOUT_SMTP_TOKEN` (setting both is refused), or with neither for an
+anonymous relay, from the environment and from an optional git-ignored env file
 (`SCOUT_ENV_FILE`, default `./.env`); the environment wins. `none` is refused unless the host is
-loopback. `scout_mail.deliver(message, config)` sends `message.as_bytes()` and returns the
+loopback. A token authenticates as XOAUTH2 (SASL `AUTH XOAUTH2` instead of `LOGIN`); it
+comes from the caller — Scout performs no OAuth exchange, and never stores or refreshes a token.
+`scout_mail.deliver(message, config)` sends `message.as_bytes()` and returns the
 mapping of refused recipients. The only command that reaches it is the send pass (next section).
 The password never appears in an exception message. Messages are built on a 7-bit policy, so a
 non-ASCII body is transfer-encoded and goes out valid on a server that does not advertise
