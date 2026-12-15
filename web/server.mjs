@@ -164,19 +164,46 @@ const routes = {
                          where t.status in ('waiting','approved')
                          order by t.id`),
     // The CAMPAIGNS pane: one row per campaign, newest first (`CampaignsAdmin.ordering` is
-    // `('-created_at',)`), with the admin's own four figures — `CampaignsAdmin.get_queryset`'s
-    // `drafts_total` = Count('drafts') and `waiting_total` / `sent_total` / `skipped_total` =
-    // Count('drafts', filter=Q(drafts__status=...)) — as the same aggregates over the one
-    // reverse relation, so a figure here cannot disagree with the admin's column. The LEFT join
-    // keeps a campaign with no drafts as real 0s (a count over no rows is already 0, no
-    // coalesce). `purpose` is the one nullable column; the browser words its empty marker.
-    // Read-only: this is the whole of the Node screen's campaign surface.
+    // `('-created_at',)`), with the admin's own seven figures. The first four —
+    // `CampaignsAdmin.get_queryset`'s `drafts_total` = Count('drafts') and `waiting_total` /
+    // `sent_total` / `skipped_total` = Count('drafts', filter=Q(drafts__status=...)) — are the
+    // same aggregates over the one reverse relation, so a figure here cannot disagree with the
+    // admin's column. The LEFT join keeps a campaign with no drafts as real 0s (a count over no
+    // rows is already 0, no coalesce). The other three — `contacted` / `replied` / `needs_reply`,
+    // the admin's `people contacted` / `people replied` / `needs a reply` — are `soc progress()`'s
+    // `pp` people lateral VERBATIM (bin/soc.mjs; its definitions are copied from the Django admin's
+    // `_contacted_in` / `_replied_in` / `_awaiting_reply_people`, pinned by test/soc-progress.test.mjs
+    // and web-django/tests/test_admin_campaigns.py: change them together). They are attributed by
+    // PERSON, so the sum over campaigns is not a count of people. `pp` is an aggregate: exactly
+    // one row per campaign, so max() of its figure is the value itself — it is there only because
+    // Postgres sees functional dependency through `group by c.id` on the table's primary key and
+    // not on a lateral subquery's output columns. `purpose` is the one nullable column; the browser
+    // words its empty marker. Read-only: this is the whole of the Node screen's campaign surface.
     campaigns: await q(`select c.id, c.name, c.purpose, c.status, c.created_at,
                                count(d.id) as drafts_total,
                                count(d.id) filter (where d.status = 'waiting') as waiting_total,
                                count(d.id) filter (where d.status = 'sent') as sent_total,
-                               count(d.id) filter (where d.status = 'skipped') as skipped_total
+                               count(d.id) filter (where d.status = 'skipped') as skipped_total,
+                               max(pp.contacted) as contacted,
+                               max(pp.replied) as replied,
+                               max(pp.needs_reply) as needs_reply
                           from campaigns c left join drafts d on d.campaign_id = c.id
+                          left join lateral (
+                               select count(*)::int as contacted,
+                                      (count(*) filter (where exists (select 1 from interactions r
+                                                                       where r.person = p.id and r.direction = 'in'
+                                                                         and (r.campaign_id = c.id or r.campaign_id is null))))::int as replied,
+                                      (count(*) filter (where exists (select 1 from (select l.direction from interactions l
+                                                                                      where l.person = p.id
+                                                                                      order by l.ts desc, l.id desc limit 1) li
+                                                                       where li.direction = 'in')
+                                                          and not exists (select 1 from drafts o
+                                                                           where o.target_person = p.id and o.status in ('waiting', 'approved'))))::int as needs_reply
+                                 from people p
+                                where exists (select 1 from drafts s
+                                               where s.target_person = p.id and s.campaign_id = c.id and s.status = 'sent')
+                                   or exists (select 1 from interactions o2
+                                               where o2.person = p.id and o2.direction = 'out' and o2.campaign_id = c.id)) pp on true
                          group by c.id
                          order by c.created_at desc`),
   }),

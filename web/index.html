@@ -277,10 +277,13 @@ function templates() {
 async function templateApprove(id) { await api('/api/template-approve', { id }); load(); }
 async function templateUnapprove(id) { await api('/api/template-unapprove', { id }); load(); }
 // CAMPAIGNS — the admin changelist's progress figures, read-only. S.campaigns carries
-// `CampaignsAdmin`'s own four counts (drafts / awaiting decision / sent / skipped), computed in
-// SQL by GET /api/state, newest campaign first; this only renders them. «waiting on you» is the
-// admin's `awaiting decision`: strictly status = 'waiting' (an approved draft waits on the
-// sender). A campaign is created and moved on the admin form and with `soc campaign`, never
+// `CampaignsAdmin`'s own seven counts (drafts / awaiting decision / sent / skipped, then people
+// contacted / people replied / needs a reply), computed in SQL by GET /api/state, newest
+// campaign first; this only renders them. «waiting on you» counts DRAFTS awaiting the operator's
+// decision (the admin's `awaiting decision`): strictly status = 'waiting' (an approved draft
+// waits on the sender). «needs a reply» counts PEOPLE whose latest interaction is inbound with
+// no open (waiting/approved) draft of ours; the three people figures are attributed by person,
+// so they do not sum across campaigns. A campaign is created and moved on the admin form and with `soc campaign`, never
 // here, so the pane has no button and no filter. `purpose` is nullable; «-» is the admin's own
 // empty marker.
 function campaigns() {
@@ -293,7 +296,8 @@ function campaigns() {
         <span>${esc(when(c.created_at))}</span></div>
       <div class="note">${c.purpose ? esc(c.purpose) : '-'}</div>
       <div class="meta"><span>${esc(c.drafts_total)} drafts</span><span>${esc(c.waiting_total)} waiting on you</span>
-        <span>${esc(c.sent_total)} sent</span><span>${esc(c.skipped_total)} skipped</span></div>
+        <span>${esc(c.sent_total)} sent</span><span>${esc(c.skipped_total)} skipped</span>
+        <span>${esc(c.contacted)} people contacted</span><span>${esc(c.replied)} people replied</span><span>${esc(c.needs_reply)} needs a reply</span></div>
     </div>`).join('');
 }
 load();

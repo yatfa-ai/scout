@@ -556,3 +556,78 @@ test('GET /api/state lists each campaign with drafts / waiting / sent / skipped 
       await sql('delete from campaigns where id = any($1)', [[busy, empty]]);
     }
   });
+
+// The same leg's three PEOPLE figures (`contacted` / `replied` / `needs_reply`, the admin's
+// `people contacted` / `people replied` / `needs a reply`) are `soc progress()`'s `pp` lateral
+// verbatim, attributed by PERSON. Each person below is one arm of the pinned definitions
+// (web-django/social/admin.py `_contacted_in` / `_replied_in` / `_awaiting_reply_people`):
+//   sent      — a sent draft of A, then a reply naming A                    -> contacted, replied, needs a reply
+//   imported  — an out interaction naming A and no draft (imported history), then a reply naming
+//               none, but a waiting draft is open for them (in B)           -> contacted, replied, NOT needs a reply
+//   elsewhere — a sent draft of A, then a reply naming B only               -> contacted; replied nowhere in A
+//   both      — a sent draft in A and in B, then a reply naming none        -> counted in both campaigns
+//   answered  — a sent draft of A, a reply, then our later out message      -> contacted, replied, NOT needs a reply
+//   drafted   — only a waiting draft of A                                   -> not contacted at all
+// Z has nothing and must print real zeros.
+test('GET /api/state carries each campaign\'s people contacted / replied / needs-a-reply by the pinned definitions',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const A = await seedCampaign('Peopled Camp');
+    const B = await seedCampaign('Other Peopled Camp');
+    const Z = await seedCampaign('Bare Camp');
+    const pid = k => `pf-${process.pid}-${k}`;
+    const people = ['sent', 'imported', 'elsewhere', 'both', 'answered', 'drafted'];
+    const draftIds = [];
+    const iid = (k, n) => `pfi-${process.pid}-${k}-${n}`;
+    const draft = async (person, campaign, status) => {
+      const [r] = await sql(
+        `insert into drafts (network, kind, status, target_person, body, campaign_id, sent_at)
+         values ('linkedin', 'comment', $1, $2, 'people figures', $3, case when $1 = 'sent' then now() end) returning id`,
+        [status, pid(person), campaign]);
+      draftIds.push(Number(r.id));
+    };
+    const interaction = (person, n, ts, direction, campaign) => sql(
+      `insert into interactions (id, ts, network, direction, kind, person, campaign_id)
+       values ($1, $2, 'linkedin', $3, 'comment', $4, $5)`,
+      [iid(person, n), ts, direction, pid(person), campaign]);
+    try {
+      for (const k of people) {
+        await sql(`insert into people (id, name, network) values ($1, $2, 'linkedin')`, [pid(k), `Person ${k}`]);
+      }
+      await draft('sent', A, 'sent');
+      await interaction('sent', 1, '2026-02-01T10:00:00', 'in', A);
+
+      await interaction('imported', 1, '2026-02-01T09:00:00', 'out', A);
+      await interaction('imported', 2, '2026-02-01T10:00:00', 'in', null);
+      await draft('imported', B, 'waiting');
+
+      await draft('elsewhere', A, 'sent');
+      await interaction('elsewhere', 1, '2026-02-01T10:00:00', 'in', B);
+
+      await draft('both', A, 'sent');
+      await draft('both', B, 'sent');
+      await interaction('both', 1, '2026-02-01T10:00:00', 'in', null);
+
+      await draft('answered', A, 'sent');
+      await interaction('answered', 1, '2026-02-01T10:00:00', 'in', A);
+      await interaction('answered', 2, '2026-02-01T11:00:00', 'out', A);
+
+      await draft('drafted', A, 'waiting');
+
+      const { campaigns } = await getState();
+      const figures = id => {
+        const r = campaigns.find(c => Number(c.id) === id);
+        return ['contacted', 'replied', 'needs_reply'].map(k => Number(r[k]));
+      };
+      assert.deepEqual(figures(A), [5, 4, 3],
+        'A: sent/imported/elsewhere/both/answered contacted; all but elsewhere replied; sent/elsewhere/both need a reply');
+      assert.deepEqual(figures(B), [1, 1, 1],
+        'B: only `both` was contacted there; `imported` has an open draft, not a sent one, and `elsewhere` was never contacted in B');
+      assert.deepEqual(figures(Z), [0, 0, 0], 'a campaign with nothing is real zeros, not absent or null');
+    } finally {
+      await sql('delete from interactions where person = any($1)', [people.map(pid)]);
+      await sql('delete from drafts where id = any($1)', [draftIds]);
+      await sql('delete from people where id = any($1)', [people.map(pid)]);
+      await sql('delete from campaigns where id = any($1)', [[A, B, Z]]);
+    }
+  });
