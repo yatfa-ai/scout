@@ -140,7 +140,7 @@ function alsoOpen(d) {
   return parts.join(', ') || null;
 }
 
-// «Needs you» — the Django queue's own rule (web-django/social/views.py, `_queue_filter`'s
+// «Needs you» — the Django queue's own rule (web-django/social/views.py, `queue_page`'s
 // needs_human branch): «Needs a human next» is the waiting half of the open queue. An `approved`
 // draft is waiting on the agent to send it, not on the operator to decide anything. The same
 // population the tab badge counts (`d.status === 'waiting'`).
