@@ -130,7 +130,28 @@ const routes = {
                    where d.status = 'sent' order by d.sent_at desc limit 50`),
     ledger: await q(`select * from ledger order by id desc limit 80`),
     questions: await q(`select qn.*, p.name as asker_name from questions qn left join people p on p.id = qn.asker order by qn.date desc, qn.id desc`),
-    people: await q(`select p.*, (select count(*) from interactions i where i.person = p.id) as n from people p order by p.first_seen desc, p.name`),
+    // The PEOPLE pane: every person, newest first (the pane's own ordering, deliberately not the
+    // admin's -created_at), with the admin's three turn annotations — one definition each, so a
+    // figure here cannot disagree with `PeopleAdmin.turn` / `PeopleAdmin.last_sent`
+    // (web-django/social/admin.py `_last_direction`, `_has_open_draft`, `_last_sent_at`) or with
+    // `soc needs-reply` / `soc waiting-on-them` (bin/soc.mjs, whose `ls` lateral is the
+    // `last_sent_at` one verbatim). `last_direction` is the direction of the latest message
+    // (`direction` is NOT NULL, so NULL <=> no message either way); it is LEFT-joined, unlike soc's
+    // inner lateral, because this pane keeps every person, including the ones nobody has written to.
+    // "Latest" is a TEXT sort (`ts desc, id desc`): `interactions.ts` is a free-text stamp, so it is
+    // never cast to timestamptz (a UTC-naive stamp cast reads in the server's timezone). `has_open_draft`
+    // spells `queue.OPEN_STATUSES` (waiting, approved) inline, as every query here does. The four
+    // turn words are worded in the browser from the first two; `last_sent_at` is NULL when never sent.
+    people: await q(`select p.*, (select count(*) from interactions i where i.person = p.id) as n,
+                            li.direction as last_direction,
+                            exists (select 1 from drafts d where d.target_person = p.id and d.status in ('waiting','approved')) as has_open_draft,
+                            ls.last_sent_at
+                       from people p
+                       left join lateral (select i.direction from interactions i where i.person = p.id
+                                           order by i.ts desc, i.id desc limit 1) li on true
+                       left join lateral (select max(d.sent_at) as last_sent_at from drafts d
+                                           where d.target_person = p.id and d.status = 'sent') ls on true
+                      order by p.first_seen desc, p.name`),
     leads: await q(`select l.*, p.name, p.network, p.profile, p.headline,
                     floor(extract(epoch from now() - l.stage_at) / 86400)::int as days_in_stage
                     from leads l join people p on p.id = l.person

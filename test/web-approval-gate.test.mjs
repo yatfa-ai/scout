@@ -693,3 +693,87 @@ test('GET /api/state carries each campaign\'s pace half, and the ramped row equa
       await sql('delete from campaigns where id = any($1)', [[ramped, flat, bare]]);
     }
   });
+
+// The `people` leg carries the admin's three turn annotations (`last_direction`, `has_open_draft`,
+// `last_sent_at`: `_last_direction` / `_has_open_draft` / `_last_sent_at`, web-django/social/admin.py),
+// beside the interaction count and the pane's own ordering. Seeded states:
+//   A — latest message inbound, no open draft                  -> needs a reply
+//   B — latest message inbound, an open (waiting) draft        -> reply being written
+//   C — latest message outbound, two sent drafts (one older)   -> waiting on them, last_sent_at = the newer
+//   D — no interactions at all                                 -> no messages yet (and kept: LEFT join)
+//   E — latest message outbound, no sent draft                 -> waiting on them, last_sent_at NULL
+// The latest message is the TEXT sort `ts desc, id desc`: C's inbound row carries the LATER id but an
+// EARLIER ts than its outbound one, so a sort on id (or a cast of ts) alone would call it A's state.
+// ORACLE: the definitions `soc needs-reply` and `soc waiting-on-them` (test/soc-needs-reply.test.mjs,
+// test/soc-waiting-on-them.test.mjs) pin — A is listed by the first and not B, C and E by the second
+// and neither A nor B; `waiting-on-them`'s `last_sent_at` for C equals the leg's.
+test('GET /api/state carries each person\'s last direction, open-draft flag and last sent, and agrees with `soc needs-reply` / `soc waiting-on-them`',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const pid = k => `tn-${process.pid}-${k}`;
+    const iid = (k, n) => `tni-${process.pid}-${k}-${n}`;
+    const people = ['A', 'B', 'C', 'D', 'E'];
+    const draftIds = [];
+    const draft = async (k, status, sentAgo) => {
+      const [r] = await sql(
+        `insert into drafts (network, kind, status, target_person, body, sent_at)
+         values ('linkedin', 'comment', $1, $2, 'turn figures', case when $3::text is null then null else now() - $3::interval end) returning id`,
+        [status, pid(k), sentAgo]);
+      draftIds.push(Number(r.id));
+    };
+    const msg = (k, id, ts, direction) => sql(
+      `insert into interactions (id, ts, network, direction, kind, person) values ($1, $2, 'linkedin', $3, 'comment', $4)`,
+      [iid(k, id), ts, direction, pid(k)]);
+    try {
+      for (const k of people) {
+        await sql(`insert into people (id, name, network) values ($1, $2, 'linkedin')`, [pid(k), `Person ${k}`]);
+      }
+      await msg('A', 1, '2026-02-01T09:00:00', 'out');
+      await msg('A', 2, '2026-02-01T10:00:00', 'in');
+
+      await msg('B', 1, '2026-02-01T10:00:00', 'in');
+      await draft('B', 'waiting', null);
+
+      await msg('C', 2, '2026-02-01T10:00:00', 'in');   // later id, EARLIER ts
+      await msg('C', 1, '2026-02-01T11:00:00', 'out');
+      await draft('C', 'sent', '10 days');
+      await draft('C', 'sent', '2 days');
+      await draft('C', 'skipped', null);
+
+      await msg('E', 1, '2026-02-01T10:00:00', 'out');
+
+      const { people: legPeople } = await getState();
+      const row = k => legPeople.find(p => p.id === pid(k));
+      const flags = k => [row(k).last_direction, row(k).has_open_draft];
+      assert.deepEqual(flags('A'), ['in', false]);
+      assert.deepEqual(flags('B'), ['in', true]);
+      assert.deepEqual(flags('C'), ['out', false], 'latest is the text sort ts desc, id desc — not the highest id');
+      assert.deepEqual(flags('D'), [null, false], 'a person with no messages is kept, with a NULL direction');
+      assert.deepEqual(flags('E'), ['out', false]);
+      assert.equal(Number(row('A').n), 2, 'the interaction count is untouched');
+      assert.equal(Number(row('D').n), 0);
+
+      // pg's timestamptz is microseconds and JS's Date is milliseconds, so compare to the oracle in the database.
+      const [{ ms }] = await sql(
+        `select (extract(epoch from max(sent_at)) * 1000)::bigint as ms from drafts where target_person = $1 and status = 'sent'`,
+        [pid('C')]);
+      assert.ok(Math.abs(new Date(row('C').last_sent_at).getTime() - Number(ms)) <= 1,
+        'last_sent_at is max(sent_at): the newer of the two sent drafts');
+      assert.ok(Date.now() - new Date(row('C').last_sent_at).getTime() < 3 * 86_400_000, 'the 2-day-old send, not the 10-day-old one');
+      assert.equal(row('A').last_sent_at, null);
+      assert.equal(row('E').last_sent_at, null, 'an out message with no sent draft has no last sent');
+      assert.equal(row('D').last_sent_at, null);
+
+      const needs = JSON.parse((await soc(['needs-reply', '--limit', '500'])).stdout).map(r => r.person ?? r.person_id ?? r.id);
+      const waiting = JSON.parse((await soc(['waiting-on-them', '--limit', '500'])).stdout);
+      const waitingIds = waiting.map(r => r.person ?? r.person_id ?? r.id);
+      assert.ok(needs.includes(pid('A')), 'oracle: soc needs-reply lists A');
+      assert.ok(!needs.includes(pid('B')) && !needs.includes(pid('C')) && !needs.includes(pid('E')));
+      for (const k of ['C', 'E']) assert.ok(waitingIds.includes(pid(k)), `oracle: soc waiting-on-them lists ${k}`);
+      for (const k of ['A', 'B', 'D']) assert.ok(!waitingIds.includes(pid(k)), `oracle: soc waiting-on-them omits ${k}`);
+    } finally {
+      await sql('delete from interactions where person = any($1)', [people.map(pid)]);
+      await sql('delete from drafts where id = any($1)', [draftIds]);
+      await sql('delete from people where id = any($1)', [people.map(pid)]);
+    }
+  });

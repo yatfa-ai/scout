@@ -261,10 +261,22 @@ function inbound() {
   }).join('');
 }
 
+// PEOPLE — one row per person, newest first. Beside the five original columns it carries the
+// admin's two turn columns, read-only (`PeopleAdmin.turn` / `PeopleAdmin.last_sent`,
+// web-django/social/admin.py): whose move it is, and when we last SENT this person a draft.
+// GET /api/state serves the admin's own annotations (`last_direction`, `has_open_draft`,
+// `last_sent_at`); the four words are minted here from the first two, exactly as the admin's `turn`
+// does in Python. "no messages yet" is a measured state, so that cell is words, never '-'; only a
+// never-sent `last sent` is the empty marker (the campaigns pane's own).
+function turnOf(p) {
+  if (p.last_direction == null) return 'no messages yet';
+  if (p.last_direction === 'in') return p.has_open_draft ? 'reply being written' : 'needs a reply';
+  return 'waiting on them';
+}
 function people() {
-  return `<table><tr><th>Name</th><th>Network</th><th>Who</th><th>Status</th><th>Messages</th></tr>` +
-    S.people.map(p => `<tr><td>${p.profile?`<a href="${esc(p.profile)}" target="_blank" rel="noopener">${esc(p.name)}</a>`:esc(p.name)}</td>
-      <td>${esc(p.network)}</td><td>${esc(p.headline)}</td><td>${esc(p.status)}</td><td>${p.n}</td></tr>`).join('') + '</table>';
+  return `<table><tr><th>Name</th><th>Network</th><th>Who</th><th>Status</th><th>Turn</th><th>Last sent</th><th>Messages</th></tr>` +
+    S.people.map(p => `<tr id="person${p.id}"><td>${p.profile?`<a href="${esc(p.profile)}" target="_blank" rel="noopener">${esc(p.name)}</a>`:esc(p.name)}</td>
+      <td>${esc(p.network)}</td><td>${esc(p.headline)}</td><td>${esc(p.status)}</td><td>${esc(turnOf(p))}</td><td>${p.last_sent_at ? esc(when(p.last_sent_at)) : '-'}</td><td>${p.n}</td></tr>`).join('') + '</table>';
 }
 
 // TEMPLATES — the Django page /queue/templates/'s card for card: a template's TEXT is approved
