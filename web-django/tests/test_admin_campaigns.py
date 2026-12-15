@@ -2,13 +2,15 @@
 how much work each campaign holds.
 
 `campaigns` is the first table this project added after adopting the `social`
-database, and nothing but the admin creates a campaign: `social/queue.py`
-writes status, body and skip reason only, `DraftsAdmin` is view-only, and the
-CLI's one campaign write is `soc add --campaign <id>`, which *names* a campaign
-rather than making one. So the campaigns changelist and its add form are the
-whole of the campaign ops surface (knowledge scout-3 decision 3), and the
-question the spine exists to answer — "which campaign is this draft part of?" —
-is answered on the drafts changelist.
+database. Three writers create a campaign: the admin's add form, `soc
+campaign`'s upsert (which creates a campaign on the first use of a new name)
+and `bin/import.mjs`, reinstating exported rows on restore. `social/queue.py`
+writes status, body and skip reason only, `DraftsAdmin` is view-only, and
+`soc add --campaign <id>` creates nothing, it *names* a campaign that exists.
+So the campaigns changelist and its add form are the whole of the campaign ops
+surface (knowledge scout-3 decision 3), and the question the spine exists to
+answer — "which campaign is this draft part of?" — is answered on the drafts
+changelist.
 
 Twelve claims, each the behaviour rather than a configuration tuple:
 

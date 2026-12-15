@@ -1,8 +1,8 @@
 """The approval queue's guarded transitions, pinned against a real database.
 
-`social/queue.py` mirrors the four POST routes of `web/server.mjs`, and nothing
-in the database enforces what they enforce: `drafts.status` is a plain CHECK
-over the five legal values with no trigger and no transition constraint
+`social/queue.py` mirrors the four draft POST routes of `web/server.mjs`, and
+nothing in the database enforces what they enforce: `drafts.status` is a plain
+CHECK over the five legal values with no trigger and no transition constraint
 (`schema.sql`), so a dropped `status=...` precondition is silently legal SQL
 that changes what the operator's button does. That is why these examples exist,
 and why they need a stored row: "the write was refused and the row is

@@ -1,13 +1,14 @@
 """The approval queue's guarded transitions, and the add-on pause lever.
 
-This module is the Django mirror of the four POST routes in `web/server.mjs`
-(`/api/approve`, `/api/unapprove`, `/api/edit`, `/api/skip`), which remain the
-behavioural source of truth. Each function issues exactly ONE guarded UPDATE:
-the status precondition lives in the `WHERE` clause, as it does in every Node
-route, so the check and the write are a single statement. A row is never
-loaded and then saved — that would read the status in one statement and write
-in another, and nothing in the database enforces the transition (`drafts.status`
-is a plain CHECK over the five legal values, with no trigger; see `schema.sql`).
+This module is the Django mirror of the four draft POST routes in
+`web/server.mjs` (`/api/approve`, `/api/unapprove`, `/api/edit`, `/api/skip`),
+which remain the behavioural source of truth. Each function issues exactly
+ONE guarded UPDATE: the status precondition lives in the `WHERE` clause, as it
+does in every Node route, so the check and the write are a single statement. A
+row is never loaded and then saved — that would read the status in one
+statement and write in another, and nothing in the database enforces the
+transition (`drafts.status` is a plain CHECK over the five legal values, with
+no trigger; see `schema.sql`).
 
 Each function returns the row when the write landed, and `None` when the status
 precondition refused it — the equivalent of `one()` returning null in
