@@ -32,9 +32,11 @@ anonymous relay, from the environment and from an optional git-ignored env file
 (`SCOUT_ENV_FILE`, default `./.env`); the environment wins. `none` is refused unless the host is
 loopback. A token authenticates as XOAUTH2 (SASL `AUTH XOAUTH2` instead of `LOGIN`); it
 comes from the caller — Scout performs no OAuth exchange, and never stores or refreshes a token.
+Its scope must authorize SMTP message submission for `SCOUT_SMTP_USER`: a token whose scope
+does not cover submission is rejected at the `AUTH` step, before anything is sent.
 `scout_mail.deliver(message, config)` sends `message.as_bytes()` and returns the
 mapping of refused recipients. The only command that reaches it is the send pass (next section).
-The password never appears in an exception message. Messages are built on a 7-bit policy, so a
+Neither the password nor the token appears in an exception message. Messages are built on a 7-bit policy, so a
 non-ASCII body is transfer-encoded and goes out valid on a server that does not advertise
 `8BITMIME`.
 
@@ -161,7 +163,7 @@ Result `{id, status, message_id, detail}`, `status` one of:
   names addresses, field names and malformed tokens only, never a field value or message content.
 - `dry_run`: built and checked, nothing sent.
 - `sent`: accepted by the server; `detail` lists recipients the server refused while taking the rest.
-- `failed`: `DeliveryError` (password already scrubbed). The first failure stops the pass.
+- `failed`: `DeliveryError` (password or token scrubbed). The first failure stops the pass.
 - `deferred`: not attempted, because the pass was over `limit` or an earlier send failed.
 
 Every item is vetted before the first send, so a refused item is `refused` wherever it sits and never
@@ -311,6 +313,16 @@ approved.
 `SCOUT_IMAP_MAILBOX` (default `INBOX`; `SCOUT_IMAP_SENT_MAILBOX` is covered under "Sent copy"), with the same env-file and empty-is-unset rules as the SMTP
 settings. A token authenticates as XOAUTH2 (SASL `AUTHENTICATE XOAUTH2` instead of `LOGIN`); it
 comes from the caller — Scout performs no OAuth exchange, and never stores or refreshes a token.
+Its scope must authorize IMAP mailbox read for `SCOUT_IMAP_USER`: the fetch is read-only by
+construction (`EXAMINE`, `BODY.PEEK`), so read is the only scope the sync pass needs. When `send
+--append-sent` files the Sent copy, the send pass loads these same `SCOUT_IMAP_*` settings and
+the token must additionally authorize IMAP `APPEND` into `SCOUT_IMAP_SENT_MAILBOX` (default
+`Sent`); that copy is `append_sent`'s own send-pass session, documented under "Sent copy", not
+the read-only fetch — the "no `STORE`, `EXPUNGE`, `DELETE` or `APPEND` is ever sent" guarantee
+below covers the sync pass, which never appends. A token without the read scope is rejected at
+`AUTHENTICATE`, before anything is fetched; one without `APPEND` fails only the copy, under the
+Sent-copy contract: the item stays `sent`, its result carries the scrubbed `"sent_copy"`
+failure, and the exit is 4 when no item failed (1 wins when one did).
 
 `scout_mail.fetch_new(config, after_uid=0, limit=100)` logs in, opens the mailbox read-only and
 returns a `FetchResult(uidvalidity, messages)`: `messages` is a list of `(uid, raw_bytes)` for
