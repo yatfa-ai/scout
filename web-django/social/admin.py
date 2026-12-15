@@ -1298,12 +1298,13 @@ class CampaignsAdmin(EmptyTextIsNullAdmin):
     `min_gap_min`, the campaign's own sending policy, which
     `bin/soc.mjs#commands.approved` enforces where approved work is handed
     out, and so is `ramp_days`, which steps the cap up over a campaign's first
-    days. All three limits are columns here too, beside the send figures: `soc approved` refuses a
-    campaign at its cap or inside its gap without saying so on any other
-    surface, so `daily cap`, `ramp (days)`, `cap now` (the cap in force
-    today, ramp applied, before the sends are subtracted), `minimum gap` and
-    the rolling 24h send count are what make that refusal readable — a ramped
-    campaign reading cap 30 with 6 sent is held by its `cap now` of 6.
+    days. All three limits are columns here too, beside the send figures:
+    `soc approved` refuses a campaign at its cap or inside its gap without
+    saying so on any other surface, so `daily cap`, `ramp (days)`, `cap now`
+    (the cap in force today, ramp applied, before the sends are subtracted),
+    `minimum gap` and the rolling 24h send count are what make that refusal
+    readable — a ramped campaign reading cap 30 with 6 sent is held by its
+    `cap now` of 6.
 
     The campaign's send window — `send_tz`, `send_from_hour`, `send_until_hour`,
     `send_days`, which `soc approved` reads to decide WHEN it hands the
