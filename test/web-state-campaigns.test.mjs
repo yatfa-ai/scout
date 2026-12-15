@@ -1,6 +1,7 @@
 // Pins the CAMPAIGNS tab of the Node screen (web/index.html): the render of `campaigns()` over
-// `S.campaigns`, which GET /api/state serves as `CampaignsAdmin`'s own four figures (drafts /
-// waiting on you / sent / skipped) per campaign, newest first. The leg's SQL is pinned against a
+// `S.campaigns`, which GET /api/state serves as `CampaignsAdmin`'s own seven figures (drafts /
+// waiting on you / sent / skipped, then people contacted / people replied / needs a reply) per
+// campaign, newest first. The leg's SQL is pinned against a
 // real database in test/web-approval-gate.test.mjs.
 //
 // DB-free: `campaigns()` and the constants it reads are lifted out of index.html with the same
@@ -12,9 +13,11 @@
 //   * the purpose no longer esc()'d                               -> 'the purpose is escaped …'
 //   * the counts line miscounting                                  -> 'the counts line …'
 //   * the empty purpose marker dropped                            -> 'a campaign with no purpose …'
+//   * the replied figure read from the contacted key               -> 'each card carries the three people figures …'
+//   * the needs-a-reply span dropped                               -> 'each card carries the three people figures …'
 //
 // ⚠️ The fixture seeds none of the page's own words (drafts, waiting on you, sent, skipped,
-// campaigns, active, paused) into a name or purpose (the scout-124 rule), and the four figures
+// campaigns, active, paused) into a name or purpose (the scout-124 rule), and the seven figures
 // are distinct numbers, so a figure read from the wrong key cannot pass by coincidence.
 //
 // Run: npm test   (or: node --test test/)
@@ -53,12 +56,14 @@ const card = (html, id) => {
 // pg serializes count(*) (bigint) as a string, as the real leg does.
 const rows = [
   { id: 8, name: 'Beta run', purpose: 'Find early users', status: 'paused', created_at: '2026-03-04T10:15:00Z',
-    drafts_total: '9', waiting_total: '4', sent_total: '3', skipped_total: '2' },
+    drafts_total: '9', waiting_total: '4', sent_total: '3', skipped_total: '2',
+    contacted: 6, replied: 5, needs_reply: 1 },
   { id: 7, name: 'Alpha run', purpose: null, status: 'active', created_at: '2026-02-01T08:00:00Z',
-    drafts_total: '0', waiting_total: '0', sent_total: '0', skipped_total: '0' },
+    drafts_total: '0', waiting_total: '0', sent_total: '0', skipped_total: '0',
+    contacted: 0, replied: 0, needs_reply: 0 },
 ];
 
-test('each card carries the four figures under their labels, the status tag and the name', () => {
+test('each card carries the four draft figures under their labels, the status tag and the name', () => {
   const c = card(render(rows), 8);
   assert.match(c, /<span>9 drafts<\/span>/);
   assert.match(c, /<span>4 waiting on you<\/span>/);
@@ -69,8 +74,18 @@ test('each card carries the four figures under their labels, the status tag and 
   assert.match(c, /Find early users/);
 });
 
+test('each card carries the three people figures under the admin\'s own descriptions', () => {
+  const c = card(render(rows), 8);
+  assert.match(c, /<span>6 people contacted<\/span>/);
+  assert.match(c, /<span>5 people replied<\/span>/);
+  assert.match(c, /<span>1 needs a reply<\/span>/);
+});
+
 test('a campaign with no drafts shows real zeros, not blanks', () => {
   const c = card(render(rows), 7);
+  assert.match(c, /<span>0 people contacted<\/span>/);
+  assert.match(c, /<span>0 people replied<\/span>/);
+  assert.match(c, /<span>0 needs a reply<\/span>/);
   assert.match(c, /<span>0 drafts<\/span>/);
   assert.match(c, /<span>0 waiting on you<\/span>/);
   assert.match(c, /<span>0 sent<\/span>/);
@@ -139,4 +154,16 @@ test('mutant: the empty purpose marker dropped fails the no-purpose example', ()
   const mutant = indexHtml.replace("c.purpose ? esc(c.purpose) : '-'", 'esc(c.purpose)');
   assert.notEqual(mutant, indexHtml);
   assert.doesNotMatch(card(render(rows, mutant), 7), /<div class="note">-<\/div>/);
+});
+
+test('mutant: the replied figure read from the contacted key fails the people-figures example', () => {
+  const mutant = indexHtml.replace('esc(c.replied)', 'esc(c.contacted)');
+  assert.notEqual(mutant, indexHtml);
+  assert.doesNotMatch(card(render(rows, mutant), 8), /<span>5 people replied<\/span>/);
+});
+
+test('mutant: the needs-a-reply span dropped fails the people-figures example', () => {
+  const mutant = indexHtml.replace('<span>${esc(c.needs_reply)} needs a reply</span>', '');
+  assert.notEqual(mutant, indexHtml);
+  assert.doesNotMatch(card(render(rows, mutant), 8), /needs a reply/);
 });
