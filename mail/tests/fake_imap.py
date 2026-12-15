@@ -1,7 +1,11 @@
 """An in-process fake IMAP server on 127.0.0.1 for the mail tests (socketserver only).
 
-Implements just what `fetch_new` and `append_sent` send: CAPABILITY, STARTTLS (refused), LOGIN,
-SELECT/EXAMINE with UIDVALIDITY, UID SEARCH, UID FETCH with BODY.PEEK[] / BODY[] answered as
+Implements just what `fetch_new` and `append_sent` send: CAPABILITY (with `AUTH=XOAUTH2` advertised
+when a token is configured), STARTTLS (refused), LOGIN, AUTHENTICATE XOAUTH2 (the challenge/
+continuation form imaplib uses: a bare `+ `, the client's base64 SASL string, and on a mismatch the
+provider flow -- a base64 error continuation, one client line, then `NO [AUTHENTICATIONFAILED]`,
+echoing the client's answer back in the refusal when `echo_token` is set), SELECT/EXAMINE with
+UIDVALIDITY, UID SEARCH, UID FETCH with BODY.PEEK[] / BODY[] answered as
 literals, APPEND (the `{n}` literal is read after a `+` continuation; the bytes and flags are
 stored per mailbox in `server.appended`, and a mailbox not in `server.folders` is answered `NO
 [TRYCREATE]`), NOOP and LOGOUT. Anything else, including STORE, EXPUNGE and DELETE, is answered
@@ -9,6 +13,7 @@ stored per mailbox in `server.appended`, and a mailbox not in `server.folders` i
 `UID SEARCH UID n:*` returns the last message when nothing is at or above n.
 """
 
+import base64
 import re
 import socketserver
 import threading
@@ -25,7 +30,8 @@ class _Handler(socketserver.StreamRequestHandler):
         server.sessions.append(session)
         selected = False
         authed = False
-        self.send('* OK [CAPABILITY IMAP4rev1] fake ready\r\n')
+        capability_text = 'IMAP4rev1' + (' AUTH=XOAUTH2' if server.token else '')
+        self.send('* OK [CAPABILITY %s] fake ready\r\n' % capability_text)
         while True:
             raw = self.rfile.readline()
             if not raw:
@@ -40,9 +46,35 @@ class _Handler(socketserver.StreamRequestHandler):
                 verb = 'UID ' + sub.upper()
             session['commands'].append(verb)
             if verb == 'CAPABILITY':
-                self.send('* CAPABILITY IMAP4rev1\r\n%s OK done\r\n' % tag)
+                self.send('* CAPABILITY %s\r\n%s OK done\r\n' % (capability_text, tag))
             elif verb == 'NOOP':
                 self.send('%s OK done\r\n' % tag)
+            elif verb == 'AUTHENTICATE':
+                mechanism, _, _ = args.partition(' ')
+                if mechanism.upper() != 'XOAUTH2' or server.token is None:
+                    self.send('%s BAD unsupported authenticate\r\n' % tag)
+                    continue
+                expected = base64.b64encode(
+                    b'user=%s\x01auth=Bearer %s\x01\x01'
+                    % (server.credentials[0].encode('utf-8'), server.token.encode('utf-8'))
+                ).decode('ascii')
+                self.send('+ \r\n')
+                answer = self.rfile.readline().rstrip(b'\r\n')
+                if answer.decode('latin-1') == expected:
+                    authed = True
+                    self.send('%s OK authenticated\r\n' % tag)
+                else:
+                    # The provider XOAUTH2 failure flow: a base64 error continuation, then one
+                    # client line (whatever imaplib sends for it -- the fake does not validate
+                    # it), then the tagged refusal. echo_token repeats the client's answer back
+                    # in the refusal, the hostile-server analogue of echo_password.
+                    self.send(
+                        '+ %s\r\n'
+                        % base64.b64encode(b'{"status":"400","schemes":"Bearer"}').decode('ascii')
+                    )
+                    self.rfile.readline()
+                    echo = ' rejected %s' % answer.decode('latin-1') if server.echo_token else ''
+                    self.send('%s NO [AUTHENTICATIONFAILED] invalid credentials%s\r\n' % (tag, echo))
             elif verb == 'LOGIN':
                 user, password = self.parse_quoted(args)
                 if server.credentials == (user, password):
@@ -143,13 +175,16 @@ class FakeImapServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
     def __init__(self, messages=None, credentials=('scout', 'secret'), uidvalidity=7,
-                 mailbox='INBOX', echo_password=False, folders=('Sent',)):
+                 mailbox='INBOX', echo_password=False, folders=('Sent',), token=None,
+                 echo_token=False):
         super().__init__(('127.0.0.1', 0), _Handler)
         self.messages = dict(messages or {})  # uid -> raw bytes
         self.credentials = credentials
+        self.token = token  # the XOAUTH2 credential; None means AUTHENTICATE is not offered
         self.uidvalidity = uidvalidity
         self.mailbox = mailbox
         self.echo_password = echo_password
+        self.echo_token = echo_token
         self.folders = set(folders)  # mailboxes APPEND may target
         self.appended = {}  # mailbox -> [(flags, bytes)]
         self.sessions = []

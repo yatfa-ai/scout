@@ -303,9 +303,11 @@ approved.
 
 `scout_mail.load_imap_config(environ)` reads `SCOUT_IMAP_HOST`, `SCOUT_IMAP_PORT` (default 993 for
 `ssl`, 143 for `starttls` and `none`), `SCOUT_IMAP_SECURITY` (`ssl` default, `starttls`, `none`;
-`none` only for a loopback host), `SCOUT_IMAP_USER` and `SCOUT_IMAP_PASSWORD` (both required) and
+`none` only for a loopback host), `SCOUT_IMAP_USER` with exactly one of `SCOUT_IMAP_PASSWORD` or
+`SCOUT_IMAP_TOKEN` (setting both is refused), and
 `SCOUT_IMAP_MAILBOX` (default `INBOX`; `SCOUT_IMAP_SENT_MAILBOX` is covered under "Sent copy"), with the same env-file and empty-is-unset rules as the SMTP
-settings.
+settings. A token authenticates as XOAUTH2 (SASL `AUTHENTICATE XOAUTH2` instead of `LOGIN`); it
+comes from the caller — Scout performs no OAuth exchange, and never stores or refreshes a token.
 
 `scout_mail.fetch_new(config, after_uid=0, limit=100)` logs in, opens the mailbox read-only and
 returns a `FetchResult(uidvalidity, messages)`: `messages` is a list of `(uid, raw_bytes)` for
@@ -317,7 +319,9 @@ catch up on a large mailbox, call again with the highest UID returned until a ca
 
 It is read-only by construction: the mailbox is opened with `EXAMINE`, messages are fetched with
 `BODY.PEEK[]` (so `\Seen` is never set), and no `STORE`, `EXPUNGE`, `DELETE` or `APPEND` is ever
-sent. Failures raise `FetchError` with the password (and its base64 forms) scrubbed. `python3 -m scout_mail sync` is the command over it (see "Sync pass"); there is no IDLE or OAuth.
+sent. Failures raise `FetchError` with the credential scrubbed: the password and its base64 forms,
+or in token mode the token, the base64 of the token and the base64 of its whole XOAUTH2 SASL
+string. `python3 -m scout_mail sync` is the command over it (see "Sync pass"); there is no IDLE.
 
 ## Sent copy
 
@@ -329,8 +333,9 @@ returns, and it is filed with IMAP `APPEND` flagged `\Seen`. It returns `None`.
 The folder is `SCOUT_IMAP_SENT_MAILBOX` (default `Sent`; read with the same env-file and
 empty-is-unset rules, printable ASCII only; it is `config.sent_mailbox`). An explicit `mailbox`
 argument wins. Many hosts name it differently (`Sent Items`, `INBOX.Sent`), so set it for yours.
-The login is the same `SCOUT_IMAP_*` one `fetch_new` uses, and the commands sent are exactly
-`CAPABILITY`, `LOGIN`, `APPEND` and `LOGOUT` (plus `STARTTLS` in starttls mode): nothing is selected,
+The login is the same `SCOUT_IMAP_*` one `fetch_new` uses (the same credential choice), and the
+commands sent are exactly `CAPABILITY`, `LOGIN` or `AUTHENTICATE XOAUTH2` (per the configured
+credential), `APPEND` and `LOGOUT` (plus `STARTTLS` in starttls mode): nothing is selected,
 read, flagged or deleted. `fetch_new` is untouched and stays read-only; the two live in separate
 modules on purpose.
 
@@ -352,7 +357,7 @@ PYTHONPATH=mail python3 -m scout_mail send batch.json --send --append-sent --sen
   sent. A folder that does not exist is only found at the first append (it is not created).
 - The `--sent-out` record is written first, then the copy. A failed copy never un-sends and never
   stops the pass: the item stays `sent`, its result gains `"sent_copy": "failed: <text>"` (the text
-  is password-scrubbed; message content is never logged), a stderr line says the message WAS sent
+  is password- or token-scrubbed; message content is never logged), a stderr line says the message WAS sent
   and must not be sent again, and the exit code is 4 when no item failed (1 wins when one did).
   A filed copy reads `"sent_copy": "filed"`. Without the flag the key is absent.
 - In a dry run the flag is accepted: no IMAP settings are read, no connection is made, nothing is
@@ -360,7 +365,8 @@ PYTHONPATH=mail python3 -m scout_mail send batch.json --send --append-sent --sen
 
 There is no retry of a failed copy and no command that re-appends from a `--sent-out` file.
 
-Failures raise `FetchError` with the password (and its quoted and base64 forms) scrubbed, among them a
+Failures raise `FetchError` with the credential scrubbed — the password (and its quoted and base64
+forms), or in token mode the token and its base64 forms — among them a
 refused login and a folder that does not exist (the server's text is in the message; the folder is
 not created for you). Appending to the mailbox `fetch_new` reads (`config.mailbox`) is refused before
 any connection, because the copy would come back as inbound mail. If SMTP delivery succeeded and the

@@ -155,8 +155,8 @@ def run_sync_pass(
     """Fetch messages above `after_uid`, classify and thread-match each, and return the report.
 
     Raises `UidValidityMismatch` (before anything is fetched) when `uidvalidity` is given and the
-    server reports another, `FetchError` (password scrubbed) when the fetch fails, and `ValueError`
-    for a bad `after_uid`, `limit` or `uidvalidity`.
+    server reports another, `FetchError` (password or token scrubbed) when the fetch fails, and
+    `ValueError` for a bad `after_uid`, `limit` or `uidvalidity`.
     """
     if uidvalidity is not None and (
         isinstance(uidvalidity, bool) or not isinstance(uidvalidity, int) or uidvalidity < 0

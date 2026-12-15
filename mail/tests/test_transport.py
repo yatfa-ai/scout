@@ -15,6 +15,7 @@ from scout_mail import (
     deliver,
     load_config,
 )
+from scout_mail.transport import xoauth2_sasl
 
 from .fake_smtp import FakeSmtpServer
 
@@ -339,6 +340,19 @@ class SecurityPathTest(unittest.TestCase):
         with mock.patch.object(smtplib, 'SMTP', return_value=double):
             deliver(make_message(), SmtpConfig('127.0.0.1', 25, 'none'))
         double.close.assert_called_once_with()
+
+
+class Xoauth2SaslTest(unittest.TestCase):
+    def test_the_sasl_string_is_what_the_stdlib_encodes_on_the_wire(self):
+        # imaplib.authenticate and smtplib.auth take this string from their auth callback and
+        # base64-encode it (measured on Python 3.11), so these are the bytes a server decodes.
+        self.assertEqual(
+            xoauth2_sasl('u@x', 't0k'), b'user=u@x\x01auth=Bearer t0k\x01\x01'
+        )
+        self.assertEqual(
+            base64.b64encode(xoauth2_sasl('u@x', 't0k')).decode('ascii'),
+            base64.b64encode(b'user=u@x\x01auth=Bearer t0k\x01\x01').decode('ascii'),
+        )
 
 
 if __name__ == '__main__':
