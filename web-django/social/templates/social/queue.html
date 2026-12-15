@@ -25,11 +25,11 @@ each costs and what it deliberately does not do. One difference by design: the
 Node screen has no person page, so its recipient is plain text where this one
 links to the admin change page.
 
-The nav row mirrors `TABS` in `web/index.html`, with the five panes the Node
-screen renders from `/api/state` pointing at the admin changelists that carry
-the same content. «Waiting» is this page, so it is the current tab and not a
-link; its badge is the `waiting_count` the header already shows, so the nav
-costs no extra query.
+The nav row mirrors `TABS` in `web/index.html`: «Waiting» is this page, so it
+is the current tab and not a link (its badge is the `waiting_count` the header
+already shows, so the nav costs no extra query); templates and add-ons have
+their own queue pages; campaigns, sent, leads, questions, inbound and people
+point at the admin changelists that carry the same content.
 
 The second row below it is the queue's filter: «All campaigns», one chip per
 campaign that has open work, and «Needs you». Server-rendered links, no
@@ -117,6 +117,7 @@ working after a decision.
   <a href="{% url 'admin:social_questions_changelist' %}">Questions</a>
   <a href="{% url 'admin:social_interactions_changelist' %}?direction__exact=in">Inbound</a>
   <a href="{% url 'admin:social_people_changelist' %}">People</a>
+  <a href="{% url 'admin:social_campaigns_changelist' %}">Campaigns</a>
   {% comment %} Not a tab of this page's own row: the page where a template's TEXT
   is approved. Its Node counterpart is the `templates` tab of `web/index.html`
   (`POST /api/template-approve` and `/api/template-unapprove` in `web/server.mjs`). {% endcomment %}

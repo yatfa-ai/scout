@@ -163,6 +163,22 @@ const routes = {
                           from templates t join campaigns c on c.id = t.campaign_id
                          where t.status in ('waiting','approved')
                          order by t.id`),
+    // The CAMPAIGNS pane: one row per campaign, newest first (`CampaignsAdmin.ordering` is
+    // `('-created_at',)`), with the admin's own four figures — `CampaignsAdmin.get_queryset`'s
+    // `drafts_total` = Count('drafts') and `waiting_total` / `sent_total` / `skipped_total` =
+    // Count('drafts', filter=Q(drafts__status=...)) — as the same aggregates over the one
+    // reverse relation, so a figure here cannot disagree with the admin's column. The LEFT join
+    // keeps a campaign with no drafts as real 0s (a count over no rows is already 0, no
+    // coalesce). `purpose` is the one nullable column; the browser words its empty marker.
+    // Read-only: this is the whole of the Node screen's campaign surface.
+    campaigns: await q(`select c.id, c.name, c.purpose, c.status, c.created_at,
+                               count(d.id) as drafts_total,
+                               count(d.id) filter (where d.status = 'waiting') as waiting_total,
+                               count(d.id) filter (where d.status = 'sent') as sent_total,
+                               count(d.id) filter (where d.status = 'skipped') as skipped_total
+                          from campaigns c left join drafts d on d.campaign_id = c.id
+                         group by c.id
+                         order by c.created_at desc`),
   }),
 
   // Approve applies strictly to one draft; no other row is touched.

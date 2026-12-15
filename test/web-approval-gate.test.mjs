@@ -1,7 +1,7 @@
 // Pins the APPROVAL GATE of web/server.mjs — the four draft POST routes in its `routes`
 // table (/api/approve, /api/unapprove, /api/edit, /api/skip) and, at the bottom of this file,
 // the two TEMPLATE routes (/api/template-approve, /api/template-unapprove, the `GET /api/state`
-// `templates` leg beside them). Each of them carries its
+// `templates` and `campaigns` legs beside them). Each of them carries its
 // own status precondition inside its SQL `where` clause, and that condition is the only
 // enforcement point for the project's core rule, stated in the file's own header: the
 // "send" button moves exactly ONE drafts row to approved, and publishing happens only
@@ -518,4 +518,41 @@ test('GET /api/state lists the waiting and approved templates by id with the cam
     assert.ok(approved.approved_at, 'the stamp rides the leg');
     const waiting = state.templates.find(r => Number(r.id) === tpl.waiting);
     assert.equal(waiting.body, 'text one');
+  });
+
+// The `campaigns` leg is CampaignsAdmin's own four figures per campaign, newest first. Seeded
+// here (and removed in `finally`, so the draft-population examples above stay order-independent):
+// a campaign with one draft in each of waiting x2 / approved / sent / skipped, and one with none.
+test('GET /api/state lists each campaign with drafts / waiting / sent / skipped counts, newest first, and 0s for a campaign with no drafts',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const busy = await seedCampaign('Counted Camp');
+    const empty = await seedCampaign('Empty Camp');
+    const seeded = [];
+    try {
+      await sql(`update campaigns set created_at = now() + interval '1 day' where id = $1`, [empty]);
+      for (const status of ['waiting', 'waiting', 'approved', 'sent', 'skipped']) {
+        const r = await soc(['add', '--network', 'linkedin', '--kind', 'comment', '--body', `counted ${status}`,
+          '--campaign', String(busy)]);
+        assert.equal(r.code, 0, `soc add failed:\n${r.output}`);
+        const id = Number(JSON.parse(r.stdout).id);
+        seeded.push(id);
+        if (status !== 'waiting') await sql(`update drafts set status = $2 where id = $1`, [id, status]);
+      }
+      const { campaigns } = await getState();
+      const row = id => campaigns.find(c => Number(c.id) === id);
+      assert.deepEqual(
+        ['drafts_total', 'waiting_total', 'sent_total', 'skipped_total'].map(k => Number(row(busy)[k])),
+        [5, 2, 1, 1], 'approved counts in drafts only');
+      assert.deepEqual(
+        ['drafts_total', 'waiting_total', 'sent_total', 'skipped_total'].map(k => Number(row(empty)[k])),
+        [0, 0, 0, 0], 'a campaign with no drafts is a row of real zeros, not absent');
+      assert.equal(row(busy).status, 'active');
+      assert.equal(row(busy).purpose, null);
+      const order = campaigns.map(c => Number(c.id));
+      assert.ok(order.indexOf(empty) < order.indexOf(busy), 'newest created_at first');
+    } finally {
+      for (const id of seeded) await sql('delete from drafts where id = $1', [id]);
+      await sql('delete from campaigns where id = any($1)', [[busy, empty]]);
+    }
   });
