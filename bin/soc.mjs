@@ -1168,7 +1168,7 @@ const commands = {
   // A refusal writes nothing.
   //
   // Without --status a NEW template is `waiting`, and a REVISED one keeps its status -- except
-  // that revising an `approved` template (a state only the web page /queue/templates/ sets) puts it back to
+  // that revising an `approved` template (a state only the web approves: the page /queue/templates/ or the Node screen's templates tab) puts it back to
   // `waiting` and clears approved_at, the `soc revise` rule: new text is not the text that was
   // approved. network, kind and body are replaced by every call; only the campaign and name are
   // the key. The command prints the template's row without the body (`soc templates` shortens it,

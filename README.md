@@ -343,7 +343,8 @@ a draft. A placeholder is `{{field}}` with `field` matching `[a-z][a-z0-9_]*`; a
 unbalanced or malformed `{{…}}` is refused (exit 2) naming the token. The `templates` rows are
 exported and restored with everything else, and the Django admin lists them view-only.
 
-**A template's text is approved once, by a person, on `/queue/templates/`.** The page (staff-only,
+**A template's text is approved once, by a person, on `/queue/templates/` (or on the Node screen's
+*templates* tab, which runs the same two guarded updates).** The page (staff-only,
 in the Django app: *Templates* in the queue's nav) lists the `waiting` and `approved` templates
 with the whole body, `{{field}}` placeholders visible, and one button per card: *Approve*
 (`waiting` → `approved`, stamping `approved_at` in the database) or *Withdraw approval* (back to
