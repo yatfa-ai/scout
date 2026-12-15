@@ -1287,17 +1287,18 @@ class CampaignAdminForm(forms.ModelForm):
 class CampaignsAdmin(EmptyTextIsNullAdmin):
     """Where campaigns are created and their lifecycle is moved.
 
-    Nothing else in the project creates a campaign — `soc add --campaign <id>`
-    names one that exists, and the table's only other writer is
-    `bin/import.mjs`, reinstating exported rows on restore — so this
-    changelist is the whole of the campaign ops surface: the add form is how a
-    campaign comes into existence, `status` is how it is paused or closed, and
-    `purpose` is the one or two lines saying what the campaign is for. Its two
-    sending limits are set here too — `daily_cap` and `min_gap_min`, the
-    campaign's own sending policy, which `bin/soc.mjs#commands.approved`
-    enforces where approved work is handed out, and so is `ramp_days`, which
-    steps the cap up over a campaign's first days. All three limits are
-    columns here too, beside the send figures: `soc approved` refuses a
+    Three writers create a campaign: this changelist's add form, `soc
+    campaign`'s upsert (which creates a campaign on the first use of a new
+    name), and `bin/import.mjs`, reinstating exported rows on restore;
+    `soc add --campaign <id>` creates nothing, it names one that exists — so
+    this changelist is the whole of the campaign ops surface: the add form is
+    one way a campaign comes into existence, `status` is how it is paused or
+    closed, and `purpose` is the one or two lines saying what the campaign is
+    for. Its two sending limits are set here too — `daily_cap` and
+    `min_gap_min`, the campaign's own sending policy, which
+    `bin/soc.mjs#commands.approved` enforces where approved work is handed
+    out, and so is `ramp_days`, which steps the cap up over a campaign's first
+    days. All three limits are columns here too, beside the send figures: `soc approved` refuses a
     campaign at its cap or inside its gap without saying so on any other
     surface, so `daily cap`, `ramp (days)`, `cap now` (the cap in force
     today, ramp applied, before the sends are subtracted), `minimum gap` and

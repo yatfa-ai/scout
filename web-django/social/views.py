@@ -1,9 +1,11 @@
 """The approval queue page and its four write routes.
 
-This is the Django counterpart of `web/index.html` plus the four POST routes of
-`web/server.mjs`: `GET /queue/` lists every `waiting` and `approved` draft, and
-each write route calls the matching guarded transition in `queue.py` and
-redirects back to the page.
+This is the Django counterpart of `web/index.html` plus the four draft POST
+routes of `web/server.mjs` (its POST surface also carries the templates tab's
+approve/unapprove pair, mirrored by the templates page in this module):
+`GET /queue/` lists every `waiting` and `approved` draft, and each write route
+calls the matching guarded transition in `queue.py` and redirects back to the
+page.
 
 Two decisions worth knowing, both reversible in one line:
 
