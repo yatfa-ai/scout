@@ -50,6 +50,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
 import pg from 'pg';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -629,5 +630,66 @@ test('GET /api/state carries each campaign\'s people contacted / replied / needs
       await sql('delete from drafts where id = any($1)', [draftIds]);
       await sql('delete from people where id = any($1)', [people.map(pid)]);
       await sql('delete from campaigns where id = any($1)', [[A, B, Z]]);
+    }
+  });
+
+// The same leg's PACE half (`daily_cap` / `ramp_days` / `cap_now` / `min_gap_min` / the send-window
+// columns / `sent_24h` / `last_sent`, the admin's seven pace columns) is WAITING_SQL's own mirrored
+// constants (PACE_SQL, EFFECTIVE_CAP_SQL) plus `max(sent_at)` over the sent drafts. Three campaigns:
+//   ramped — 30 over 5 days, one send now and one 2.5 days ago: ramp day 3, so cap_now is
+//            ceil(30*3/5) = 18 (the admin docstring's 6/12/18/24/30 ladder), sent_24h 1;
+//   flat   — daily_cap 5, no ramp, no window: cap_now 5, no send window;
+//   bare   — no policy at all: NULL markers, and a REAL 0 sent_24h (never null).
+// ORACLE: `soc pace --campaign <id>` is the hand-out's own reporting path, so the ramped row's
+// sent_24h / last_sent / cap_now must equal its sent_24h / last_sent_at / effective_cap.
+test('GET /api/state carries each campaign\'s pace half, and the ramped row equals `soc pace --campaign`',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const html = fs.readFileSync(path.join(repoRoot, 'web', 'index.html'), 'utf8');
+    const sendWindow = new Function(`${html.match(/^function sendWindow\(c\) \{[\s\S]*?^\}$/m)[0]}\nreturn sendWindow;`)();
+    const ramped = await seedCampaign('Ramped Pace Camp');
+    const flat = await seedCampaign('Flat Pace Camp');
+    const bare = await seedCampaign('Bare Pace Camp');
+    try {
+      await sql(`update campaigns set daily_cap = 30, ramp_days = 5, min_gap_min = 60, send_tz = 'Europe/Berlin',
+                   send_from_hour = 9, send_until_hour = 17, send_days = array['mon','tue','wed','thu','fri'] where id = $1`, [ramped]);
+      await sql(`update campaigns set daily_cap = 5 where id = $1`, [flat]);
+      for (const ago of ['0 hours', '60 hours']) {
+        await sql(`insert into drafts (network, kind, status, body, campaign_id, sent_at)
+                   values ('linkedin', 'comment', 'sent', 'pace figures', $1, now() - $2::interval)`, [ramped, ago]);
+      }
+      const { campaigns } = await getState();
+      const row = id => campaigns.find(c => Number(c.id) === id);
+
+      const r = row(ramped);
+      assert.equal(Number(r.sent_24h), 1, 'only the send inside the last 24h counts');
+      assert.equal(Number(r.cap_now), 18, 'ramp day 3 of 5 over 30');
+      assert.equal(sendWindow(r), 'Europe/Berlin 09-17 mon-fri');
+      assert.deepEqual([r.daily_cap, r.ramp_days, r.min_gap_min].map(Number), [30, 5, 60]);
+      assert.ok(r.last_sent, 'last_sent is the newest sent draft');
+
+      const f = row(flat);
+      assert.equal(Number(f.cap_now), 5, 'no ramp: the cap itself');
+      assert.equal(f.ramp_days, null);
+      assert.equal(f.min_gap_min, null);
+      assert.equal(sendWindow(f), '-');
+      assert.equal(f.last_sent, null);
+
+      const b = row(bare);
+      assert.equal(Number(b.sent_24h), 0, 'a never-sent campaign is a real 0, not null');
+      assert.equal(b.daily_cap, null);
+      assert.equal(b.cap_now, null);
+      assert.equal(b.last_sent, null);
+      assert.equal(sendWindow(b), '-');
+
+      const pace = await soc(['pace', '--campaign', String(ramped)]);
+      assert.equal(pace.code, 0, `soc pace failed:\n${pace.output}`);
+      const oracle = JSON.parse(pace.stdout);
+      assert.equal(Number(r.sent_24h), Number(oracle.sent_24h));
+      assert.equal(Number(r.cap_now), Number(oracle.effective_cap));
+      assert.equal(new Date(r.last_sent).getTime(), new Date(oracle.last_sent_at).getTime());
+    } finally {
+      await sql('delete from drafts where campaign_id = any($1)', [[ramped, flat, bare]]);
+      await sql('delete from campaigns where id = any($1)', [[ramped, flat, bare]]);
     }
   });

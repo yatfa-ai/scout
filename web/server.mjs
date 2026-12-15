@@ -164,7 +164,9 @@ const routes = {
                          where t.status in ('waiting','approved')
                          order by t.id`),
     // The CAMPAIGNS pane: one row per campaign, newest first (`CampaignsAdmin.ordering` is
-    // `('-created_at',)`), with the admin's own seven figures. The first four —
+    // `('-created_at',)`), with the admin's own fourteen figures in two halves: the seven
+    // progress figures and the seven pace figures (the sending policy and its pace state). The
+    // first four progress figures —
     // `CampaignsAdmin.get_queryset`'s `drafts_total` = Count('drafts') and `waiting_total` /
     // `sent_total` / `skipped_total` = Count('drafts', filter=Q(drafts__status=...)) — are the
     // same aggregates over the one reverse relation, so a figure here cannot disagree with the
@@ -177,17 +179,35 @@ const routes = {
     // PERSON, so the sum over campaigns is not a count of people. `pp` is an aggregate: exactly
     // one row per campaign, so max() of its figure is the value itself — it is there only because
     // Postgres sees functional dependency through `group by c.id` on the table's primary key and
-    // not on a lateral subquery's output columns. `purpose` is the one nullable column; the browser
-    // words its empty marker. Read-only: this is the whole of the Node screen's campaign surface.
+    // not on a lateral subquery's output columns. THE PACE HALF — the admin's `daily cap`, `ramp
+    // (days)`, `cap now`, `minimum gap`, `send window`, `sent, last 24h` and `last sent` — rides
+    // the file's OWN mirrored constants above: `p` is PACE_SQL (one row per campaign that has sent,
+    // so `sent_24h` is coalesced to a real 0 and max() is the slice-51 group-by rule again) and
+    // `cap_now` is EFFECTIVE_CAP_SQL verbatim, the very cap `soc approved` hands out against
+    // (never-sent reads day 1, as `social.campaign_cap.cap_now(None)` does). PACE_SQL carries no
+    // last sent stamp, so `last_sent` is `max(d.sent_at)` over the drafts already joined, filtered
+    // to sent: bin/soc.mjs CAMPAIGN_PACE_SQL's `last_sent_at` and the admin's
+    // `Max('drafts__sent_at', filter=Q(drafts__status='sent'))`. The raw policy columns
+    // (`daily_cap`, `ramp_days`, `min_gap_min`, `send_tz`, `send_from_hour`, `send_until_hour`,
+    // `send_days`) ride as stored and the browser words `send window`; whether the window is open
+    // right now is not served here (a state, not a verdict: the per-draft `held` stamps and
+    // `soc pace --campaign`). `purpose` is the one nullable text column; the browser words its
+    // empty marker. Read-only: this is the whole of the Node screen's campaign surface.
     campaigns: await q(`select c.id, c.name, c.purpose, c.status, c.created_at,
+                               c.daily_cap, c.ramp_days, c.min_gap_min, c.send_tz,
+                               c.send_from_hour, c.send_until_hour, c.send_days,
                                count(d.id) as drafts_total,
                                count(d.id) filter (where d.status = 'waiting') as waiting_total,
                                count(d.id) filter (where d.status = 'sent') as sent_total,
                                count(d.id) filter (where d.status = 'skipped') as skipped_total,
                                max(pp.contacted) as contacted,
                                max(pp.replied) as replied,
-                               max(pp.needs_reply) as needs_reply
+                               max(pp.needs_reply) as needs_reply,
+                               coalesce(max(p.sent_24h), 0) as sent_24h,
+                               max((${EFFECTIVE_CAP_SQL})::int) as cap_now,
+                               max(d.sent_at) filter (where d.status = 'sent') as last_sent
                           from campaigns c left join drafts d on d.campaign_id = c.id
+                          left join (${PACE_SQL}) p on p.campaign_id = c.id
                           left join lateral (
                                select count(*)::int as contacted,
                                       (count(*) filter (where exists (select 1 from interactions r

@@ -53,6 +53,23 @@ const TABS = [['waiting','waiting'],['sent','sent'],['leads','leads'],['question
 let S = null, tab = 'waiting', onlyUs = false, onlyMine = false;
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const when = s => s ? new Date(s).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
+// `CampaignsAdmin.send_window()` wording (days via `_send_days_text`): `Europe/Berlin 09-17 mon-fri`;
+// no zone is «-»; runs of 3+ days join as `mon-fri`, a wrap reads as two runs (`mon,fri-sun`).
+function sendWindow(c) {
+  if (c.send_tz == null) return '-';
+  const WEEK = ['mon','tue','wed','thu','fri','sat','sun'];
+  const runs = [];
+  for (const day of c.send_days || []) {
+    const i = WEEK.indexOf(day), last = runs[runs.length - 1];
+    if (last && i >= 0 && last.last === i - 1) last.last = i;
+    else runs.push(i >= 0 ? { first: i, last: i } : { raw: day });
+  }
+  const text = runs.flatMap(r => r.raw !== undefined ? [r.raw]
+    : r.last - r.first >= 2 ? [`${WEEK[r.first]}-${WEEK[r.last]}`] : WEEK.slice(r.first, r.last + 1)).join(',');
+  const hours = c.send_from_hour == null || c.send_until_hour == null
+    ? 'any hour' : `${String(c.send_from_hour).padStart(2, '0')}-${String(c.send_until_hour).padStart(2, '0')}`;
+  return `${c.send_tz} ${hours} ${c.send_days == null ? 'every day' : (text || 'no day')}`;
+}
 const NET = { linkedin:'LinkedIn', x:'X', reddit:'Reddit' };
 const KIND = { post:'post', comment:'comment', reply:'reply', thread:'thread', connect:'connection request', dm:'direct message' };
 
@@ -276,16 +293,20 @@ function templates() {
 }
 async function templateApprove(id) { await api('/api/template-approve', { id }); load(); }
 async function templateUnapprove(id) { await api('/api/template-unapprove', { id }); load(); }
-// CAMPAIGNS — the admin changelist's progress figures, read-only. S.campaigns carries
-// `CampaignsAdmin`'s own seven counts (drafts / awaiting decision / sent / skipped, then people
-// contacted / people replied / needs a reply), computed in SQL by GET /api/state, newest
-// campaign first; this only renders them. «waiting on you» counts DRAFTS awaiting the operator's
+// CAMPAIGNS — the admin changelist's progress and pace figures, read-only. S.campaigns carries
+// `CampaignsAdmin`'s own fourteen figures, computed in SQL by GET /api/state, newest campaign
+// first; this only renders them. The progress half is seven counts (drafts / awaiting decision /
+// sent / skipped, then people contacted / people replied / needs a reply); the pace half is the
+// sending policy and its state (daily cap, ramp (days), cap now, minimum gap, send window, sent
+// last 24h, last sent), on a second line. «waiting on you» counts DRAFTS awaiting the operator's
 // decision (the admin's `awaiting decision`): strictly status = 'waiting' (an approved draft
 // waits on the sender). «needs a reply» counts PEOPLE whose latest interaction is inbound with
 // no open (waiting/approved) draft of ours; the three people figures are attributed by person,
-// so they do not sum across campaigns. A campaign is created and moved on the admin form and with `soc campaign`, never
-// here, so the pane has no button and no filter. `purpose` is nullable; «-» is the admin's own
-// empty marker.
+// so they do not sum across campaigns. «cap now» is the cap `soc approved` applies today, before
+// the last 24h of sends is subtracted. «send window» is the rule as data, a state and not a
+// verdict: whether it is open right now is the per-draft `held` stamp on the waiting card. A
+// campaign is created and moved on the admin form and with `soc campaign`, never here, so the
+// pane has no button and no filter. «-» is the admin's own empty marker.
 function campaigns() {
   const counts = `<div class="filter"><span class="meta">${S.campaigns.length} campaign${S.campaigns.length === 1 ? '' : 's'}</span></div>`;
   if (!S.campaigns.length)
@@ -298,6 +319,10 @@ function campaigns() {
       <div class="meta"><span>${esc(c.drafts_total)} drafts</span><span>${esc(c.waiting_total)} waiting on you</span>
         <span>${esc(c.sent_total)} sent</span><span>${esc(c.skipped_total)} skipped</span>
         <span>${esc(c.contacted)} people contacted</span><span>${esc(c.replied)} people replied</span><span>${esc(c.needs_reply)} needs a reply</span></div>
+      <div class="meta"><span>daily cap ${esc(c.daily_cap ?? '-')}</span><span>ramp (days) ${esc(c.ramp_days ?? '-')}</span>
+        <span>cap now ${esc(c.cap_now ?? '-')}</span><span>minimum gap ${esc(c.min_gap_min ?? '-')}</span>
+        <span>send window ${esc(sendWindow(c))}</span><span>sent, last 24h ${esc(c.sent_24h)}</span>
+        <span>last sent ${c.last_sent ? esc(when(c.last_sent)) : '-'}</span></div>
     </div>`).join('');
 }
 load();
