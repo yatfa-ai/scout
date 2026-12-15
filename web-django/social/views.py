@@ -405,9 +405,13 @@ def queue_page(request):
 
     Mirrors the `waiting` pane of `web/index.html`, which is fed by the same
     `status in ('waiting','approved') order by d.id` query in `server.mjs`.
-    The narrowing has no counterpart there — `web/index.html` renders neither a
-    filter nor the campaign — the declared parity deviation this slice's four
-    predecessors already recorded.
+    The `?needs=me` half has a counterpart there since scout-330: `needsYou()`
+    and its «only those waiting on you» checkbox in `waiting()`, mirroring this
+    view's own needs_human rule. The `?campaign=<id>` half still has none — the
+    campaign chips on the Node pane stay deliberately unmirrored (the owner's
+    control-shape decision, recorded on scout-329's out-of-scope) — so that
+    half remains the declared parity deviation this slice's four predecessors
+    recorded.
 
     ⚠️ The narrowing is applied to the already-materialised list, NOT in SQL.
     The page is unpaginated by design, so every open draft is the operator's
