@@ -438,7 +438,7 @@ The pass is read-only like `fetch_new` (`EXAMINE`, `BODY.PEEK[]`, no `STORE`, `E
 never calls `append_sent` (only `send --append-sent` does), and needs no SMTP settings. The `--sent` file is the one `send --sent-out`
 writes (see "Send pass"); its `thread` key is the caller's (the item's `thread`, default its `id`). The CLI writes the suppress file only when `--suppress-out` is given and the UID cursor file
 only when `--cursor-file` is given (below). Exit 0 ok, 1 `FetchError`
-(password scrubbed; nothing is written), 2 usage, 3 refused (unreadable or badly shaped `--sent` or
+(password or token scrubbed; nothing is written), 2 usage, 3 refused (unreadable or badly shaped `--sent` or
 suppress file, UIDVALIDITY changed, missing `SCOUT_IMAP_*` settings, or a `--suppress-out` or
 `--cursor-file` PATH that is not a valid UTF-8 file or whose directory is missing or not writable; all
 before any connection), 4 the report was printed but `--suppress-out` could not be written (stderr

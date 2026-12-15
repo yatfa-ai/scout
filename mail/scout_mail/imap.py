@@ -55,7 +55,7 @@ DEFAULT_LIMIT = 100
 
 
 class FetchError(Exception):
-    """Fetching failed. The message has the password scrubbed out of it."""
+    """Fetching failed. The message has the password or the token scrubbed out of it."""
 
 
 class UidValidityChanged(FetchError):
@@ -229,7 +229,8 @@ def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT,
 
     At most `limit` messages come back, so a caller catching up on a large mailbox advances its
     cursor to the highest UID returned and calls again. Never changes anything on the server (see
-    the module docstring). Raises `FetchError` with the password scrubbed on any failure.
+    the module docstring). Raises `FetchError` with the password or the token scrubbed on any
+    failure.
 
     When `expect_uidvalidity` is given and the server reports another value, raises
     `UidValidityChanged` (a `FetchError`) before searching or fetching anything.
