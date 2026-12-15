@@ -123,8 +123,8 @@ test('the empty state carries the Django page\'s own line and no card', () => {
 });
 
 test('index.html registers the templates tab after people and the pane in render()', () => {
-  assert.match(indexHtml, /\['people','people'\],\['templates','templates'\]\];/);
-  assert.match(indexHtml, /\{ waiting, sent, leads, questions, inbound, people, templates \}\)\[tab\]\(\)/);
+  assert.match(indexHtml, /\['people','people'\],\['templates','templates'\]/);
+  assert.match(indexHtml, /\{ waiting, sent, leads, questions, inbound, people, templates(, campaigns)? \}\)\[tab\]\(\)/);
   assert.match(indexHtml, /api\('\/api\/template-approve', \{ id \}\)/);
   assert.match(indexHtml, /api\('\/api\/template-unapprove', \{ id \}\)/);
 });

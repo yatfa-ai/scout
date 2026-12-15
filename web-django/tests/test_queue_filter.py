@@ -157,7 +157,7 @@ BULK_PREFIX = 'filter-bulk'
 CARD = re.compile(r'<article class="card.*?</article>', re.S)
 CARD_DRAFT_ID = re.compile(r'name="id" value="(\d+)"')
 FORM_ACTION = re.compile(r'<form method="post" action="([^"]*)"')
-# The filter row is its own `nav`, so the page's six tabs (pinned by
+# The filter row is its own `nav`, so the page's tabs (pinned by
 # `tests/test_front_door.py`, which reads the bare `<nav>`) stay out of it.
 FILTER_ROW = re.compile(r'<nav class="filters".*?</nav>', re.S)
 CHIP_LINK = re.compile(r'<a[^>]*href="([^"]*)"[^>]*>(.*?)</a>', re.S)

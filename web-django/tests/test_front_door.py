@@ -1,8 +1,8 @@
 """The front door: `/` lands on the queue, and both surfaces link to each other.
 
 `web/server.mjs` answers `GET /` with the whole screen (knowledge scout-2: the
-Node app is the parity reference), and `web/index.html` carries a six-tab nav
-over the panes. Before this slice the Django side had neither: `GET /` was a
+Node app is the parity reference), and `web/index.html` carries a tab nav
+over the panes (its `TABS`). Before this slice the Django side had neither: `GET /` was a
 404 for every caller, the admin's "View site" — the only outbound link the
 admin offers — pointed at that 404, and `/queue/` linked nowhere. So the three
 claims pinned here are *navigation* claims: where a URL lands, and which
@@ -25,7 +25,7 @@ substring of the page: `/queue/` appears in this template's own form actions
 admin renders, so grepping the HTML would pass with no nav and no site link at
 all — the exact false pass this module exists to rule out. The nav is read as
 label → href pairs, so the tab-to-target mapping is pinned rather than the
-mere presence of six anchors.
+mere presence of some anchors.
 """
 
 import json
@@ -54,8 +54,11 @@ NAV = {
     'Questions': '/admin/social/questions/',
     'Inbound': '/admin/social/interactions/?direction__exact=in',
     'People': '/admin/social/people/',
-    # Not a tab of the Node screen: the page where a template's text is
-    # approved (`web/index.html` has no templates at all).
+    # The `campaigns` tab of `web/index.html`, read-only there: the changelist
+    # is where a campaign is created and moved.
+    'Campaigns': '/admin/social/campaigns/',
+    # The page where a template's text is approved; its Node counterpart is
+    # the `templates` tab of `web/index.html`.
     'Templates': '/queue/templates/',
     'Add-ons': '/queue/addons/',
     'Admin': ADMIN_INDEX,
@@ -416,7 +419,7 @@ class AdminSiteLinkTest(RenderedTestCase):
 
 
 class QueueNavTest(RenderedTestCase):
-    """The queue carries the Node screen's six tabs, and each one works."""
+    """The queue carries the Node screen's tabs, and each one works."""
 
     def setUp(self):
         super().setUp()

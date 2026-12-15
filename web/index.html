@@ -49,7 +49,7 @@
 <main id="view"></main>
 
 <script>
-const TABS = [['waiting','waiting'],['sent','sent'],['leads','leads'],['questions','questions'],['inbound','inbound'],['people','people'],['templates','templates']];
+const TABS = [['waiting','waiting'],['sent','sent'],['leads','leads'],['questions','questions'],['inbound','inbound'],['people','people'],['templates','templates'],['campaigns','campaigns']];
 let S = null, tab = 'waiting', onlyUs = false, onlyMine = false;
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const when = s => s ? new Date(s).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
@@ -67,7 +67,7 @@ function render() {
   document.getElementById('sub').textContent = `${waitingN} waiting · ${S.waiting.length - waitingN} approved · ${S.sent.length} sent`;
   document.getElementById('tabs').innerHTML = TABS.map(([k, t]) =>
     `<button class="${k===tab?'on':''}" onclick="go('${k}')">${t}${k==='waiting'&&waitingN?`<span class="badge">${waitingN}</span>`:''}</button>`).join('');
-  document.getElementById('view').innerHTML = ({ waiting, sent, leads, questions, inbound, people, templates })[tab]();
+  document.getElementById('view').innerHTML = ({ waiting, sent, leads, questions, inbound, people, templates, campaigns })[tab]();
 }
 function go(t) { tab = t; render(); }
 
@@ -276,6 +276,26 @@ function templates() {
 }
 async function templateApprove(id) { await api('/api/template-approve', { id }); load(); }
 async function templateUnapprove(id) { await api('/api/template-unapprove', { id }); load(); }
+// CAMPAIGNS — the admin changelist's progress figures, read-only. S.campaigns carries
+// `CampaignsAdmin`'s own four counts (drafts / awaiting decision / sent / skipped), computed in
+// SQL by GET /api/state, newest campaign first; this only renders them. «waiting on you» is the
+// admin's `awaiting decision`: strictly status = 'waiting' (an approved draft waits on the
+// sender). A campaign is created and moved on the admin form and with `soc campaign`, never
+// here, so the pane has no button and no filter. `purpose` is nullable; «-» is the admin's own
+// empty marker.
+function campaigns() {
+  const counts = `<div class="filter"><span class="meta">${S.campaigns.length} campaign${S.campaigns.length === 1 ? '' : 's'}</span></div>`;
+  if (!S.campaigns.length)
+    return counts + '<div class="empty">No campaign yet. A campaign is created on the admin form or with <code>soc campaign</code>.</div>';
+  return counts + S.campaigns.map(c => `
+    <div class="card" id="camp${c.id}">
+      <div class="meta"><span class="tag">${esc(c.name)}</span><span class="tag">${esc(c.status)}</span>
+        <span>${esc(when(c.created_at))}</span></div>
+      <div class="note">${c.purpose ? esc(c.purpose) : '-'}</div>
+      <div class="meta"><span>${esc(c.drafts_total)} drafts</span><span>${esc(c.waiting_total)} waiting on you</span>
+        <span>${esc(c.sent_total)} sent</span><span>${esc(c.skipped_total)} skipped</span></div>
+    </div>`).join('');
+}
 load();
 </script>
 </body>
