@@ -144,6 +144,16 @@ def load_config(environ=None):
     return SmtpConfig(host=host, port=port, security=security, user=user, password=password)
 
 
+def xoauth2_sasl(user, token):
+    """The SASL string XOAUTH2 authenticates with: `user=<user>\\x01auth=Bearer <token>\\x01\\x01`.
+
+    `imaplib.authenticate` and `smtplib.auth` take this string from their auth callback and
+    base64-encode it on the wire, so these bytes are what the server base64-decodes (verified
+    against Python 3.11). Slice 2 of the token section reuses it for the SMTP login point.
+    """
+    return b'user=%s\x01auth=Bearer %s\x01\x01' % (user.encode('utf-8'), token.encode('utf-8'))
+
+
 def _scrubber(config):
     secrets = []
     if config.password:

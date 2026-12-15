@@ -7,15 +7,17 @@ invisible in the operator's mailbox. `append_sent` closes that gap: it logs in w
 
 This is deliberately NOT in `imap.py`: `fetch_new` is read-only by construction and its docstring
 and test say so. The commands sent here are exactly CAPABILITY, STARTTLS (starttls mode only),
-LOGIN, APPEND and LOGOUT; nothing is selected, read, flagged or deleted.
+LOGIN (password mode) or AUTHENTICATE XOAUTH2 (token mode), APPEND and LOGOUT; nothing is
+selected, read, flagged or deleted.
 
 The library never decides whether to call it. Some providers file SMTP-sent mail themselves and
 an APPEND would duplicate it; the caller knows its provider (see the README, "Sent copy").
 
 The target folder is `config.sent_mailbox` (SCOUT_IMAP_SENT_MAILBOX, default `Sent`) unless the
 caller passes `mailbox`. Appending to the mailbox `fetch_new` reads (`config.mailbox`) is refused
-before any network call, since a sent copy would come back as inbound mail. The password never
-appears in a raised message: everything raised is scrubbed with the same scrubber as `fetch_new`.
+before any network call, since a sent copy would come back as inbound mail. Neither the password
+nor the token appears in a raised message: everything raised is scrubbed with the same scrubber as
+`fetch_new`.
 """
 
 import imaplib
@@ -25,6 +27,7 @@ from .imap import (
     _connect,
     _expect_ok,
     _imap_scrubber,
+    _login,
     _quote,
 )
 from .transport import DEFAULT_TIMEOUT
@@ -41,8 +44,8 @@ def _same_mailbox(a, b):
 def append_sent(config, raw, mailbox=None, timeout=DEFAULT_TIMEOUT):
     """APPEND `raw` (the bytes `build_message(...).as_bytes()` returns) to the Sent folder.
 
-    Returns None. Raises `FetchError` (password scrubbed) when the folder does not exist, the
-    login is refused, the server fails, or the target is the mailbox `fetch_new` reads.
+    Returns None. Raises `FetchError` (password or token scrubbed) when the folder does not exist,
+    the login is refused, the server fails, or the target is the mailbox `fetch_new` reads.
     `raw` is sent as given; the standard library only normalises bare CR or LF line endings to
     CRLF, which `as_bytes()` of a message built with `build_message` never contains.
     """
@@ -61,7 +64,7 @@ def append_sent(config, raw, mailbox=None, timeout=DEFAULT_TIMEOUT):
     connection = None
     try:
         connection = _connect(config, timeout)
-        _expect_ok(connection.login(config.user, config.password), 'login')
+        _expect_ok(_login(connection, config), 'login')
         _expect_ok(
             connection.append(_quote(target), SENT_FLAG, None, bytes(raw)),
             'appending to %r' % target,

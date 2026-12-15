@@ -14,26 +14,38 @@ as unset.
     SCOUT_IMAP_HOST       required
     SCOUT_IMAP_PORT       default 993 (ssl), 143 (starttls, none)
     SCOUT_IMAP_SECURITY   ssl (default) | starttls | none; none only for loopback
-    SCOUT_IMAP_USER       required, together with SCOUT_IMAP_PASSWORD
-    SCOUT_IMAP_PASSWORD
+    SCOUT_IMAP_USER       required, with one of the two credentials below
+    SCOUT_IMAP_PASSWORD   the mailbox password; or SCOUT_IMAP_TOKEN, never both
+    SCOUT_IMAP_TOKEN      an OAuth access token the caller already holds (XOAUTH2; Scout
+                          performs no OAuth exchange of its own)
     SCOUT_IMAP_MAILBOX    default INBOX
     SCOUT_IMAP_SENT_MAILBOX  default Sent; the folder `sent.append_sent` files Scout's mail into
 
 Read-only by construction: the mailbox is opened with EXAMINE, messages are fetched with
 BODY.PEEK[] (which never sets \\Seen), and the only commands ever sent are CAPABILITY, STARTTLS,
-LOGIN, EXAMINE, UID SEARCH, UID FETCH and LOGOUT. There is no STORE, EXPUNGE, DELETE or APPEND.
-The password never appears in an exception message: everything raised from `fetch_new` is scrubbed.
+then LOGIN (password mode) or AUTHENTICATE XOAUTH2 (token mode), EXAMINE, UID SEARCH, UID FETCH
+and LOGOUT. There is no STORE, EXPUNGE, DELETE or APPEND.
+Neither the password nor the token appears in an exception message: everything raised from
+`fetch_new` is scrubbed.
 `fetch_new` stays read-only whatever else the package does: filing a sent copy (IMAP APPEND) lives
 in `sent.py`, a separate module that this one never imports.
 """
 
+import base64
 import dataclasses
 import imaplib
 import os
 import ssl
 from typing import List, Tuple
 
-from .transport import DEFAULT_TIMEOUT, ConfigError, _is_loopback, _scrubber, read_settings
+from .transport import (
+    DEFAULT_TIMEOUT,
+    ConfigError,
+    _is_loopback,
+    _scrubber,
+    read_settings,
+    xoauth2_sasl,
+)
 
 SECURITY_MODES = ('ssl', 'starttls', 'none')
 DEFAULT_PORTS = {'ssl': 993, 'starttls': 143, 'none': 143}
@@ -43,7 +55,7 @@ DEFAULT_LIMIT = 100
 
 
 class FetchError(Exception):
-    """Fetching failed. The message has the password scrubbed out of it."""
+    """Fetching failed. The message has the password or the token scrubbed out of it."""
 
 
 class UidValidityChanged(FetchError):
@@ -68,6 +80,7 @@ class ImapConfig:
     security: str
     user: str
     password: str = dataclasses.field(repr=False)
+    token: str = dataclasses.field(default=None, repr=False)
     mailbox: str = DEFAULT_MAILBOX
     sent_mailbox: str = DEFAULT_SENT_MAILBOX
 
@@ -109,8 +122,13 @@ def load_imap_config(environ=None):
             raise ConfigError('SCOUT_IMAP_PORT must be between 1 and 65535')
     user = get('SCOUT_IMAP_USER')
     password = merged.get('SCOUT_IMAP_PASSWORD') or None
-    if user is None or password is None:
-        raise ConfigError('SCOUT_IMAP_USER and SCOUT_IMAP_PASSWORD must both be set')
+    token = merged.get('SCOUT_IMAP_TOKEN') or None
+    if password is not None and token is not None:
+        raise ConfigError('SCOUT_IMAP_PASSWORD and SCOUT_IMAP_TOKEN must not both be set')
+    if user is None:
+        raise ConfigError('SCOUT_IMAP_USER is required with SCOUT_IMAP_PASSWORD or SCOUT_IMAP_TOKEN')
+    if password is None and token is None:
+        raise ConfigError('SCOUT_IMAP_PASSWORD or SCOUT_IMAP_TOKEN is required beside SCOUT_IMAP_USER')
     mailbox = get('SCOUT_IMAP_MAILBOX') or DEFAULT_MAILBOX
     if not all(' ' <= c <= '~' for c in mailbox):
         raise ConfigError('SCOUT_IMAP_MAILBOX must be printable ASCII')
@@ -123,6 +141,7 @@ def load_imap_config(environ=None):
         security=security,
         user=user,
         password=password,
+        token=token,
         mailbox=mailbox,
         sent_mailbox=sent_mailbox,
     )
@@ -133,11 +152,15 @@ def _quote(text):
 
 
 def _imap_scrubber(config):
-    """The transport scrubber plus the forms a server's echo can give the password.
+    """The transport scrubber plus the forms a server's echo can give the credential.
 
     A server that echoes the LOGIN line sends back the IMAP-quoted password (`"` and `\\` escaped),
     and `imaplib` shows server text through a bytes `repr`, which escapes backslashes again. Every
     form is scrubbed, longest first, before the base64 forms the transport scrubber covers.
+
+    A token is scrubbed in three forms, longest first: the raw token, the base64 of its whole
+    XOAUTH2 SASL string (what `AUTHENTICATE` carries on the wire, which a hostile server can echo),
+    and the base64 of the token alone.
     """
     base = _scrubber(config)
     forms = set()
@@ -147,6 +170,10 @@ def _imap_scrubber(config):
             for shown in (repr(form.encode('utf-8'))[2:-1], repr(form)[1:-1]):
                 forms.add(shown)
                 forms.add(shown.replace("\\'", "'"))
+    if config.token:
+        forms.add(config.token)
+        forms.add(base64.b64encode(xoauth2_sasl(config.user, config.token)).decode('ascii'))
+        forms.add(base64.b64encode(config.token.encode('utf-8')).decode('ascii'))
     ordered = sorted(forms, key=len, reverse=True)
 
     def scrub(text):
@@ -184,12 +211,26 @@ def _expect_ok(result, what):
     return data
 
 
+def _login(connection, config):
+    """Authenticate the connection with the configured credential, and return the reply.
+
+    The password branch is the plain `login` call the tree has always made, byte-identical; the
+    token branch is SASL XOAUTH2, whose string `transport.xoauth2_sasl` builds and `imaplib`
+    base64-encodes on the wire. Both branches answer the same `(status, data)` pair, so
+    `_expect_ok(_login(...), 'login')` wraps either.
+    """
+    if config.token is not None:
+        return connection.authenticate('XOAUTH2', lambda challenge: xoauth2_sasl(config.user, config.token))
+    return connection.login(config.user, config.password)
+
+
 def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT, expect_uidvalidity=None):
     """Return messages in `config.mailbox` with a UID above `after_uid`, oldest first.
 
     At most `limit` messages come back, so a caller catching up on a large mailbox advances its
     cursor to the highest UID returned and calls again. Never changes anything on the server (see
-    the module docstring). Raises `FetchError` with the password scrubbed on any failure.
+    the module docstring). Raises `FetchError` with the password or the token scrubbed on any
+    failure.
 
     When `expect_uidvalidity` is given and the server reports another value, raises
     `UidValidityChanged` (a `FetchError`) before searching or fetching anything.
@@ -202,7 +243,7 @@ def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT,
     connection = None
     try:
         connection = _connect(config, timeout)
-        _expect_ok(connection.login(config.user, config.password), 'login')
+        _expect_ok(_login(connection, config), 'login')
         _expect_ok(connection.select(_quote(config.mailbox), readonly=True), 'selecting the mailbox')
         uidvalidity = _uidvalidity(connection)
         if expect_uidvalidity is not None and uidvalidity != expect_uidvalidity:

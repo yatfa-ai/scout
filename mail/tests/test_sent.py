@@ -1,3 +1,4 @@
+import base64
 import imaplib
 import unittest
 from unittest import mock
@@ -7,6 +8,7 @@ from scout_mail import FetchError, ImapConfig, append_sent, build_message, fetch
 from .fake_imap import FakeImapServer
 
 PASSWORD = 'hunter2-sentinel-password'
+TOKEN = 'ya29.sentinel-append-token'
 
 
 def sent_bytes():
@@ -126,6 +128,33 @@ class AppendSentTest(unittest.TestCase):
         server = self.serve()
         with self.assertRaisesRegex(FetchError, 'AUTHENTICATIONFAILED'):
             append_sent(config_for(server, password='wrong'), sent_bytes())
+
+    # Token-mode mutants killed here, on the Sent-copy path: `_login` ignoring the token (the
+    # append below fails and the session never carries AUTHENTICATE), and `_imap_scrubber`
+    # dropping the base64-SASL token form (the echoed refusal carries it). The full mutant list
+    # and the examples that kill the other two forms sit in test_imap.py's FetchTest.
+    def test_a_token_only_config_appends_against_the_fake(self):
+        server = self.serve(token=TOKEN)
+        raw = sent_bytes()
+        self.assertIsNone(append_sent(config_for(server, password=None, token=TOKEN), raw))
+        self.assertEqual(server.appended['Sent'][0][1], raw)
+        self.assertEqual(server.commands, ['CAPABILITY', 'AUTHENTICATE', 'APPEND', 'LOGOUT'])
+
+    def test_a_refused_token_leaves_no_token_form_in_the_error_when_the_server_echoes_it(self):
+        server = self.serve(token='real-append-token', echo_token=True)
+        wrong = 'wrong-oauth-append-token'
+        with self.assertRaisesRegex(FetchError, 'AUTHENTICATIONFAILED') as caught:
+            append_sent(config_for(server, password=None, token=wrong), sent_bytes())
+        text = str(caught.exception)
+        self.assertIn('***', text)
+        sasl = b'user=scout\x01auth=Bearer %s\x01\x01' % wrong.encode('utf-8')
+        for leaked in (
+            wrong,
+            base64.b64encode(sasl).decode('ascii'),
+            base64.b64encode(wrong.encode('utf-8')).decode('ascii'),
+        ):
+            self.assertNotIn(leaked, text)
+        self.assertEqual(server.appended, {})
 
     def test_appending_to_the_mailbox_that_is_read_is_refused_before_any_network_call(self):
         server = self.serve()

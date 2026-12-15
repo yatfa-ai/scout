@@ -1,3 +1,4 @@
+import base64
 import imaplib
 import os
 import tempfile
@@ -17,6 +18,7 @@ from scout_mail import (
 from .fake_imap import FakeImapServer
 
 PASSWORD = 'hunter2-sentinel-password'
+TOKEN = 'ya29.sentinel-oauth-token'
 
 
 def raw(n):
@@ -86,6 +88,33 @@ class ConfigTest(unittest.TestCase):
                 del environ[name]
                 with self.assertRaisesRegex(ConfigError, 'SCOUT_IMAP_'):
                     load_imap_config(environ)
+
+    def test_a_token_only_config_loads_and_hides_the_token_from_the_repr(self):
+        config = load_imap_config(self.env(SCOUT_IMAP_PASSWORD='', SCOUT_IMAP_TOKEN=TOKEN))
+        self.assertEqual((config.user, config.password, config.token), ('u', None, TOKEN))
+        self.assertNotIn(TOKEN, repr(config))
+
+    def test_the_password_and_the_token_are_refused_together(self):
+        with self.assertRaisesRegex(ConfigError, 'must not both be set'):
+            load_imap_config(self.env(SCOUT_IMAP_TOKEN=TOKEN))
+
+    def test_a_user_without_either_credential_is_refused(self):
+        with self.assertRaisesRegex(ConfigError, 'SCOUT_IMAP_(PASSWORD|TOKEN)'):
+            load_imap_config(self.env(SCOUT_IMAP_PASSWORD=''))
+
+    def test_the_user_is_required_with_either_credential(self):
+        for credential in ({'SCOUT_IMAP_TOKEN': TOKEN, 'SCOUT_IMAP_PASSWORD': ''}, {}):
+            with self.subTest(credential=credential):
+                environ = self.env(**credential)
+                del environ['SCOUT_IMAP_USER']
+                with self.assertRaisesRegex(ConfigError, 'SCOUT_IMAP_USER'):
+                    load_imap_config(environ)
+
+    def test_an_empty_token_counts_as_unset(self):
+        with self.assertRaises(ConfigError):
+            load_imap_config(self.env(SCOUT_IMAP_PASSWORD='', SCOUT_IMAP_TOKEN=''))
+        config = load_imap_config(self.env(SCOUT_IMAP_TOKEN=''))
+        self.assertIsNone(config.token)
 
     def test_empty_values_count_as_unset(self):
         for name in ('SCOUT_IMAP_HOST', 'SCOUT_IMAP_USER', 'SCOUT_IMAP_PASSWORD'):
@@ -243,6 +272,82 @@ class FetchTest(unittest.TestCase):
         with self.assertRaisesRegex(FetchError, 'AUTHENTICATIONFAILED') as caught:
             fetch_new(config_for(server, password='wrong'))
         self.assertNotIn('wrong', str(caught.exception))
+
+    # Token-mode mutants, each named and tied to the example that kills it:
+    #   * `_login` ignores the token and falls back to the password login: killed by
+    #     test_a_token_only_config_fetches_against_the_fake (the fetch fails) and by
+    #     test_a_token_session_sends_the_same_read_only_commands (AUTHENTICATE never appears);
+    #     test_a_token_only_config_appends_against_the_fake kills it on the Sent-copy path.
+    #   * `_imap_scrubber` drops one of the three token forms (raw, base64 of the whole SASL
+    #     string, base64 of the token alone): killed by
+    #     test_the_token_is_scrubbed_from_an_error_raised_by_the_library, which embeds all three
+    #     forms in the raised error and asserts each absent; the base64-SASL form alone is also
+    #     killed by the echoed-refusal examples, whose server repeats the client's wire answer.
+    def test_a_token_only_config_fetches_against_the_fake(self):
+        server = self.serve(token=TOKEN)
+        result = fetch_new(config_for(server, password=None, token=TOKEN))
+        self.assertEqual([uid for uid, _ in result.messages], [1, 2, 5, 9])
+        self.assertIn('AUTHENTICATE', server.commands)
+        self.assertNotIn('LOGIN', server.commands)
+
+    def test_a_token_session_sends_the_same_read_only_commands(self):
+        server = self.serve(token=TOKEN)
+        fetch_new(config_for(server, password=None, token=TOKEN))
+        self.assertEqual(
+            server.commands,
+            ['CAPABILITY', 'AUTHENTICATE', 'EXAMINE', 'UID SEARCH'] + ['UID FETCH'] * 4 + ['LOGOUT'],
+        )
+        self.assertEqual(server.sessions[0]['selected'][0], 'EXAMINE')
+
+    def test_a_refused_token_leaves_no_token_form_in_the_error_when_the_server_echoes_it(self):
+        server = self.serve(token='real-fetch-token', echo_token=True)
+        wrong = 'wrong-oauth-fetch-token'
+        with self.assertRaisesRegex(FetchError, 'AUTHENTICATIONFAILED') as caught:
+            fetch_new(config_for(server, password=None, token=wrong))
+        text = str(caught.exception)
+        self.assertIn('***', text)
+        sasl = b'user=scout\x01auth=Bearer %s\x01\x01' % wrong.encode('utf-8')
+        for leaked in (
+            wrong,
+            base64.b64encode(sasl).decode('ascii'),
+            base64.b64encode(wrong.encode('utf-8')).decode('ascii'),
+        ):
+            self.assertNotIn(leaked, text)
+
+    def test_the_token_is_scrubbed_from_an_error_raised_by_the_library(self):
+        token = 'library-error-token'
+        sasl = b'user=u\x01auth=Bearer %s\x01\x01' % token.encode('utf-8')
+        forms = (
+            token,
+            base64.b64encode(sasl).decode('ascii'),
+            base64.b64encode(token.encode('utf-8')).decode('ascii'),
+        )
+        config = ImapConfig('127.0.0.1', 1, 'none', 'u', password=None, token=token)
+        with mock.patch.object(imaplib.IMAP4, '__init__', side_effect=OSError('boom %s' % ' '.join(forms))):
+            with self.assertRaises(FetchError) as caught:
+                fetch_new(config)
+        for form in forms:
+            self.assertNotIn(form, str(caught.exception))
+
+    def test_the_credential_refusals_happen_before_any_connection(self):
+        server = self.serve()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        empty = os.path.join(directory.name, 'env')
+        open(empty, 'w').close()
+        base = {'SCOUT_ENV_FILE': empty, 'SCOUT_IMAP_HOST': 'h', 'SCOUT_IMAP_USER': 'u',
+                'SCOUT_IMAP_PASSWORD': PASSWORD}
+        for environ in (
+            dict(base, SCOUT_IMAP_TOKEN=TOKEN),  # the password is set too: both is refused
+            dict(base, SCOUT_IMAP_PASSWORD=''),  # the user without either credential
+            {name: value for name, value in dict(base, SCOUT_IMAP_PASSWORD='').items()
+             if name != 'SCOUT_IMAP_USER'},  # the user missing with a credential
+            {name: value for name, value in base.items()
+             if name not in ('SCOUT_IMAP_USER', 'SCOUT_IMAP_PASSWORD')},  # neither credential at all
+        ):
+            with self.subTest(environ=sorted(environ)), self.assertRaises(ConfigError):
+                load_imap_config(environ)
+        self.assertEqual(server.sessions, [])
 
     def test_a_connection_failure_is_a_fetch_error(self):
         server = self.serve()
