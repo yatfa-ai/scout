@@ -620,6 +620,17 @@ lead) is not a touch of this stage. **Limit:** "written to" is measured only thr
 `interactions.ts` is free text (approximate `~` stamps) and cannot age anything, so a touch logged only as an
 interaction, with no sent draft, is not seen. Storage readout only; not part of the add-on contract.
 
+`soc due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]` is read-only and answers "who is due back in
+this window" with one JSON array, earliest first (`deferred_until`, then `id`): `id` (the lead id, a string), `person`,
+`name`, `network`, `stage_at`, `deferred_until` (plain `YYYY-MM-DD` text), `days_until_due` (`deferred_until` minus
+the database's current date; negative means overdue), `pain`, `next_step` and `suppressed` (a contact point of the
+person is `bounced` or `opted_out`; the lead is still listed). `--from` and `--until` are inclusive real calendar
+dates (`2027-02-30` is exit 2, as is `--from` after `--until`). With neither flag the window is "due today or
+overdue" (`deferred_until <= current_date` on the database clock); with one flag the other side is open.
+`--limit` defaults to 50 (at most 500) and trims after the order. **A deferred lead with no return date is not
+listed**: it was parked with `--stage deferred` and no `--until`, so nothing says when it is due; that is the rule,
+not a bug (`soc leads --stage deferred` shows them all). Storage readout only; not part of the add-on contract.
+
 The funnel is built around inbound interest: comment on their post, wait for a reaction, send a
 connection note if the thread goes quiet, message directly only after the connection is
 accepted. Texts for the funnel go through the same draft queue as everything else, as the
