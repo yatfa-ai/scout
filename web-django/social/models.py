@@ -433,6 +433,10 @@ class ContactPoints(models.Model):
     model: no form here ever writes a row, and `managed = False` keeps Django
     out of the DDL either way.
 
+    `soc migrate` also files one contact point per person on the person's own
+    network (`people.network`; address is the trimmed profile, else the person
+    id), so a person normally has at least one; `people.network` is untouched.
+
     `addon` is who filed the contact point (`soc contact --addon <name>`), as on
     `Posts.addon`: a claim the add-on states about itself, NULL when none was named,
     `editable=False` and `PROTECT`.

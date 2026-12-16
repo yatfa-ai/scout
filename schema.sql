@@ -540,10 +540,12 @@ CREATE INDEX IF NOT EXISTS posts_person_published_idx ON posts(person, published
 -- Contact points: where a person can be reached, one row per (channel, address). STORAGE ONLY.
 -- Nothing reads this table to render, approve or send anything, it holds no credentials, and
 -- address collection stays outside Scout: a row exists because an operator (or an importer they
--- wrote) filed it with `soc contact`, never because Scout looked anything up.
+-- wrote) filed it with `soc contact`, or because `soc migrate` filed one per person on their own
+-- network from what the person row already holds (the backfill below), never because Scout looked
+-- anything up.
 --
--- `channel` is a free lowercase token on purpose (`email`, `phone`, ...): it is independent of the
--- `network` foreign keys on people/drafts/templates/interactions, whose vocabulary is the
+-- `channel` is a free lowercase token on purpose (`email`, `phone`, ...): it takes the shape the
+-- `channels` names take without being tied to them, and is independent of the `network` foreign keys on people/drafts/templates/interactions, whose vocabulary is the
 -- `channels` table, so adding a contact-point channel needs no schema change -- and reaching one
 -- (an FK from this column to channels(name), which today also holds values the table does not,
 -- e.g. `phone`) stays a separate decision. `address` is stored as
@@ -576,3 +578,29 @@ CREATE INDEX IF NOT EXISTS contact_points_person_idx ON contact_points(person);
 -- impossible to store (the refusal lives in bin/soc.mjs#commands.contact). A run naming another
 -- registered add-on re-attributes; a run naming none keeps the stored name.
 ALTER TABLE contact_points ADD COLUMN IF NOT EXISTS addon text REFERENCES addons(name);
+
+-- BACKFILL: every person has a contact point on their own network. One idempotent statement, re-run
+-- on every `soc migrate` like the `channels` seed: once a person has a contact point on their
+-- `people.network` it matches nothing, so a re-run adds no row.
+--   * ADDRESS is the trimmed `people.profile` when there is one, else the person's `id`. Nothing is
+--     fetched or normalised.
+--   * ONE contact point per (person, network), guarded by NOT EXISTS: a contact point an operator
+--     already filed on that channel (`soc contact`, a restore) is left exactly as filed.
+--   * COLLISIONS LOSE NOTHING: two people sharing a profile (or differing only in case) hit
+--     contact_points_channel_address_uniq, and the later row (by created_at, then id) is skipped by
+--     ON CONFLICT DO NOTHING.
+--     That person keeps `people.network`, which this statement never touches -- a later change that
+--     drops the column has to resolve such people first.
+--   * `status` stays `active`, `label` and `addon` NULL, `created_at` is the person's own.
+--   * NO trigger on `people`: it would file a contact point with a fresh id before a restore's
+--     contact_points leg and trip the unique index, rolling the restore back. No new table either,
+--     so `soc export` and bin/import.mjs need no change.
+--   * The regex guard is the `channel` CHECK's own shape (`channels.name` carries the same CHECK, so
+--     today it always holds); a network that could not satisfy it is skipped, never aborts a migrate.
+INSERT INTO contact_points (person, channel, address, created_at)
+SELECT p.id, p.network, coalesce(nullif(btrim(p.profile), ''), p.id), p.created_at
+FROM people p
+WHERE p.network ~ '^[a-z][a-z0-9_-]*$'
+  AND NOT EXISTS (SELECT 1 FROM contact_points cp WHERE cp.person = p.id AND cp.channel = p.network)
+ORDER BY p.created_at, p.id
+ON CONFLICT DO NOTHING;

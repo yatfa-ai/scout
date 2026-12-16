@@ -41,7 +41,7 @@ Requires Node 20+ and a Postgres database.
 ```sh
 npm install
 cp .env.example .env            # set DATABASE_URL
-node bin/soc.mjs migrate        # apply schema.sql (idempotent)
+node bin/soc.mjs migrate        # apply schema.sql (idempotent; also files one contact point per person on their network, see "Contact points")
 npm run web                     # http://127.0.0.1:4177
 node bin/soc.mjs help           # CLI reference (incl. `pace`: last send and sends in 24h, for add-ons that pace themselves)
 node bin/soc.mjs queue          # the drafts of one status (`--status waiting|approved|sent|skipped|draft|all`), one row each; the last key, `skip_reason`, is the stored decline reason cut to 200 characters, and `null` means none is stored, never that the draft was not declined
@@ -271,8 +271,8 @@ record rolls back everything and exits 1.
 | `interactions.jsonl` | `network` (a channel name from the `channels` table), `direction` (`in` or `out`), `kind`, `ts` | `id` — carry it only for a dump's own row. `person` (must already be in `people`), `post_url`, `parent_url`, `text`, `note` → NULL. `campaign` — the campaign **name**, resolved to `campaign_id` exactly as for drafts, so the past contact shows under that campaign; absent → NULL |
 | `posts.jsonl` | `person` (must already be in `people`), `url`, `kind` (`post`, `comment` or `repost`) | `id` — carry it only for a dump's own post. Without it the post is keyed by its `url`, and a re-run keeps the one already in the database. `text`, `published_at`, `reactions`, `comments`, `parent_url` → NULL (a missing date stays missing, it is never filled with now); `addon` → NULL (an add-on name; must be in `addons.jsonl` or already registered, else the import rolls back naming the line); `collected_at` → now |
 
-Contact points (`soc contact`, `soc contacts`) are storage only: one address belongs to one person, and
-nothing reads them to approve or send. An importer names itself with `soc contact --addon <name>` (a
+Contact points (`soc contact`, `soc contacts`) are storage only as far as sends go: one address belongs to one person, and
+nothing reads them to approve or send. `soc migrate` files one contact point per person on the person's own network (`people.network`, which is left untouched): the address is the trimmed `profile`, else the person's `id`, `status` is `active`, and a contact point already filed on that channel for the person is kept as filed. So `soc contacts` lists those rows; `soc contact --person B` with an address already backfilled for person A is refused by the duplicate guard (exit 3, naming both), which is the intended identity behaviour; and `soc suppressed` (which reads only `bounced` and `opted_out`) is unchanged. Two people sharing a profile (or differing only in case) get one contact point between them: the second keeps `people.network` and has none, which a later change that drops the column must resolve first. An importer names itself with `soc contact --addon <name>` (a
 registered name, else exit 3 with nothing written; a trailing `--addon` is exit 2; a paused add-on is
 still accepted); the last add-on to name a contact point re-attributes it, a run with no `--addon` keeps
 the stored name, and every row of `soc contacts` ends with an `addon` key (the name, or `null`); `soc contacts --addon <name>` keeps only that add-on's contact points (same refusals as `soc posts --addon`, ANDed with the other filters before `--limit`). The one read is `soc suppressed [--channel <c>]` (default `email`),
