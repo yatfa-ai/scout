@@ -45,7 +45,8 @@ carries the roadmap's headline question: opening a person asks "what happened
 with them, in which campaign?" (`PeopleAdmin.history`). A person's own columns
 answer none of it — the drafts addressed to them live in `drafts.target_person`
 and the messages in `interactions.person`, which is plain text with no relation
-to lean on — so the change page shows both as read-only tables under the form. What we
+to lean on — so the change page shows both as read-only tables under the form, with a
+third for the person's contact points (`contact_points.person`). What we
 learned about the person (`PERSON_RESEARCH_FIELDS`, written by `soc person`) is read-only
 there too, above the history.
 
@@ -119,7 +120,7 @@ admin.site.site_url = '/queue/'
 # leave the scanning columns beside it readable.
 PREVIEW_LIMIT = 90
 
-# How many rows each of a person's two history tables shows. The change page
+# How many rows each of a person's three history tables shows. The change page
 # is a summary, not an export: past this it says how many more there are
 # rather than rendering them all, so a person with a thousand messages opens
 # just as fast as one with two.
@@ -1023,7 +1024,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
 
         The roadmap's headline question ("what happened with this person, in
         which campaign?"), answered on the page an operator opens to ask it.
-        Two small tables, both read-only and both capped:
+        Three small tables, all read-only and all capped:
 
           * **Drafts** addressed to them — campaign (`-` for one written
             before campaigns existed), type, status and the sent-or-created
@@ -1032,16 +1033,23 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
             message's own `campaign` column, the same rule as
             `InteractionsAdmin.campaign_name`)
             and a one-line preview of the text, newest first.
+          * **Contact points** — the channels they can be reached on:
+            channel, address, status (`active`, `bounced`, `opted out`) and
+            a one-line preview of the status reason (the empty marker when
+            none was recorded), in the order they were filed. It follows
+            Messages, so the two tables that answer "what happened" stay
+            where they were. Reads only: `soc contact` owns every write to
+            `contact_points`.
 
         `interactions.person` carries no foreign key in `schema.sql` (plain
         `text`), so the second table is a filter on the column rather than a
         relation, and there is no inline to declare — this is why the whole
-        history is one readonly method rather than two `inlines`.
+        history is one readonly method rather than three `inlines`.
 
         Cost is bounded and independent of how much happened: one count and one
         page per table (`HISTORY_LIMIT` rows each), on top of the three queries
         a change page costs anyway — the session, the user and the person's own
-        row — which is 7 at three rows and at sixty, measured in
+        row — which is 9 at three rows and at sixty, measured in
         `tests/test_admin_person_history.py`. The count is what lets a cut
         table say *how many* more there are rather than "some more".
         """
@@ -1079,8 +1087,20 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
             for message in messages[:HISTORY_LIMIT]
         ]
 
+        contact_points = ContactPoints.objects.filter(person=obj).order_by('id')
+        contact_point_total = contact_points.count()
+        contact_point_rows = [
+            (
+                point.channel,
+                point.address,
+                point.get_status_display(),
+                _preview(point.status_reason) or self.get_empty_value_display(),
+            )
+            for point in contact_points[:HISTORY_LIMIT]
+        ]
+
         return format_html(
-            '<div class="scout-history">{}{}</div>',
+            '<div class="scout-history">{}{}{}</div>',
             _history_table(
                 'Drafts',
                 ('campaign', 'type', 'status', 'sent or created'),
@@ -1092,6 +1112,12 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
                 ('when', 'direction', 'campaign', 'text'),
                 message_rows,
                 max(message_total - len(message_rows), 0),
+            ),
+            _history_table(
+                'Contact points',
+                ('channel', 'address', 'status', 'note'),
+                contact_point_rows,
+                max(contact_point_total - len(contact_point_rows), 0),
             ),
         )
 
