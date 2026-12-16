@@ -117,7 +117,7 @@ async function reset() {
 }
 
 const KEYS = ['id', 'person', 'name', 'network', 'stage', 'stage_at', 'days_in_stage',
-  'open_drafts', 'sent_since_stage', 'last_sent_at', 'suppressed'];
+  'deferred_until', 'days_until_due', 'open_drafts', 'sent_since_stage', 'last_sent_at', 'suppressed'];
 
 // A lead whose stage_at is set explicitly (the trigger only rewrites it on UPDATE).
 async function lead(personId, stage, stageAt) {
@@ -346,4 +346,32 @@ test('leads writes nothing: row counts and updated_at are unchanged', { timeout:
   await list();
   await list('--untouched', '--stage', 'connected');
   assert.equal(await snapshot(), before);
+});
+
+test('leads: deferred_until is plain text and days_until_due is on the database clock (ahead, overdue, no date, not deferred)', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  const mk = async (id, stage, offset) => {
+    await sql(`insert into people (id, name, network, first_seen, status) values ($1, $2, 'linkedin', current_date, 'watching')`, [id, `Name of ${id}`]);
+    await sql(`insert into leads (person, stage, stage_at, deferred_until)
+               values ($1, $2, ('2026-11-0' || $3::text || 'T10:00:00Z')::timestamptz, case when $4::int is null then null else current_date + $4::int end)`,
+      [id, stage, String(['ahead', 'overdue', 'nodate', 'plain'].indexOf(id) + 1), offset]);
+  };
+  await mk('ahead', 'deferred', 5);
+  await mk('overdue', 'deferred', -3);
+  await mk('nodate', 'deferred', null);
+  await mk('plain', 'talking', null);
+  const rows = Object.fromEntries((await list()).map(r => [r.person, r]));
+  const expected = (await sql(`select to_char(current_date + 5, 'YYYY-MM-DD') as d`))[0].d;
+  assert.equal(typeof rows.ahead.deferred_until, 'string', 'plain text, never a Date');
+  assert.equal(rows.ahead.deferred_until, expected);
+  assert.equal(rows.ahead.days_until_due, 5);
+  assert.equal(rows.overdue.days_until_due, -3);
+  assert.equal(typeof rows.overdue.deferred_until, 'string');
+  for (const p of ['nodate', 'plain']) {
+    assert.strictEqual(rows[p].deferred_until, null, p);
+    assert.strictEqual(rows[p].days_until_due, null, p);
+  }
+  const only = await list('--stage', 'deferred');
+  assert.deepEqual(people(only), ['ahead', 'overdue', 'nodate'], 'filters and order unchanged');
 });
