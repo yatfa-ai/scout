@@ -153,7 +153,8 @@ const routes = {
                                            where d.target_person = p.id and d.status = 'sent') ls on true
                       order by p.first_seen desc, p.name`),
     leads: await q(`select l.*, p.name, p.network, p.profile, p.headline,
-                    floor(extract(epoch from now() - l.stage_at) / 86400)::int as days_in_stage
+                    floor(extract(epoch from now() - l.stage_at) / 86400)::int as days_in_stage,
+                    (l.deferred_until - current_date)::int as days_until_due
                     from leads l join people p on p.id = l.person
                     order by case l.stage when 'talking' then 0 when 'connected' then 1 when 'invited' then 2
                     when 'commented' then 3 when 'candidate' then 4 else 5 end, l.id`),
