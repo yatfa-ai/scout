@@ -581,7 +581,8 @@ stage, in order: `candidate` → `commented` (we commented, waiting for their mo
 `lead.mjs stage --until`. The database clears it: the trigger on `leads` nulls it whenever the
 stage moves off `deferred` — a `stage` command, an `add` re-add, a Django admin save — so a
 due-back date never outlives its stage, and `deferred_until` can never be stored on a lead in
-another stage (the `leads_deferred_until_check`).
+another stage (the `leads_deferred_until_check`). The Django Leads pane shows the date (read-only) in a
+"due back" column, with a due-back filter, as `soc due-back` lists it.
 
 `leads.stage_at` says since when the lead has been at its current stage; `lead.mjs list` shows it, and so do `soc leads`, the `lead` key of `soc dossier`, the
 in-stage column of the Django Leads pane and the web screen's Leads tab.
