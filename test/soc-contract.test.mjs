@@ -111,6 +111,7 @@ test('commands are the contract:commands table, and each one\'s flags equal what
 
 test('soc contract lists --draft (and --reply-to) among the inbound flags', () => {
   const { json } = contractOutput();
+  assert.ok(json.commands.inbound.includes('--address'), `inbound flags: ${json.commands.inbound.join(' ')}`);
   assert.ok(json.commands.inbound.includes('--draft'), `inbound flags: ${json.commands.inbound.join(' ')}`);
   assert.ok(json.commands.inbound.includes('--reply-to'));
   assert.equal(json.contract_version, 1, 'the addition is additive: the contract version stays 1');

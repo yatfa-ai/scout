@@ -442,7 +442,7 @@ draft makes the next report a new failure (the approved path, unchanged), and a 
 skipped after the report answers `already: true` only while the stored reason and add-on still match, which
 records nothing.
 
-### `soc inbound --network <network> --text "..." [--id <key>] [--person <id>] [--url <url>] [--reply-to <interaction id> | --draft <draft id>] [--kind <kind>] [--ts "<YYYY-MM-DD HH:MM>"] [--note "..."] [--addon <name>]`
+### `soc inbound --network <network> --text "..." [--id <key>] [--person <id> | --address <address>] [--url <url>] [--reply-to <interaction id> | --draft <draft id>] [--kind <kind>] [--ts "<YYYY-MM-DD HH:MM>"] [--note "..."] [--addon <name>]`
 
 A reply — or any other inbound message — arrived. It needs no draft.
 
@@ -466,6 +466,8 @@ one a minute later is a new message. Pass your own `--id` to make a retry safe f
 
 `--addon` is not part of that derived id: who reports a reply does not make it a different reply. A
 retry that names another add-on, or none, is still the same row and keeps its first attribution.
+
+**`--address <address>` says who the reply is from, when the reporter knows a mailbox and not a person id.** A mailbox reply from a correspondent with no ledger-carrying send arrives with an address and no person; `--network` is the channel, and the person is the one whose `soc contact` contact point holds that (channel, address) — compared case-insensitively, and whatever its status (a `bounced` or `opted_out` contact point still resolves; the status only gates sending). The resolved id is used exactly where `--person` is, including in the derived id above, so `--address a@x` and `--person <that id>` are the same report: one row, and the second answers `"inserted": false`. An address with no contact point is exit 3 naming the network and the address, and nothing is written (Scout never invents a person from a mailbox; file one with `soc person` and `soc contact` first). `--address` together with `--person`, or an empty one, is exit 2.
 
 **`--draft <id>` says which draft the reply answers.** An add-on holds the draft id from the
 hand-out, but not the date `soc sent` stamped into the out-interaction's id
@@ -495,8 +497,8 @@ whole file, where the flag form above costs a process start and a connection per
 stored prefix behind when it dies halfway.
 
 Each line is a JSON object using the flag names without the dashes, with `--reply-to` spelled
-`reply_to`: `network` and `text` (required, non-empty), and optionally `id`, `person`, `url`,
-`reply_to`, `draft`, `kind`, `ts`, `note`. Every value is a string. `draft` is the flag form's
+`reply_to`: `network` and `text` (required, non-empty), and optionally `id`, `person`, `address`, `url`,
+`reply_to`, `draft`, `kind`, `ts`, `note`. Every value is a string. `address` is the flag form's `--address`: the mailbox the reply came from, resolved to a person through `contact_points` on the line's `network` (a line carrying both `person` and `address`, or an empty `address`, is exit 2). `draft` is the flag form's
 `--draft`: the id of the draft this reply answers (a line carrying both `draft` and `reply_to` is exit 2). The defaults are the flag form's: `kind` is
 `reply`, and `ts` is the current UTC minute, read once per run so every line without a `ts` shares it.
 
@@ -514,7 +516,7 @@ outside the list above, a value that is not a string, a missing or empty `networ
 empty `id`, a line carrying both `draft` and `reply_to`, or a `draft` that is not a number is exit 2:
 one line on stderr naming the 1-based line (an unknown key also names the accepted keys), nothing on
 stdout, nothing written. An unregistered `--addon` is exit 3, also before any write, and so is a
-`draft` that names no draft or one never reported sent (the line is named; every distinct draft of the
+`draft` that names no draft or one never reported sent, or an `address` with no contact point on the line's `network` (the line is named; every distinct draft, and every distinct (network, address), of the
 file is looked up in one query before the first write, so the file stays all or nothing). An empty file is exit 0 with `"count": 0`.
 
 **One transaction.** If the database refuses a line (a `network` other than `linkedin`, `x` or

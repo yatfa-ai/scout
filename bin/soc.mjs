@@ -227,7 +227,7 @@ const CONTRACT_FLAGS = {
   pace: ['--network', '--addon', '--campaign'],
   sent: ['--url', '--outcome', '--addon'],
   failed: ['--reason', '--addon'],
-  inbound: ['--network', '--text', '--id', '--person', '--url', '--reply-to', '--draft', '--kind', '--ts', '--note', '--file', '--addon'],
+  inbound: ['--network', '--text', '--id', '--person', '--address', '--url', '--reply-to', '--draft', '--kind', '--ts', '--note', '--file', '--addon'],
   addon: ['--name', '--note', '--enabled', '--reason', '--daily-cap', '--min-gap-min'],
   addons: [],
 };
@@ -349,7 +349,7 @@ const INBOUND_INSERT = `insert into interactions (id, ts, network, direction, ki
 
 // A line of an inbound --file uses the per-report flag names without dashes, `reply-to` spelled
 // `reply_to`. `addon` is not one of them: one call, one reporter, and that is the --addon flag.
-const INBOUND_LINE_KEYS = ['network', 'text', 'id', 'person', 'url', 'reply_to', 'draft', 'kind', 'ts', 'note'];
+const INBOUND_LINE_KEYS = ['network', 'text', 'id', 'person', 'address', 'url', 'reply_to', 'draft', 'kind', 'ts', 'note'];
 
 // `--draft <id>` / a line's `draft`: "this reply answers draft <id>". It is only a way to NAME the
 // out-interaction `--reply-to` takes: the draft id is resolved to that interaction's id, and the
@@ -378,6 +378,25 @@ async function resolveDraftReplies(client, ids) {
     map: byId,
   };
 }
+
+// `--address <a>` / a line's `address`: "this reply came from <a> on the report's network". It is only
+// a way to NAME the person `--person` takes: the (network, address) pair is resolved through
+// `contact_points` (one person per (channel, lower(address)), so at most one row), and the resolved
+// id is used exactly where --person is used -- the row's `person` and the inboundId derivation input
+// -- so `--address a@x` and `--person <that id>` are ONE row and a retry stays a no-op. A contact
+// point's status (bounced, opted_out) only gates sending, so it still resolves. Scout never invents
+// a person from a mailbox: an address with no contact point is exit 3 and nothing is written.
+// resolveAddressPersons resolves [{ network, address }] pairs with ONE select on `client`; it returns
+// Map(addressKey -> person id or null), keyed by the pair exactly as given.
+const addressKey = (network, address) => `${network}\0${address}`;
+async function resolveAddressPersons(client, pairs) {
+  const rows = (await client.query(
+    `select t.n, t.a, (select cp.person from contact_points cp
+                        where cp.channel = t.n and lower(cp.address) = lower(t.a)) as person
+       from unnest($1::text[], $2::text[]) as t(n, a)`,
+    [pairs.map(p => p.network), pairs.map(p => p.address)])).rows;
+  return new Map(rows.map(r => [addressKey(r.n, r.a), r.person]));
+}
 const INBOUND_PER_REPORT_FLAGS = CONTRACT_FLAGS.inbound.filter(f => f !== '--file' && f !== '--addon');
 
 // The whole file, parsed and checked, BEFORE the first statement: every non-blank line is a JSON
@@ -400,6 +419,10 @@ function parseInboundFile(raw) {
     }
     for (const k of ['network', 'text', 'id']) {
       if (Object.hasOwn(obj, k) && obj[k] === '') refuse(n, `"${k}" must not be empty`);
+    }
+    if (Object.hasOwn(obj, 'address')) {
+      if (obj.address.trim() === '') refuse(n, '"address" must not be empty');
+      if (Object.hasOwn(obj, 'person')) refuse(n, '"person" and "address" both name who the reply is from: give one');
     }
     if (Object.hasOwn(obj, 'draft')) {
       if (Object.hasOwn(obj, 'reply_to')) refuse(n, '"draft" and "reply_to" both name what the reply answers: give one');
@@ -455,6 +478,20 @@ async function inboundBatch() {
     draftReplies = res.map;
   }
 
+  // Every distinct (network, address) the file names, resolved with ONE select before `begin`, so an
+  // address with no contact point is exit 3 with nothing written and the file stays all-or-nothing.
+  const addressPairs = [...new Map(reports.filter(r => r.address !== undefined)
+    .map(r => [addressKey(r.network, r.address), { network: r.network, address: r.address }])).values()];
+  let addressPersons = new Map();
+  if (addressPairs.length) {
+    addressPersons = await resolveAddressPersons(db.pool, addressPairs);
+    const bad = reports.find(r => r.address !== undefined && addressPersons.get(addressKey(r.network, r.address)) == null);
+    if (bad) {
+      console.error(`--file line ${bad.line}: no contact point for ${bad.network} address ${JSON.stringify(bad.address)} (nothing was written)`);
+      process.exit(3);
+    }
+  }
+
   const defaultTs = currentMinute();               // once per run: every line without a ts shares it
   const results = [];
   const cli = await db.pool.connect();
@@ -465,7 +502,7 @@ async function inboundBatch() {
       line = r.line;
       const ts = r.ts ?? defaultTs;
       const kind = r.kind ?? 'reply';
-      const person = r.person ?? null;
+      const person = r.address !== undefined ? addressPersons.get(addressKey(r.network, r.address)) : (r.person ?? null);
       const url = r.url ?? null;
       const replyTo = r.draft !== undefined ? draftReplies.get(r.draft) : (r.reply_to ?? null);
       const id = r.id ?? inboundId({ network: r.network, ts, kind, person, url, replyTo, text: r.text });
@@ -1429,7 +1466,7 @@ const commands = {
     }
   },
 
-  // soc inbound --network linkedin --person id --text "..." --url ... [--id key] [--reply-to interaction_id | --draft draft_id] [--kind ...] [--ts ...] [--note ...] [--addon <name>]
+  // soc inbound --network linkedin --person id | --address <a> --text "..." --url ... [--id key] [--reply-to interaction_id | --draft draft_id] [--kind ...] [--ts ...] [--note ...] [--addon <name>]
   // soc inbound --file <path|-> [--addon <name>]     a JSONL batch of the same reports, one transaction (see inboundBatch)
   //
   // The reply-received report, and the one report of the three an add-on genuinely retries: a network
@@ -1467,7 +1504,15 @@ const commands = {
     const ts = flag('ts', currentMinute());
     const network = need(flag('network'), '--network');
     const kind = flag('kind', 'reply');
-    const person = flag('person');
+    let person = flag('person');
+    const address = rest.includes('--address') ? need(flag('address'), '--address <a>') : null;
+    if (address !== null) {
+      if (address.trim() === '') { console.error('required: --address <a>'); process.exit(2); }
+      if (rest.includes('--person')) {
+        console.error('--address and --person both name who the reply is from: give one');
+        process.exit(2);
+      }
+    }
     const url = flag('url');
     let replyTo = flag('reply-to');
     const text = need(flag('text'), '--text');
@@ -1488,6 +1533,13 @@ const commands = {
     if (addon !== null && !await one(`select name from addons where name = $1`, [addon])) {
       console.error(`add-on "${addon}" is not registered: run soc addon --name "${addon}" first`);
       process.exit(3);
+    }
+    if (address !== null) {
+      person = (await resolveAddressPersons(db.pool, [{ network, address }])).get(addressKey(network, address));
+      if (person == null) {
+        console.error(`no contact point for ${network} address ${JSON.stringify(address)} (nothing was written)`);
+        process.exit(3);
+      }
     }
     if (draft !== null) {
       const did = normalizeDraftId(draft);
@@ -2558,7 +2610,7 @@ const commands = {
   pace [--network <network>] [--addon <name>] [--campaign <id>]   time of the last send and number of sends in the last 24 hours (--addon: that add-on's own figures plus minutes since its own last send; refused with exit 3 if unregistered, and not combinable with --network; --campaign: that campaign's own sent_24h, last_sent_at and mins_since_last, counting every send of its drafts whoever reported it, null/0 for a campaign that never sent, plus effective_cap, the daily cap in force after the ramp (null with no daily_cap) and send_window_open (true or false by the campaign's send window right now, null when it has no send_tz); a non-integer id or a combination with --addon or --network is exit 2, an unknown campaign exit 3)
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered; the identical report repeated (same --url and same --addon) answers exit 0 with already: true and the existing receipt)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered; the identical report repeated (same --reason and same --addon) answers exit 0 with already: true and writes nothing)
-  inbound --network --text [--id --person --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
+  inbound --network --text [--id --person --address --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person address url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [--addon <name>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. --addon <name> (optional) attributes the person to a registered add-on, as on post (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract). Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2. It also files the person's contact point on --network in the same statement (see contact)
   people [--network <n>] [--status <s>] [--addon <name>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --addon keeps only the people that add-on attributed (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed people never match); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)

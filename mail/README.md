@@ -442,7 +442,7 @@ Message-ID, so a replayed message is the same row, and `soc inbound` stores it o
 holds are not added (other lines are kept as they are); PATH is replaced atomically and only when something is new,
 and a missing PATH is not created for nothing. The printed report is identical with or without the flag. Messages
 left out are counted on one stderr line by reason. Owner calls: mail never picks the network (the operator's
-`ledger.network` is passed through, and the database is the only judge); auto-replies are excluded (a stored inbound
+`ledger.network` is passed through, and the database is the only judge; `soc inbound --file` also accepts an `address` key in place of `person`, resolved through the ledger's contact points, which a later mail slice may emit for a reply whose thread has no ledger — this version does not emit it); auto-replies are excluded (a stored inbound
 row would make the person read as awaiting a reply in `soc needs-reply`); bounces are slice 17's; the quoted original
 stays in `text` as received; a thread shared by two sends takes the newest ledger. PATH must be a UTF-8 file in a
 writable directory (else exit 3 before any connection) and must differ from `--sent`, `--suppress-file`,
