@@ -8,7 +8,8 @@ import path from 'node:path';
 import { pool, q, close, dataDir } from '../lib/db.mjs';
 import { interactionId } from '../lib/interaction-id.mjs';
 import { POST_KINDS } from '../lib/posts.mjs';
-import { placeholderProblem, TEMPLATE_NETWORKS, TEMPLATE_KINDS } from '../lib/template.mjs';
+import { placeholderProblem, TEMPLATE_KINDS } from '../lib/template.mjs';
+import { channelNames } from '../lib/channels.mjs';
 
 const i = process.argv.indexOf('--dir');
 const dir = i >= 0 ? process.argv[i + 1] : dataDir;
@@ -251,6 +252,16 @@ try {
   }
   await cli.query(`select setval(pg_get_serial_sequence('campaigns','id'), max(id)) from campaigns having max(id) is not null`);
 
+  // The channel vocabulary, read ONCE for the templates leg below and the interactions leg further
+  // down, through lib/channels.mjs#channelNames on the importer's own transaction client -- so the
+  // answer carries every channel the channels leg above restored out of the dump, and a channel
+  // that exists only in channels.jsonl is a valid `network` for the operator rows this run writes.
+  // A row WITH an id is a restore and bypasses the list (the foreign key on the column is the
+  // database's own word); the list below is what an operator-written row is checked against before
+  // it is written, so a bad one is a readable rollback naming the line and never a raw FK error.
+  const cliRows = async (text, params = []) => (await cli.query(text, params)).rows;
+  const channels = await channelNames(cliRows);
+
   // templates after campaigns: templates.campaign_id points at them.
   //
   // A template WITH an id is a restore, byte for byte as before: ids are kept and the sequence moves
@@ -263,8 +274,10 @@ try {
   // names its campaign by NAME (`campaign`), resolved exactly as the drafts leg resolves it below
   // (against the campaigns file, read first, or what is already in this database); `campaign_id`
   // may ride beside it and must agree. It needs `campaign`, `name`, `network`, `kind` and `body`, and
-  // is checked BEFORE it is written -- network and kind against the vocabularies lib/template.mjs
-  // shares with `soc template`, the body with `placeholderProblem` -- so a bad row is a readable
+  // is checked BEFORE it is written -- kind against the vocabulary lib/template.mjs shares with
+  // `soc template`, network against the `channels` table (`channels`, read above, so a channel the
+  // channels leg restored in this same run counts and one it did not never does), the body with
+  // `placeholderProblem` -- so a bad row is a readable
   // rollback naming the line and not a raw CHECK error. Its status is `waiting` unless it says
   // `draft`; `approved` is refused, because the import is a bulk path and never manufactures an
   // approval (the drafts leg's rule). It is inserted by (campaign, name) with `do nothing`: a re-run
@@ -290,7 +303,7 @@ try {
     if (r.campaign_id != null && String(r.campaign_id) !== String(found.id)) {
       throw new Error(`${where}: campaign "${r.campaign}" is campaign ${found.id}, but campaign_id ${r.campaign_id} names another`);
     }
-    if (!TEMPLATE_NETWORKS.includes(r.network)) throw new Error(`${where}: network "${r.network}": expected ${TEMPLATE_NETWORKS.join(', ')}`);
+    if (!channels.includes(r.network)) throw new Error(`${where}: network "${r.network}": expected ${channels.join(', ')}`);
     if (!TEMPLATE_KINDS.includes(r.kind)) throw new Error(`${where}: kind "${r.kind}": expected ${TEMPLATE_KINDS.join(', ')}`);
     const bad = placeholderProblem(r.body);
     if (bad !== null) {
@@ -380,7 +393,9 @@ try {
   await cli.query(`select setval(pg_get_serial_sequence('drafts','id'), max(id)) from drafts having max(id) is not null`);
 
   // An interaction WITH an id is a restore, byte for byte as before. One WITHOUT an id is past contact
-  // history the operator wrote (README: "Importing your own records"): `network` (linkedin|x|reddit),
+  // history the operator wrote (README: "Importing your own records"): `network` (a channel name from
+  // the `channels` table -- the same `channels` array the templates leg read above, so a channel the
+  // channels leg restored in this run counts and one it did not never does),
   // `direction` (in|out), `kind` and `ts` (kept as text, approximate stamps allowed) are required;
   // `person`, `post_url`, `parent_url`, `text` and `note` are optional, and a `person` must already
   // exist (the people leg above has run in this transaction). `campaign` (a campaign NAME) is optional: it
@@ -390,7 +405,6 @@ try {
   // bad row is a readable rollback and never a raw CHECK or NOT NULL error. The id is derived from the
   // row's content (lib/interaction-id.mjs), so an `in` row gets exactly the id `soc inbound` would give
   // the same reply, and `on conflict (id) do nothing` makes a re-run insert 0.
-  const INTERACTION_NETWORKS = ['linkedin', 'x', 'reddit'];
   const INTERACTION_DIRECTIONS = ['in', 'out'];
   const interactionRefused = ['draft_id', 'in_reply_to', 'addon', 'stats'];
   const interactionText = ['person', 'post_url', 'parent_url', 'text', 'note'];
@@ -414,7 +428,7 @@ try {
     for (const k of ['network', 'direction', 'kind', 'ts']) {
       if (typeof r[k] !== 'string' || r[k].trim() === '') throw new Error(`${where}: an interaction without an id needs a non-empty "${k}"`);
     }
-    if (!INTERACTION_NETWORKS.includes(r.network)) throw new Error(`${where}: network "${r.network}": expected ${INTERACTION_NETWORKS.join(', ')}`);
+    if (!channels.includes(r.network)) throw new Error(`${where}: network "${r.network}": expected ${channels.join(', ')}`);
     if (!INTERACTION_DIRECTIONS.includes(r.direction)) throw new Error(`${where}: direction "${r.direction}": expected ${INTERACTION_DIRECTIONS.join(', ')}`);
     for (const k of interactionText) {
       if (r[k] != null && typeof r[k] !== 'string') throw new Error(`${where}: "${k}" must be a string`);

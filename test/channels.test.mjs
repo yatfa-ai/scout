@@ -6,9 +6,9 @@
 // to do twice. The table turns the vocabulary into rows: the four seed rows carry the CHECK's
 // networks, so a migrated database reads exactly as before, and an operator adds a channel with
 // one INSERT and no migrate. Nothing sends anything on any channel: the table is vocabulary
-// storage, the JS vocabularies that still list three networks (lib/template.mjs,
-// bin/import.mjs#INTERACTION_NETWORKS) and the help text are deliberately the next slice, and
-// questions.network / ledger.network carry no constraint here at all — they are older free-text
+// storage, and the clients read it — `soc template` and bin/import.mjs, both through
+// lib/channels.mjs#channelNames. questions.network / ledger.network carry no constraint here at
+// all — they are older free-text
 // columns, and this slice widens only the four enforced ones.
 //
 // Six properties are pinned here, on rows and constraint catalogs, never on stdout prose:

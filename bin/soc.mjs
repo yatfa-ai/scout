@@ -6,7 +6,8 @@ import path from 'node:path';
 import { makeFlag, makeGuards } from '../lib/cli.mjs';
 import { inboundId } from '../lib/interaction-id.mjs';
 import { POST_KINDS } from '../lib/posts.mjs';
-import { placeholderProblem, renderTemplate, TEMPLATE_NETWORKS, TEMPLATE_KINDS } from '../lib/template.mjs';
+import { placeholderProblem, renderTemplate, TEMPLATE_KINDS } from '../lib/template.mjs';
+import { channelNames } from '../lib/channels.mjs';
 
 // lib/db.mjs opens a connection pool at module load and throws without a DATABASE_URL, so it is
 // imported lazily, in the dispatch at the bottom, and only for a command that touches the database.
@@ -532,7 +533,9 @@ function attributeFlags() {
   return { set: { ...set }, unset };
 }
 
-// The template vocabularies (TEMPLATE_NETWORKS, TEMPLATE_KINDS) live in lib/template.mjs, shared with bin/import.mjs.
+// The template's `kind` vocabulary (TEMPLATE_KINDS) lives in lib/template.mjs, shared with
+// bin/import.mjs; the `network` vocabulary is the `channels` table, read through
+// lib/channels.mjs#channelNames by `soc template` and by the importer alike.
 
 // A campaign named the way an operator says it: its id, or its name. Digits are tried as an id
 // first (compared as text, so an out-of-range number is a miss and not a bigint overflow), then as
@@ -1158,13 +1161,14 @@ const commands = {
   // `soc template render`, below), and `drafts` -- whose rows are approved one text at a time --
   // is not touched by this command.
   //
-  // Refusals, in this order, and every one before the first query except the campaign lookup:
-  //   * a missing flag, an unknown --network or --kind, an unbalanced or malformed `{{...}}` in
-  //     the body: usage refusals, exit 2, the offending value named on stderr;
-  //   * a --status other than draft or waiting: exit 3, `soc add`'s own refusal -- a template is
-  //     created and revised as draft or waiting only, `approved` is not a status this command can
-  //     set;
-  //   * an unknown campaign: exit 3, with a message.
+  // Refusals, in this order. Every one before the first query -- a missing flag, an unknown
+  // --kind, an unbalanced or malformed `{{...}}` in the body (usage refusals, exit 2, the
+  // offending value named on stderr), a --status other than draft or waiting (exit 3, `soc add`'s
+  // own refusal -- a template is created and revised as draft or waiting only, `approved` is not
+  // a status this command can set) -- reaches no database, so a dead DATABASE_URL still answers
+  // it. The --network check follows, and reads the `channels` table rather than a literal list:
+  // the refusal is exit 2 and names the table's own rows. The campaign lookup is last: exit 3,
+  // with a message.
   // A refusal writes nothing.
   //
   // Without --status a NEW template is `waiting`, and a REVISED one keeps its status -- except
@@ -1179,10 +1183,6 @@ const commands = {
     const name = need(flag('name'), '--name');
     const network = need(flag('network'), '--network');
     const kind = need(flag('kind'), '--kind');
-    if (!TEMPLATE_NETWORKS.includes(network)) {
-      console.error(`--network "${network}": expected ${TEMPLATE_NETWORKS.join(', ')}`);
-      process.exit(2);
-    }
     if (!TEMPLATE_KINDS.includes(kind)) {
       console.error(`--kind "${kind}": expected ${TEMPLATE_KINDS.join(', ')}`);
       process.exit(2);
@@ -1200,6 +1200,15 @@ const commands = {
     if (status !== null && !['draft', 'waiting'].includes(status)) {
       console.error(`status "${status}" cannot be set on a template: a template is created and revised as draft or waiting`);
       process.exit(3);
+    }
+    // The network vocabulary is the `channels` table, read after every refusal above so those
+    // still reach no database, and before the campaign lookup. A channel is a row: the seeds,
+    // one the operator inserted, or one a dump restored all pass, and a refusal names the
+    // table's own rows instead of a list a code change would have to keep true.
+    const channels = await channelNames(q);
+    if (!channels.includes(network)) {
+      console.error(`--network "${network}": expected ${channels.join(', ')}`);
+      process.exit(2);
     }
     const campaign = await campaignByRef(ref);
     out(await one(

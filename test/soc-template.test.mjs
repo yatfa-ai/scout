@@ -82,13 +82,6 @@ for (const flag of ['--campaign', '--name', '--network', '--kind', '--body']) {
   });
 }
 
-test('an unknown --network is refused (exit 2) naming the value', () => {
-  const r = socDummy(...withValue('--network', 'myspace'));
-  assert.equal(r.status, 2);
-  assert.equal(r.stdout.toString(), '');
-  assert.match(r.stderr.toString(), /--network "myspace": expected linkedin, x, reddit/);
-});
-
 test('an unknown --kind is refused (exit 2) naming the value', () => {
   const r = socDummy(...withValue('--kind', 'story'));
   assert.equal(r.status, 2);
@@ -501,3 +494,68 @@ test('importing a template that names no existing campaign rolls the whole resto
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// --- the network vocabulary is the `channels` table (scout-354) -----------------------------
+//
+// `soc template` reads the vocabulary from the table (lib/channels.mjs#channelNames), not from a
+// literal list: the refusal names the table's own rows, and a channel added as a row is accepted
+// with no code change. These run in the real-Postgres group on purpose -- the refusal is a
+// database read, so the old no-database pin of it was moved here. The usage refusals above stay
+// in the no-database group and still reach no database: the network check runs after every one
+// of them (bin/soc.mjs#commands.template), which the --kind test below pins against a live
+// database too. The importer's half of the same vocabulary is pinned in
+// test/import-operator-records.test.mjs.
+
+test('an unknown --network is refused (exit 2) naming the channels table\'s four seed rows, and writes nothing',
+  T, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const before = await templateCount();
+    const r = await soc(withValue('--network', 'myspace'));
+    assert.equal(r.code, 2, `got ${r.code}:\n${r.output}`);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /--network "myspace": expected email, linkedin, reddit, x/,
+      'the refusal must list the table\'s own rows, in the order the table holds them (by name)');
+    assert.equal(await templateCount(), before, 'a refused call must write nothing');
+  });
+
+test('the no-database usage refusals still precede the network check: an unknown --kind wins over an unknown --network',
+  T, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const both = [...GOOD];
+    both[both.indexOf('--kind') + 1] = 'story';
+    both[both.indexOf('--network') + 1] = 'myspace';
+    const r = await soc(both);
+    assert.equal(r.code, 2, `got ${r.code}:\n${r.output}`);
+    assert.match(r.stderr, /--kind "story"/, 'the kind refusal must fire before the network check reads the table');
+    assert.doesNotMatch(r.stderr, /--network "myspace"/);
+  });
+
+test('soc template --network email stores a row: the fourth seed the old literal list refused', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const r = await soc(['template', '--campaign', 'Alpha', '--name', 'by-email', '--network', 'email',
+    '--kind', 'dm', '--body', 'Hello {{first_name}}, here is {{topic}}.']);
+  assert.equal(r.code, 0, `soc template failed:\n${r.output}`);
+  const row = await stored('Alpha', 'by-email');
+  assert.equal(row.network, 'email');
+  assert.equal(row.kind, 'dm');
+  assert.equal(row.body, 'Hello {{first_name}}, here is {{topic}}.');
+});
+
+test('a channel added as a row is accepted by soc template with no code change, while myspace is still exit 2',
+  T, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    await sql(`insert into channels (name, label) values ('mastodon', 'Mastodon')`);
+    const r = await soc(['template', '--campaign', 'Alpha', '--name', 'toot', '--network', 'mastodon',
+      '--kind', 'post', '--body', 'Toot {{first_name}}.']);
+    assert.equal(r.code, 0, `a channel that exists only as a row must be accepted:\n${r.output}`);
+    const row = await stored('Alpha', 'toot');
+    assert.equal(row.network, 'mastodon');
+
+    // myspace is still refused, and the refusal now names the operator's row too -- it is the
+    // table's own content, never a list a code change has to keep true.
+    const before = await templateCount();
+    const bad = await soc(withValue('--network', 'myspace'));
+    assert.equal(bad.code, 2, `got ${bad.code}:\n${bad.output}`);
+    assert.match(bad.stderr, /--network "myspace": expected email, linkedin, mastodon, reddit, x/);
+    assert.equal(await templateCount(), before);
+  });
