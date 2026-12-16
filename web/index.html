@@ -70,7 +70,12 @@ function sendWindow(c) {
     ? 'any hour' : `${String(c.send_from_hour).padStart(2, '0')}-${String(c.send_until_hour).padStart(2, '0')}`;
   return `${c.send_tz} ${hours} ${c.send_days == null ? 'every day' : (text || 'no day')}`;
 }
-const NET = { linkedin:'LinkedIn', x:'X', reddit:'Reddit' };
+// The network tag is worded from the channels table itself, served on every /api/state
+// (`S.channels`): the label the channel's row carries, and the raw stored name when the served
+// vocabulary does not know it (a page loaded before an operator added the channel) or when the
+// leg is missing altogether. The three-literal `const NET` is gone: every channel, `email`
+// included, words itself now, so no tag here can render "undefined" again.
+const netLabel = n => ((S.channels || []).find(c => c.name === n) || {}).label || n;
 const KIND = { post:'post', comment:'comment', reply:'reply', thread:'thread', connect:'connection request', dm:'direct message' };
 
 async function api(path, body) {
@@ -178,7 +183,7 @@ function waiting() {
         : also ? `Also open to this person: ${esc(also)}` : null;
       return `
     <div class="card ${d.status==='approved'?'approved':''}" id="d${d.id}">
-      <div class="meta"><span class="tag">${NET[d.network]}</span><span class="tag">${KIND[d.kind]}</span>
+      <div class="meta"><span class="tag">${esc(netLabel(d.network))}</span><span class="tag">${KIND[d.kind]}</span>
         ${d.person_name ? `<span class="recipient">for ${esc(d.person_name)} (${esc(d.person_network)})</span>` : ''}
         ${d.target_url ? `<a href="${esc(d.target_url)}" target="_blank" rel="noopener">target</a>` : ''}
         ${d.status==='approved' ? `<span class="stamp">${stamp(d)}</span>` : ''}</div>
@@ -237,7 +242,7 @@ const STAGE = {candidate:'candidate',commented:'commented (waiting for their mov
 function leads() {
   if (!S.leads.length) return '<div class="empty">No leads yet. The agent brings candidates; you decide whom to approach.</div>';
   return '<p class="help">The goal is for them to write first: we comment on their posts and wait for a reply; if the thread fades, a connection request with a note; a DM only after the connection is accepted. No mass DMs.</p>' +
-    S.leads.map(l => '<div class="card"><div class="meta"><span class="tag">' + (STAGE[l.stage]||l.stage) + '</span><span>' + esc(String(l.stage_at).slice(0,10)) + ', ' + l.days_in_stage + ' d</span><span>' + esc(l.name) + ' · ' + NET[l.network] + '</span>' +
+    S.leads.map(l => '<div class="card"><div class="meta"><span class="tag">' + (STAGE[l.stage]||l.stage) + '</span><span>' + esc(String(l.stage_at).slice(0,10)) + ', ' + l.days_in_stage + ' d</span><span>' + esc(l.name) + ' · ' + esc(netLabel(l.network)) + '</span>' +
       (l.profile ? '<a href="' + esc(l.profile) + '" target="_blank" rel="noopener">profile</a>' : '') + '</div>' +
       '<div class="note">' + esc(l.headline) + '</div>' +
       (l.pain ? '<div class="facts"><b>Their pain:</b> ' + esc(l.pain) + '</div>' : '') +
@@ -255,7 +260,7 @@ function inbound() {
   if (!S.inbound.length) return '<div class="empty">No replies to us yet.</div>';
   return S.inbound.map(i => {
     const inReply = inReplyLine(i);
-    return `<div class="card"><div class="meta"><span class="tag">${NET[i.network]}</span><span>${esc(i.person_name || i.person)}</span><span>${esc(i.ts)}</span>
+    return `<div class="card"><div class="meta"><span class="tag">${esc(netLabel(i.network))}</span><span>${esc(i.person_name || i.person)}</span><span>${esc(i.ts)}</span>
       ${i.post_url?`<a href="${esc(i.post_url)}" target="_blank" rel="noopener">thread</a>`:''}</div>
       ${inReply?`<div class="contact">${inReply}</div>`:''}<pre class="text">${esc(i.text)}</pre></div>`;
   }).join('');
@@ -293,7 +298,7 @@ function templates() {
   return counts + help + S.templates.map(t => `
     <div class="card ${t.status==='approved'?'approved':''}" id="tpl${t.id}">
       <div class="meta"><span class="tag">${esc(t.campaign_label)}</span><span class="tag">${esc(t.name)}</span>
-        <span class="tag">${esc(NET[t.network])}</span><span class="tag">${esc(KIND[t.kind])}</span>
+        <span class="tag">${esc(netLabel(t.network))}</span><span class="tag">${esc(KIND[t.kind])}</span>
         ${t.status==='approved' ? `<span class="stamp">approved ${esc(when(t.approved_at))}</span>` : '<span class="tag">waiting</span>'}</div>
       <pre class="text">${esc(t.body)}</pre>
       <div class="row">
