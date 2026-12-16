@@ -2,6 +2,12 @@
 // and `days_in_stage`, the whole days since the lead reached its current stage, counted on
 // the DATABASE clock (`now()` in the SQL), never the page's. The Leads tab renders both.
 //
+// It also pins `days_until_due` — `(l.deferred_until - current_date)::int`, whole days until a
+// deferred lead's return date on the database clock (3 = in three days, 0 = today, -2 = two
+// days overdue, NULL = no date) — and the "Due back" line the Leads tab words from it alone:
+// `deferred_until` serves as `YYYY-MM-DD` text (lib/db.mjs parses DATE as plain text) and the
+// browser computes no dates.
+//
 //   3 days 5 hours in stage -> 3        23 hours in stage -> 0   (floor, not round)
 //
 // The same boundary test/soc-leads.test.mjs and test/soc-dossier.test.mjs pin for their
@@ -47,7 +53,7 @@ let adminClient = null; // kept open: create/drop the database
 let child = null;       // the web server under test
 let baseUrl = null;
 
-const ids = {};         // 'old' / 'recent' -> lead id, filled by before()
+const ids = {};         // 'old' / 'recent' / 'dueIn' / 'dueOver' / 'dueNull' -> lead id, filled by before()
 let baseline = [];      // the seeded leads as before() left them, restored after each test
 
 const DAY_5H = '3 days 5 hours';
@@ -157,6 +163,16 @@ before(async () => {
 
   ids.old = await seedLead('p-old', DAY_5H);
   ids.recent = await seedLead('p-recent', H23);
+  // Deferred leads: the trigger/check allow deferred_until only on stage 'deferred'.
+  const seedDeferred = async (pid, until) => {
+    await sql(`insert into people (id, name, network, first_seen, status) values ($1, $2, 'linkedin', current_date, 'watching')`,
+      [pid, `Name of ${pid}`]);
+    return String((await sql(
+      `insert into leads (person, stage, deferred_until) values ($1, 'deferred', ${until}) returning id`, [pid]))[0].id);
+  };
+  ids.dueIn = await seedDeferred('p-due-in', 'current_date + 3');
+  ids.dueOver = await seedDeferred('p-due-over', 'current_date - 2');
+  ids.dueNull = await seedDeferred('p-due-null', 'null');
   baseline = await allLeads();
 
   let port = 40000 + Math.floor(Math.random() * 20000);
@@ -284,4 +300,59 @@ test('leads() escapes the served label on the way out — the site newly escapes
   assert.match(html, /<span>Dana &lt;b&gt;Lead&lt;\/b&gt; &amp; co · &lt;b&gt;E&lt;\/b&gt; &amp; co<\/span>/,
     'the label is served operator text and escapes with the name on this hand-built line');
   assert.doesNotMatch(html, /<b>/);
+});
+
+// --- days_until_due, the DB leg ------------------------------------------------
+
+test('GET /api/state leads carry days_until_due on the database clock: +3 days -> 3, -2 days -> -2, no date -> null, and the date as YYYY-MM-DD text',
+  { timeout: 30_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const res = await fetch(`${baseUrl}/api/state`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(res.status, 200);
+  const { leads } = JSON.parse(await res.text());
+  const byId = Object.fromEntries(leads.map(l => [String(l.id), l]));
+  const dbDate = async delta => (await sql(`select (current_date + $1::int)::text as d`, [delta]))[0].d;
+  assert.strictEqual(byId[ids.dueIn].days_until_due, 3);
+  assert.strictEqual(byId[ids.dueIn].deferred_until, await dbDate(3));
+  assert.strictEqual(byId[ids.dueOver].days_until_due, -2);
+  assert.strictEqual(byId[ids.dueOver].deferred_until, await dbDate(-2));
+  assert.strictEqual(byId[ids.dueNull].days_until_due, null);
+  assert.strictEqual(byId[ids.dueNull].deferred_until, null);
+  // a non-deferred lead has no return date, hence no days_until_due
+  assert.strictEqual(byId[ids.old].days_until_due, null);
+  assert.strictEqual(byId[ids.old].deferred_until, null);
+  for (const l of [byId[ids.dueIn], byId[ids.dueOver]]) {
+    assert.match(l.deferred_until, /^\d{4}-\d{2}-\d{2}$/, 'DATE arrives as plain YYYY-MM-DD text');
+    assert.equal(typeof l.days_until_due, 'number', 'int, not a string');
+  }
+});
+
+// --- the "Due back" line, DB-free ----------------------------------------------
+
+test('leads() words the deferred stage and a Due back line from the served days_until_due: in N d / today / N d overdue', () => {
+  const { set, leads } = loadLeads();
+  const cases = [
+    [3, /<b>Due back:<\/b> 2026-12-19 \(in 3 d\)/],
+    [0, /<b>Due back:<\/b> 2026-12-19 \(today\)/],
+    [-2, /<b>Due back:<\/b> 2026-12-19 \(2 d overdue\)/],
+  ];
+  for (const [n, re] of cases) {
+    set([leadRow({ stage: 'deferred', deferred_until: '2026-12-19', days_until_due: n })]);
+    const html = leads();
+    assert.match(html, re);
+    assert.match(html, /<span class="tag">deferred \(comes back on a date\)<\/span>/);
+    assert.doesNotMatch(html, /undefined/);
+  }
+});
+
+test('leads() renders no Due back line when deferred_until is null, and escapes the served date', () => {
+  const { set, leads } = loadLeads();
+  set([leadRow({ stage: 'deferred', deferred_until: null, days_until_due: null }), leadRow({ id: 43 })]);
+  const none = leads();
+  assert.doesNotMatch(none, /Due back/);
+  assert.doesNotMatch(none, /undefined/);
+  set([leadRow({ stage: 'deferred', deferred_until: '<i>x</i>', days_until_due: 1 })]);
+  const esced = leads();
+  assert.match(esced, /&lt;i&gt;x&lt;\/i&gt;/);
+  assert.doesNotMatch(esced, /<i>/);
 });

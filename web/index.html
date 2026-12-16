@@ -238,13 +238,15 @@ function questions() {
       <td>${esc(q.asker_name || q.asker_role)}</td><td>${esc(q.topic)}</td><td>${esc(q.yatfa_answer)}</td></tr>`).join('') + '</table>';
 }
 
-const STAGE = {candidate:'candidate',commented:'commented (waiting for their move)',invited:'invited (connection request sent)',connected:'connection accepted',talking:'they wrote first',client:'client',dead:'closed'};
+const STAGE = {candidate:'candidate',commented:'commented (waiting for their move)',invited:'invited (connection request sent)',connected:'connection accepted',talking:'they wrote first',client:'client',dead:'closed',deferred:'deferred (comes back on a date)'};
 function leads() {
+  // "Due back" line of a deferred lead, worded from the served days_until_due (database clock; the browser never computes dates).
+  const dueBack = l => { if (!l.deferred_until) return ''; const n = l.days_until_due; return '<div class="facts"><b>Due back:</b> ' + esc(String(l.deferred_until).slice(0,10)) + (n == null ? '' : ' (' + (n > 0 ? 'in ' + n + ' d' : n === 0 ? 'today' : (-n) + ' d overdue') + ')') + '</div>'; };
   if (!S.leads.length) return '<div class="empty">No leads yet. The agent brings candidates; you decide whom to approach.</div>';
   return '<p class="help">The goal is for them to write first: we comment on their posts and wait for a reply; if the thread fades, a connection request with a note; a DM only after the connection is accepted. No mass DMs.</p>' +
     S.leads.map(l => '<div class="card"><div class="meta"><span class="tag">' + (STAGE[l.stage]||l.stage) + '</span><span>' + esc(String(l.stage_at).slice(0,10)) + ', ' + l.days_in_stage + ' d</span><span>' + esc(l.name) + ' · ' + esc(netLabel(l.network)) + '</span>' +
       (l.profile ? '<a href="' + esc(l.profile) + '" target="_blank" rel="noopener">profile</a>' : '') + '</div>' +
-      '<div class="note">' + esc(l.headline) + '</div>' +
+      '<div class="note">' + esc(l.headline) + '</div>' + dueBack(l) +
       (l.pain ? '<div class="facts"><b>Their pain:</b> ' + esc(l.pain) + '</div>' : '') +
       (l.next_step ? '<div class="ask"><b>Next step:</b> ' + esc(l.next_step) + '</div>' : '') + '</div>').join('');
 }
