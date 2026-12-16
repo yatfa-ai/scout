@@ -512,3 +512,81 @@ test('people.created_at: a dump keeps each person\'s value through export -> tru
   assert.equal(third.code, 0, `re-run failed:\n${third.output}`);
   assert.deepEqual(await sql(`select id, created_at from people order by id`), before, 're-running the import moved a created_at');
 });
+
+// ---- the network vocabulary is the `channels` table (scout-354) ----------------------------------------
+//
+// The importer's id-less templates and interactions legs read the vocabulary from the channels
+// table (lib/channels.mjs#channelNames) on the importer's own client, AFTER the channels restore
+// leg has run -- so a channel added as a row, or one that exists only in the dump's
+// channels.jsonl, is a valid network for the rows written in the same import, and a name the
+// table holds nowhere is a named-line rollback. `channels` is deliberately NOT truncated by
+// reset() (the vocabulary survives a data wipe, test/channels.test.mjs), so these tests manage
+// their own channel rows and are placed last: nothing above them adds one, and the custom rows
+// they leave behind cannot disturb the earlier refusals, which match on the name alone.
+
+test('an id-less interaction on a channel added as a row imports, and myspace stays a named-line rollback',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    await reset();
+    await sql(`insert into channels (name, label) values ('peertube', 'PeerTube')`);
+    writeFiles({
+      people: [{ id: 'pv', name: 'Peer Viewer', network: 'peertube' }],
+      interactions: [{ network: 'peertube', direction: 'out', kind: 'comment', ts: '2026-03-03 10:00',
+        person: 'pv', text: 'first on peertube' }],
+    });
+    const ok = await runCli(importPath, []);
+    assert.equal(ok.code, 0, `import failed:\n${ok.output}`);
+    const row = (await sql(`select id, network from interactions where person = 'pv'`))[0];
+    assert.equal(row.network, 'peertube');
+    assert.match(row.id, /^pe-out-2026030310/, 'the id is derived the usual way on the custom channel');
+
+    // myspace is still refused, naming the line -- and the refusal is the table's own rows, the
+    // operator's custom one included, not the three literals.
+    writeFiles({ interactions: [{ network: 'myspace', direction: 'out', kind: 'comment', ts: '2026-03-03 10:01' }] });
+    const bad = await runCli(importPath, []);
+    assert.equal(bad.code, 1, `myspace must roll the import back, got ${bad.code}:\n${bad.output}`);
+    assert.match(bad.output, /rolled back/);
+    assert.match(bad.output, /interactions\.jsonl line 1/);
+    assert.match(bad.output, /network "myspace": expected email, linkedin, peertube, reddit, x/);
+    assert.doesNotMatch(bad.output, /violates foreign key/, 'the refusal must be the readable check, not a raw FK error');
+    assert.equal((await sql(`select count(*)::int as n from interactions where network = 'myspace'`))[0].n, 0,
+      'the refused row must not have been written');
+  });
+
+test('a channel only in channels.jsonl is valid for an operator template and interaction row in the same run, and refused when the channels leg is absent',
+  { timeout: 120_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    await reset();
+    await sql(`delete from channels where name = 'fosstodon'`);
+    writeFiles({
+      channels: [{ name: 'fosstodon', label: 'Fosstodon', created_at: '2026-03-01T00:00:00Z' }],
+      campaigns: [{ name: 'Chan' }],
+      templates: [{ campaign: 'Chan', name: 'intro', network: 'fosstodon', kind: 'post', body: 'Hi {{first_name}}' }],
+      interactions: [{ network: 'fosstodon', direction: 'out', kind: 'comment', ts: '2026-03-04 11:00',
+        text: 'first on fosstodon' }],
+    });
+    const ok = await runCli(importPath, []);
+    assert.equal(ok.code, 0, `import failed:\n${ok.output}`);
+    assert.deepEqual(await sql(`select name, label from channels where name = 'fosstodon'`),
+      [{ name: 'fosstodon', label: 'Fosstodon' }], 'the dump-only channel came back');
+    assert.equal((await sql(`select network from templates where name = 'intro'`))[0].network, 'fosstodon',
+      'the operator template row on the dump-only channel was written in the same run');
+    assert.match((await sql(`select id from interactions where network = 'fosstodon'`))[0].id, /^fo-out-/,
+      'the operator interaction row on the dump-only channel was written in the same run');
+
+    // The channels leg absent: the channel is neither in the dump nor the database, so the same
+    // operator rows are refused -- the templates leg first, naming the line and the table's rows.
+    // reset() first: the first run's interaction row still points at the channel, and channels is
+    // deliberately not among the tables reset truncates.
+    await reset();
+    await sql(`delete from channels where name = 'fosstodon'`);
+    fs.rmSync(path.join(seedDir, 'channels.jsonl'));
+    const bad = await runCli(importPath, []);
+    assert.equal(bad.code, 1,
+      `a channel in neither the dump nor the database must roll the import back, got ${bad.code}:\n${bad.output}`);
+    assert.match(bad.output, /rolled back/);
+    assert.match(bad.output, /templates\.jsonl line 1/);
+    assert.match(bad.output, /network "fosstodon": expected email, linkedin, peertube, reddit, x/);
+    assert.equal(await templateCount(), 0, 'the template row must not have been written without its channel');
+    assert.equal((await sql(`select count(*)::int as n from interactions where network = 'fosstodon'`))[0].n, 0);
+  });
