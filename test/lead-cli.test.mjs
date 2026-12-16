@@ -4,6 +4,11 @@
 // "error: <message>" line with a non-zero exit instead of an unhandled
 // rejection stack, and `list` / `stage` / the upsert leg keep their behaviour.
 //
+// The `deferred` stage pins: `stage --stage deferred --until YYYY-MM-DD` stores the due-back
+// date in the same write, a bad --until (wrong stage, not a date, an impossible calendar day)
+// is refused before any SQL runs, and the DATABASE clears the date when the stage moves on —
+// the trigger runs before the row's CHECKs, so the move never hits leads_deferred_until_check.
+//
 // The first property is the regression this suite exists for: `add` used to
 // pass the literal string '--person' to the INSERT, so every lead insert
 // violated the people foreign key and the lead funnel had no working creation
@@ -27,8 +32,8 @@
 //     usual local ones; with no live Postgres those tests are skipped honestly.
 //
 // The funnel tests share one scratch database and run in file order (add ->
-// list -> upsert -> stage -> refusals), so each reads the state the previous
-// one left; the scratch database is created in before() and dropped in after().
+// list -> upsert -> stage -> refusals -> deferred -> migrate), so each reads
+// the state the previous one left; the scratch database is created in before() and dropped in after().
 //
 // Run: npm test   (or: node --test test/)
 import test, { before, after } from 'node:test';
@@ -342,7 +347,100 @@ test('a new lead gets stage_at = now() by default', { timeout: 60_000 }, async t
   assert.ok(Math.abs(row.stage_at.getTime() - Date.now()) < 300_000);
 });
 
-test('re-running `soc migrate` on a database that predates stage_at backfills it from updated_at and keeps the invited constraint', { timeout: 60_000 }, async t => {
+// --- `deferred` stage and leads.deferred_until (database-cleared) -------------
+//
+// The deferred slice: `stage --stage deferred --until YYYY-MM-DD` stores the stage and the
+// due-back date in one UPDATE, and the database clears the date when the stage moves on —
+// the trigger runs BEFORE the row's CHECKs, so every writer that moves a deferred lead on
+// (`stage`, an `add` re-add, a hand UPDATE) never hits leads_deferred_until_check.
+//
+// The deferred lead ends this block at `talking` with the date cleared: the migrate test
+// below rebuilds the pre-deferred `leads_stage_check`, and a stored `deferred` row would
+// fail that older CHECK's validation.
+
+const DEFER_PERSON = 'p-defer-test';
+const DUE_BACK = '2027-03-01';
+const deferredRow = async () => (await sql(
+  'select stage, deferred_until::text as deferred_until from leads where person = $1', [DEFER_PERSON]))[0];
+
+test('stage --stage deferred --until stores the stage and the due-back date in one write, and list carries the column', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const seeded = await runCli(socPath, ['person', '--id', DEFER_PERSON, '--name', 'Deferrer', '--network', 'linkedin', '--segment', 'founder']);
+  assert.equal(seeded.code, 0, `soc person failed:\n${seeded.output}`);
+  const added = await lead(['add', '--person', DEFER_PERSON]);
+  assert.equal(added.code, 0, `lead add failed:\n${added.output}`);
+
+  const r = await lead(['stage', JSON.parse(added.stdout).id, '--stage', 'deferred', '--until', DUE_BACK]);
+  assert.equal(r.code, 0, `lead stage --until failed:\n${r.output}`);
+  const printed = JSON.parse(r.stdout);
+  assert.equal(printed.stage, 'deferred');
+  assert.equal(printed.deferred_until, DUE_BACK, 'the written row is returned with its due-back date');
+
+  const row = await deferredRow();
+  assert.equal(row.stage, 'deferred');
+  assert.equal(row.deferred_until, DUE_BACK, 'the due-back date is stored as the given calendar day');
+
+  const listed = JSON.parse((await lead(['list'])).stdout);
+  const listedRow = listed.find(l => l.name === 'Deferrer');
+  assert.ok('deferred_until' in listedRow, 'list must carry the deferred_until column');
+  assert.equal(listedRow.deferred_until, DUE_BACK);
+});
+
+test('stage --stage deferred without --until stores a null due-back date (re-staging replaces an earlier date)', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const id = (await sql('select id from leads where person = $1', [DEFER_PERSON]))[0].id;
+  assert.equal((await deferredRow()).deferred_until, DUE_BACK, 'the previous test left a date');
+  const r = await lead(['stage', String(id), '--stage', 'deferred']);
+  assert.equal(r.code, 0, `lead stage deferred without --until failed:\n${r.output}`);
+  assert.equal(JSON.parse(r.stdout).deferred_until, null,
+    'staging deferred without a date must not keep the previous deferral\'s date');
+  assert.equal((await deferredRow()).deferred_until, null);
+});
+
+test('moving a deferred lead on with --stage talking clears the due-back date (returned null, stored null)', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const id = (await sql('select id from leads where person = $1', [DEFER_PERSON]))[0].id;
+  const r = await lead(['stage', String(id), '--stage', 'talking']);
+  assert.equal(r.code, 0, `lead stage failed:\n${r.output}`);
+  const printed = JSON.parse(r.stdout);
+  assert.equal(printed.stage, 'talking');
+  assert.equal(printed.deferred_until, null, 'the returned row must not carry the cleared date');
+
+  const row = await deferredRow();
+  assert.equal(row.stage, 'talking');
+  assert.equal(row.deferred_until, null, 'the database cleared the date, not the writer');
+});
+
+test('a hand UPDATE that moves a deferred lead off its stage succeeds and clears the date (the trigger runs before the CHECK)', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const id = (await sql('select id from leads where person = $1', [DEFER_PERSON]))[0].id;
+  const re = await lead(['stage', String(id), '--stage', 'deferred', '--until', '2027-06-15']);
+  assert.equal(re.code, 0, re.output);
+  // The Django-admin shape: a full-row UPDATE moving the stage, written by SQL with no
+  // --until knowledge. Without the trigger's clearing (or with the CHECK evaluated
+  // before it) this UPDATE is the CHECK violation, so the test kills both mutants.
+  await sql(`update leads set stage = 'connected', pain = 'replied with a date' where id = $1`, [id]);
+  const row = await deferredRow();
+  assert.equal(row.stage, 'connected');
+  assert.equal(row.deferred_until, null, 'the hand UPDATE must leave the row CHECK-clean with the date cleared');
+});
+
+test('--until refuses before any query: without --stage deferred, a non-date, and an impossible calendar day', () => {
+  const withId = ['stage', '1'];
+  for (const [args, message] of [
+    [[...withId, '--stage', 'talking', '--until', DUE_BACK], 'error: --until belongs to --stage deferred'],
+    [[...withId, '--stage', 'deferred', '--until', 'soon'], 'error: --until "soon": expected a real calendar date (YYYY-MM-DD)'],
+    [[...withId, '--stage', 'deferred', '--until', '2027-02-30'], 'error: --until "2027-02-30": expected a real calendar date (YYYY-MM-DD)'],
+    [[...withId, '--stage', 'deferred', '--until'], 'error: required: --until a calendar date (YYYY-MM-DD)'],
+  ]) {
+    const r = leadWithoutDb(...args);
+    assert.notEqual(r.status, 0, `a refusal must not exit 0: lead.mjs ${args.join(' ')}`);
+    assert.equal(r.stderr.toString(), `${message}\n`);
+    assert.equal(r.stdout.toString(), '');
+  }
+});
+
+test('re-running `soc migrate` on a database that predates stage_at backfills it from updated_at and keeps the invited and deferred constraints', { timeout: 60_000 }, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
   const id = (await sql('select id from leads where person = $1', ['p-order-commented']))[0].id;
   // Rebuild the pre-slice shape: no trigger, no column, the old constraint.
@@ -364,4 +462,7 @@ test('re-running `soc migrate` on a database that predates stage_at backfills it
   assert.match(col.column_default, /now\(\)/);
   const moved = await lead(['stage', String(id), '--stage', 'invited']);
   assert.equal(moved.code, 0, `the invited stage is allowed again after the migration:\n${moved.output}`);
+  const parked = await lead(['stage', String(id), '--stage', 'deferred', '--until', '2027-01-15']);
+  assert.equal(parked.code, 0, `the deferred stage and --until are allowed again after the migration:\n${parked.output}`);
+  assert.equal(JSON.parse(parked.stdout).deferred_until, '2027-01-15');
 });

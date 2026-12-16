@@ -574,7 +574,14 @@ not part of the add-on contract (`soc contract` does not list it, `contract_vers
 `people` holds contacts; `leads` holds one row per person (`leads.person` is unique) with a
 stage, in order: `candidate` → `commented` (we commented, waiting for their move) → `invited`
 (connection request sent, not accepted yet) → `connected` (connection accepted) → `talking`
-(they wrote first) → `client` | `dead`. The web screen shows them on the *Leads* tab.
+(they wrote first) → `client` | `dead` — or parked as `deferred` when the answer is a date
+("come back in March"): filed `dead` such a lead would be lost, left where it was it would rot.
+
+`leads.deferred_until` holds the day a deferred lead gave for coming back, set with
+`lead.mjs stage --until`. The database clears it: the trigger on `leads` nulls it whenever the
+stage moves off `deferred` — a `stage` command, an `add` re-add, a Django admin save — so a
+due-back date never outlives its stage, and `deferred_until` can never be stored on a lead in
+another stage (the `leads_deferred_until_check`).
 
 `leads.stage_at` says since when the lead has been at its current stage; `lead.mjs list` shows it, and so do `soc leads`, the `lead` key of `soc dossier`, the
 in-stage column of the Django Leads pane and the web screen's Leads tab.
@@ -589,10 +596,13 @@ lead is `connected`. Remembering every stage change would need a history table, 
 node bin/lead.mjs list                                      # leads by funnel stage
 node bin/lead.mjs add --person <people-id> [--stage --url --pain --next]
 node bin/lead.mjs stage <id> --stage <stage>                # move a lead to another stage
+node bin/lead.mjs stage <id> --stage deferred --until 2027-03-01   # park until the day they gave
 ```
 
 `add` is an upsert: calling it again updates the lead; without `--stage` the stage returns to
-`candidate`, and `--pain` / `--next` overwrite only when given.
+`candidate` — which also clears `deferred_until`, like any stage change — and `--pain` / `--next`
+overwrite only when given. `--until` belongs to `--stage deferred` only and must be a real
+calendar date (`2027-02-30` is refused, not rolled into March).
 
 `soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]` is read-only and prints a JSON
 array, one row per lead, oldest stage first (`stage_at`, then `id`): `id` (the lead id, a string), `person`, `name`,

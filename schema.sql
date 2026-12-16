@@ -160,7 +160,7 @@ CREATE TABLE IF NOT EXISTS leads (
   id          bigserial PRIMARY KEY,
   person      text NOT NULL REFERENCES people(id),
   stage       text NOT NULL DEFAULT 'candidate'
-              CHECK (stage IN ('candidate','commented','connected','talking','client','dead')),
+              CHECK (stage IN ('candidate','commented','invited','connected','talking','client','dead','deferred')),
   source_url  text,
   pain        text,        -- their words about the problem, verbatim or close to it
   next_step   text,
@@ -170,11 +170,22 @@ CREATE TABLE IF NOT EXISTS leads (
 CREATE UNIQUE INDEX IF NOT EXISTS leads_person_uniq ON leads(person);
 
 -- Stage `invited` (a connection request was sent and nobody has accepted it yet) sits between
--- `commented` and `connected`. Re-declared the way drafts_kind_check is: an older database
--- already has the constraint without it.
+-- `commented` and `connected`, and `deferred` (the lead answered with a date: "come back in
+-- March") parks a lead beside the funnel's end. Re-declared the way drafts_kind_check is: an
+-- older database already has the constraint without them.
 ALTER TABLE leads DROP CONSTRAINT IF EXISTS leads_stage_check;
 ALTER TABLE leads ADD CONSTRAINT leads_stage_check
-  CHECK (stage IN ('candidate','commented','invited','connected','talking','client','dead'));
+  CHECK (stage IN ('candidate','commented','invited','connected','talking','client','dead','deferred'));
+
+-- leads.deferred_until: the date a deferred lead gave for coming back ("heads down until the new
+-- year"), a plain calendar day, not an instant. Written only by `lead.mjs stage --stage deferred
+-- --until YYYY-MM-DD` (this slice stores it; reading it back is a later slice). The CHECK ties it
+-- to its stage: a due-back date is meaningful only while the lead is `deferred`, so a row may
+-- carry one only there.
+ALTER TABLE leads ADD COLUMN IF NOT EXISTS deferred_until date;
+ALTER TABLE leads DROP CONSTRAINT IF EXISTS leads_deferred_until_check;
+ALTER TABLE leads ADD CONSTRAINT leads_deferred_until_check
+  CHECK (deferred_until IS NULL OR stage = 'deferred');
 
 -- leads.stage_at: since when the lead has been at its CURRENT stage. Added nullable, backfilled,
 -- then made NOT NULL DEFAULT now(). The backfilled value is `updated_at` -- "the last time the row
@@ -191,10 +202,18 @@ ALTER TABLE leads ALTER COLUMN stage_at SET NOT NULL;
 -- on every re-add, so a writer-side rule would move the date on edits that changed no stage.
 -- The trigger fires on every UPDATE (not only `UPDATE OF stage`), so an UPDATE that touches
 -- stage_at alone cannot move it either: the date changes when the stage changes and at no other time.
+-- The same BEFORE UPDATE row runs before this row's CHECKs are evaluated, so clearing
+-- deferred_until here is what lets a lead leave `deferred` at all: every writer that moves the
+-- stage on (`lead.mjs stage`, the `add` re-add, the Django admin's full-row save) would
+-- otherwise hit leads_deferred_until_check with the old date still set.
 CREATE OR REPLACE FUNCTION leads_set_stage_at() RETURNS trigger AS $$
 BEGIN
   IF NEW.stage IS DISTINCT FROM OLD.stage THEN
     NEW.stage_at := now();
+    -- A due-back date never outlives its stage: any stage change off `deferred` clears it.
+    IF NEW.stage <> 'deferred' THEN
+      NEW.deferred_until := NULL;
+    END IF;
   ELSE
     NEW.stage_at := OLD.stage_at;
   END IF;

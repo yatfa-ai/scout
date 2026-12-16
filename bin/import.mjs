@@ -495,9 +495,10 @@ try {
   // leads: one per person (leads_person_uniq), so a lead already in the database is kept as is.
   for (const r of read('leads')) {
     await cli.query(
-      `insert into leads (id,person,stage,source_url,pain,next_step,created_at,updated_at,stage_at)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict do nothing`,
-      [r.id, r.person, r.stage, r.source_url ?? null, r.pain ?? null, r.next_step ?? null, r.created_at, r.updated_at ?? r.created_at,
+      `insert into leads (id,person,stage,source_url,pain,next_step,deferred_until,created_at,updated_at,stage_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) on conflict do nothing`,
+      [r.id, r.person, r.stage, r.source_url ?? null, r.pain ?? null, r.next_step ?? null, r.deferred_until ?? null,
+       r.created_at, r.updated_at ?? r.created_at,
        r.stage_at ?? r.updated_at ?? r.created_at]);
   }
   await cli.query(`select setval(pg_get_serial_sequence('leads','id'), max(id)) from leads having max(id) is not null`);
