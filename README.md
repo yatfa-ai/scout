@@ -659,7 +659,7 @@ Scout stays a queue and a record. Anything that connects to a platform lives in 
 outside this repository, maintained by whoever runs it and following the terms of the platforms it
 connects to. An add-on talks to Scout only through `soc` — it takes approved work with
 `soc approved`, records the outcome with `soc sent` or `soc failed`, and reports replies with
-`soc inbound`, never through the database — under the contract described in
+`soc inbound` (which names who replied by `--person <id>`, or by `--address <mailbox>` resolved through their contact points), never through the database — under the contract described in
 [`docs/add-ons.md`](docs/add-ons.md): the commands, what withholds work, and the exit codes.
 
 To write one, read [`docs/writing-an-add-on.md`](docs/writing-an-add-on.md): a short guide — where
