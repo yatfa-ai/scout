@@ -118,7 +118,7 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   add-on is handed nothing by `soc approved --addon <name>`; pausing does not recall anything
   already handed out, and reports from a paused add-on are still accepted. An add-on is not
   registered here, and its note is not edited here: both stay with `soc addon`.
-- **The admin over the eleven tables.** Six of its panes are on the queue's tab row: campaigns, the send
+- **The admin over the eleven models** — twelve tables in all; the `channels` table (the `network` vocabulary) has no Django model yet. Six of its panes are on the queue's tab row: campaigns, the send
   log (*Sent*), leads, market questions, the replies to us (`direction = in`) and people. Its
   changelists carry the content the Node screen puts in front of the operator, so each pane is
   readable without opening a detail page. The interactions changelist — the record of what
@@ -205,8 +205,10 @@ cd web-django && python manage.py migrate && python manage.py createsuperuser
 This is safe and was verified on a copy of the schema: all eleven Scout models are unmanaged,
 so `migrate` emits no DDL for them — it only adds Django's own `auth_*`, `django_*` tables, and
 `people`, `campaigns`, `drafts`, `interactions`, `questions`, `ledger`, `leads`, `addons`, `templates`, `contact_points` and `posts`
-come out byte-identical, constraints, indexes and rows included. The schema of those eleven still
-changes only through `schema.sql`.
+come out byte-identical, constraints, indexes and rows included. The schema still changes only
+through `schema.sql`, and it now covers twelve tables: the `channels` table — the `network`
+vocabulary of `people`, `drafts`, `interactions` and `templates` — has no Django model in this
+slice, so no admin pane reads it.
 
 Its tests:
 
@@ -232,7 +234,7 @@ runs. `npm test` is untouched: `node --test` discovers JS tests only.
 ## Backup and restore
 
 ```sh
-node bin/soc.mjs export         # addons, people, posts, contact_points, campaigns, templates, interactions, questions, drafts, ledger, leads -> data/*.jsonl
+node bin/soc.mjs export         # channels, addons, people, posts, contact_points, campaigns, templates, interactions, questions, drafts, ledger, leads -> data/*.jsonl
 node bin/import.mjs             # load them all back, campaigns before the templates and drafts naming them (safe to re-run)
 ```
 
@@ -240,6 +242,13 @@ Each interaction carries its own `campaign_id`: `soc sent` copies its draft's ca
 out row, and a reply (`soc inbound`) inherits its parent's campaign when it links one. A restore keeps which campaign every message
 belongs to; a dump written before that column existed restores it from the message's draft, or from
 the parent a reply answers, wherever that one names a campaign.
+
+The `network` vocabulary of `people`, `drafts`, `interactions` and `templates` is the `channels`
+table, and it rides the same backup: `soc export` writes `channels.jsonl` and the restore brings it
+back before the people that point at it, so a channel that exists only in the dump comes back with
+it. A channel is a row, not a schema edit — add one with
+`insert into channels (name, label) values ('mastodon', 'Mastodon')` — and Scout still sends
+nothing on any channel.
 
 `data/` is git-ignored: it contains real contacts and message text, so it does not belong in
 this repository. Keep backups somewhere private.

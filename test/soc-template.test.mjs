@@ -377,10 +377,17 @@ test('refused calls write nothing: bad status, bad placeholder, bad network', T,
 test('the database itself refuses a template outside the drafts vocabularies', T, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
   const cid = await campaignId('Alpha');
-  for (const [network, kind, status] of [['myspace', 'post', 'waiting'], ['x', 'story', 'waiting'], ['x', 'post', 'sent']]) {
+  // `network` takes its vocabulary from the `channels` table (a foreign key since the channels
+  // table landed), so a network the table does not hold is a foreign-key violation now; `kind`
+  // and `status` are still CHECKs and say so.
+  for (const [network, kind, status, why] of [
+    ['myspace', 'post', 'waiting', /violates foreign key constraint/],
+    ['x', 'story', 'waiting', /check constraint/],
+    ['x', 'post', 'sent', /check constraint/],
+  ]) {
     await assert.rejects(
       sql(`insert into templates (campaign_id, name, network, kind, body, status) values ($1, 'chk', $2, $3, 'b', $4)`, [cid, network, kind, status]),
-      /check constraint/);
+      why);
   }
 });
 

@@ -405,6 +405,55 @@ CREATE TABLE IF NOT EXISTS templates (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS templates_campaign_name_uniq ON templates(campaign_id, name);
 
+-- Channels: the vocabulary the `network` column of people, drafts, interactions and templates
+-- takes, one row per channel, named once. The `name` is the value those four columns store and the
+-- token an operator speaks (lowercase, the same shape `contact_points.channel` already takes); the
+-- `label` is its human-readable form, which a screen can show without re-deriving one from the
+-- name. Nothing sends anything on any channel: the table is vocabulary STORAGE, and no command
+-- creates or edits a channel in this slice -- its writers are the operator's SQL (a channel is a
+-- row, `insert into channels`, which is the whole point: the vocabulary stopped being a schema
+-- edit) and the backup restore, which carries channels.jsonl back. The four seed rows are the
+-- networks the CHECK used to hold, so a database migrated from any earlier schema reads exactly as
+-- it did. The seed
+-- re-runs on every migrate and is the definition of those four names: it is a no-op once they are
+-- there, and a seed channel removed outright (only possible while nothing references it) comes
+-- back on the next migrate.
+CREATE TABLE IF NOT EXISTS channels (
+  name       text PRIMARY KEY CHECK (name ~ '^[a-z][a-z0-9_-]*$'),
+  label      text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO channels (name, label) VALUES
+  ('linkedin', 'LinkedIn'),
+  ('x',        'X'),
+  ('reddit',   'Reddit'),
+  ('email',    'Email')
+ON CONFLICT (name) DO NOTHING;
+
+-- The four `network` CHECKs the CREATE TABLE statements above still write (people, drafts,
+-- interactions, templates) become foreign keys to channels(name). The swap is drop-then-add, twice
+-- guarded, because schema.sql is idempotent: the CHECK's auto name
+-- (`<table>_network_check`) is dropped wherever it exists and a constraint of the target name is
+-- dropped before it is re-added, so a database migrated from any earlier schema and a fresh one end
+-- with the same constraint set -- named `<table>_network_fkey`, like every other REFERENCES in
+-- this file. The seed rows above exist by the time these run, so every value the four columns can
+-- already hold (exactly the three the CHECK admitted) resolves against them. questions.network and
+-- ledger.network stay unconstrained: they are older free-text columns, and widening the enforced
+-- vocabulary stops here. The inline CHECKs stay in the CREATE TABLE text above -- this block is
+-- what retires them, on every database the file is applied to.
+ALTER TABLE people DROP CONSTRAINT IF EXISTS people_network_check;
+ALTER TABLE people DROP CONSTRAINT IF EXISTS people_network_fkey;
+ALTER TABLE people ADD CONSTRAINT people_network_fkey FOREIGN KEY (network) REFERENCES channels(name);
+ALTER TABLE drafts DROP CONSTRAINT IF EXISTS drafts_network_check;
+ALTER TABLE drafts DROP CONSTRAINT IF EXISTS drafts_network_fkey;
+ALTER TABLE drafts ADD CONSTRAINT drafts_network_fkey FOREIGN KEY (network) REFERENCES channels(name);
+ALTER TABLE interactions DROP CONSTRAINT IF EXISTS interactions_network_check;
+ALTER TABLE interactions DROP CONSTRAINT IF EXISTS interactions_network_fkey;
+ALTER TABLE interactions ADD CONSTRAINT interactions_network_fkey FOREIGN KEY (network) REFERENCES channels(name);
+ALTER TABLE templates DROP CONSTRAINT IF EXISTS templates_network_check;
+ALTER TABLE templates DROP CONSTRAINT IF EXISTS templates_network_fkey;
+ALTER TABLE templates ADD CONSTRAINT templates_network_fkey FOREIGN KEY (network) REFERENCES channels(name);
+
 -- Per-target values: a free-form string-valued object on each person (`first_name`, `topic`, ...),
 -- the place a template's `{{field}}` placeholder would one day take its value from. STORAGE ONLY.
 -- Nothing reads this column to render, approve or send anything: no template is filled in from it,
@@ -475,8 +524,10 @@ CREATE INDEX IF NOT EXISTS posts_person_published_idx ON posts(person, published
 -- wrote) filed it with `soc contact`, never because Scout looked anything up.
 --
 -- `channel` is a free lowercase token on purpose (`email`, `phone`, ...): it is independent of the
--- `network` CHECK sets on people/drafts/templates/interactions, so adding a channel needs no
--- schema change and widening people.network stays a separate decision. `address` is stored as
+-- `network` foreign keys on people/drafts/templates/interactions, whose vocabulary is the
+-- `channels` table, so adding a contact-point channel needs no schema change -- and reaching one
+-- (an FK from this column to channels(name), which today also holds values the table does not,
+-- e.g. `phone`) stays a separate decision. `address` is stored as
 -- given (trimmed by `soc contact`); the database only refuses a blank one.
 --
 -- ONE ADDRESS BELONGS TO ONE PERSON: contact_points_channel_address_uniq is unique on

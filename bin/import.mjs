@@ -1,4 +1,4 @@
-// Restore from JSONL backups (addons, people, posts, contact_points, campaigns, templates, drafts, interactions, questions, ledger, leads) written by `soc export`,
+// Restore from JSONL backups (channels, addons, people, posts, contact_points, campaigns, templates, drafts, interactions, questions, ledger, leads) written by `soc export`,
 // or load records an operator wrote themselves in the same shape (README: "Importing your own records"):
 // people, posts, campaigns, drafts, templates and interactions may all arrive without an id (an interaction
 // without one is past contact history: its id is derived, see lib/interaction-id.mjs).
@@ -50,6 +50,23 @@ try {
        values ($1,$2,$3,$4,$5,$6,$7,$8) on conflict (name) do nothing`,
       [r.name, r.enabled, r.note ?? null, r.disabled_reason ?? null, r.disabled_at ?? null, r.created_at,
        r.daily_cap ?? null, r.min_gap_min ?? null]);
+  }
+
+  // channels before people (and before drafts, interactions and templates): all four of those
+  // `network` columns carry a foreign key to channels(name), so a person naming a custom channel
+  // cannot come back until the channel does. Same terms as the addons leg: `soc export` is
+  // `select *`, so every column is in the dump and this leg is the half that has to exist --
+  // without it the dump's channels are simply never written: exit 0, the seeds the schema wrote
+  // still there, and every channel that existed only in the dump gone, which the people leg then
+  // rolls the whole import back over (measured: test/channels.test.mjs deletes a dump-only channel
+  // before the restore). `on conflict (name) do nothing`: the restore stays re-runnable, and the
+  // seed rows this schema wrote are kept -- a dump must not overwrite a label the operator has
+  // since corrected here.
+  for (const r of read('channels')) {
+    await cli.query(
+      `insert into channels (name,label,created_at)
+       values ($1,$2,$3) on conflict (name) do nothing`,
+      [r.name, r.label ?? null, r.created_at]);
   }
 
   // `attributes` rides in the explicit column list because `soc export` is `select *`: left out, a
