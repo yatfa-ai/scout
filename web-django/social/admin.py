@@ -971,10 +971,10 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         `FrozenPrimaryKeyAdmin.get_readonly_fields` is what takes the key out
         of the change form, so this extends its answer rather than replacing
         it. `history` is appended only when there is a row to describe: it
-        reads two querysets filtered on `obj`, and the add form has no person
+        reads three querysets filtered on `obj`, and the add form has no person
         yet — without the guard Django renders the field anyway, with an
         unsaved instance whose `pk` is None, and the add form grows a History
-        row of two empty tables over the key the operator is still typing. The
+        row of three empty tables over the key the operator is still typing. The
         add form's `readonly_fields` is pinned empty by
         `tests/test_admin_primary_key_frozen.py`, which is the regression that
         guard exists to prevent.
