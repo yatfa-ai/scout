@@ -5,7 +5,10 @@ Generated with `python manage.py inspectdb` against a database built from
 `db_column` on the foreign keys, choices and defaults mirroring the CHECK
 constraints and DEFAULTs in `schema.sql`, `on_delete` mirroring the foreign
 keys' delete behaviour there, English verbose names for the admin, and
-`__str__` for readable rows.
+`__str__` for readable rows. The four `network` fields are the exception to
+the choices clause: their CHECKs are retired (the constraint is the FK to
+`channels(name)`), so `network_choices` reads the seeded `channels` table
+instead.
 
 `Campaigns`, `Addons`, `Templates`, `ContactPoints` and `Posts` postdate that adoption and were written by hand to
 the same conventions; everything below applies to them too.
@@ -15,19 +18,86 @@ Every model is `managed = False`. Django owns no DDL here: `schema.sql` plus
 can never alter or drop anything in `social`.
 """
 
+import time
+
 from django.contrib.postgres.fields import ArrayField
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db import models
+from django.db import Error, connection, models
 from django.db.models.functions import Now
 
-# Mirrors of the CHECK constraints in schema.sql. Nothing in Django enforces
-# the database constraint; these exist so the admin offers exactly the values
-# the database accepts.
-NETWORK_CHOICES = [
+# The channels schema.sql seeds: the four networks every database of any schema
+# vintage carries (`schema.sql` INSERTs them ON CONFLICT DO NOTHING, and the
+# seed re-runs on every migrate). `network_choices` falls back to this list
+# when the table cannot be read.
+SEED_CHANNELS = [
     ('linkedin', 'LinkedIn'),
     ('x', 'X'),
     ('reddit', 'Reddit'),
+    ('email', 'Email'),
 ]
+
+# How long `network_choices` may answer from its last read of `channels`. Long
+# enough to cover a whole render burst (a changelist page renders its network
+# column once per row; the cache turns that into one query per burst), short
+# enough that a channel the operator inserts between two requests is on the
+# next one.
+CHANNELS_CACHE_TTL_SECONDS = 1.0
+
+# The `(read_at, choices)` answer of the last read. Races between threads only
+# ever re-read the table; a single tuple assignment is atomic under the GIL.
+_CHANNELS_CACHE = None
+
+
+def network_choices():
+    """The `network` vocabulary: (name, label) pairs read from the `channels` table.
+
+    A callable, not a list: Django evaluates callable `choices` every time
+    they are used — each form render and validation, `get_network_display`,
+    and the changelist filter all go through `network_choices` — so a channel
+    the operator adds while the server runs (`insert into channels`, the only
+    writer) is offered without a restart. The database constraint these
+    choices stand in for is the FK to `channels(name)`
+    (`<table>_network_fkey` in schema.sql; the CHECK over three literals it
+    replaced is retired there), and they exist so the admin offers exactly the
+    names that constraint accepts.
+
+    The answer is cached for `CHANNELS_CACHE_TTL_SECONDS`, and that bound is
+    load-bearing: Django evaluates the choices once per USE, and a changelist
+    renders its `network` column once per ROW (`display_for_field` →
+    `field.flatchoices`), so an uncached read would cost one query per row —
+    the exact per-row shape this admin refuses everywhere else
+    (`NoQueryPerRowTest`). Within the window a whole render burst — a
+    changelist, a queue page, a form round-trip — reads the table once, and a
+    channel added between requests is on the next one's list and forms.
+
+    Ordered by name, the vocabulary's own key: the four seed rows share one
+    `created_at` stamp, so name is the only order that is pinned for the seeds
+    and deterministic for the channels added later.
+
+    Read-time safety: the callable is evaluated in contexts that have no
+    database — `django.setup()` alone (tests/_probe.py), and every `manage.py`
+    command's system checks, which iterate the choices
+    (`Field._check_choices`) — and a raise there would fail `manage.py check`
+    and `runserver` outright, so a failed read degrades to `SEED_CHANNELS`
+    rather than raising. A read that SUCCEEDS is returned as it is, even when
+    it is empty: the FK refuses every name an empty table does not carry, and
+    offering the seeds there would lie about the vocabulary.
+    """
+    global _CHANNELS_CACHE
+    cached = _CHANNELS_CACHE
+    if cached is not None and time.monotonic() - cached[0] < CHANNELS_CACHE_TTL_SECONDS:
+        return cached[1]
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('select name, label from channels order by name')
+            choices = [(name, label) for name, label in cursor.fetchall()]
+    except Error:
+        # Cached like a real read: a database that is down must not be
+        # re-attempted once per rendered row, and one that comes back is seen
+        # within the same window a new channel is.
+        choices = SEED_CHANNELS
+    _CHANNELS_CACHE = (time.monotonic(), choices)
+    return choices
 
 DRAFT_KIND_CHOICES = [
     ('post', 'post'),
@@ -139,7 +209,7 @@ class People(models.Model):
 
     id = models.TextField(primary_key=True)
     name = models.TextField(verbose_name='name')
-    network = models.TextField(choices=NETWORK_CHOICES, verbose_name='network')
+    network = models.TextField(choices=network_choices, verbose_name='network')
     profile = models.TextField(blank=True, null=True, verbose_name='profile')
     headline = models.TextField(blank=True, null=True, verbose_name='headline')
     followers = models.TextField(blank=True, null=True, verbose_name='followers')
@@ -317,7 +387,7 @@ class Templates(models.Model):
         Campaigns, models.PROTECT, db_column='campaign_id', verbose_name='campaign'
     )
     name = models.TextField(verbose_name='name')
-    network = models.TextField(choices=NETWORK_CHOICES, verbose_name='network')
+    network = models.TextField(choices=network_choices, verbose_name='network')
     kind = models.TextField(choices=DRAFT_KIND_CHOICES, verbose_name='type')
     body = models.TextField(verbose_name='text')
     status = models.TextField(
@@ -531,7 +601,7 @@ class Posts(models.Model):
 
 class Drafts(models.Model):
     id = models.BigAutoField(primary_key=True)
-    network = models.TextField(choices=NETWORK_CHOICES, verbose_name='network')
+    network = models.TextField(choices=network_choices, verbose_name='network')
     kind = models.TextField(choices=DRAFT_KIND_CHOICES, verbose_name='type')
     status = models.TextField(
         choices=DRAFT_STATUS_CHOICES, default='waiting', verbose_name='status'
@@ -624,7 +694,7 @@ class Interactions(models.Model):
     id = models.TextField(primary_key=True)
     # Kept as text: timestamps here are sometimes approximate (a leading "~").
     ts = models.TextField(verbose_name='when')
-    network = models.TextField(choices=NETWORK_CHOICES, verbose_name='network')
+    network = models.TextField(choices=network_choices, verbose_name='network')
     direction = models.TextField(
         choices=INTERACTION_DIRECTION_CHOICES, verbose_name='direction'
     )

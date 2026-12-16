@@ -279,6 +279,19 @@ def _schema_check_values(column):
     return re.findall(r"'([^']*)'", found.group(1))
 
 
+def _schema_channel_seed_names():
+    """The channels schema.sql seeds `channels` with, in the file's INSERT order.
+
+    The templates `network` CHECK is retired (`templates_network_fkey` targets
+    `channels(name)`; the inline CHECK text stays only as the CREATE TABLE's
+    own record), so the vocabulary the admin must offer is the channels
+    table's, whose floor is that seed.
+    """
+    schema = _db.SCHEMA_SQL.read_text(encoding='utf-8')
+    block = schema.split('INSERT INTO channels (name, label) VALUES')[1].split(';')[0]
+    return re.findall(r"'([^']*)'", block)[::2]
+
+
 def _template(name):
     rows = database.sql('select * from templates where name = %s', (name,))
     assert len(rows) == 1, f'template {name!r} must exist'
@@ -298,6 +311,17 @@ class TemplatesAdminIsRegisteredTest(unittest.TestCase):
     def test_the_model_offers_exactly_the_values_schema_sql_accepts(self):
         for column in ('network', 'kind', 'status'):
             with self.subTest(column=column):
+                if column == 'network':
+                    # The CHECK over three literals is retired: the constraint is
+                    # the FK to channels(name), so the admin must offer the
+                    # channels vocabulary — its floor, the file's own seed — and
+                    # a read against no database answers exactly that seed.
+                    self.assertEqual(
+                        self.admin['choices'][column],
+                        _schema_channel_seed_names(),
+                        'templates.network: the admin must offer the channels vocabulary',
+                    )
+                    continue
                 self.assertEqual(
                     self.admin['choices'][column],
                     _schema_check_values(column),

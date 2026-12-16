@@ -91,7 +91,9 @@ CAMPAIGNS = {
 }
 
 # The two labels every card already carried, in the order `queue.html` renders
-# them: `LinkedIn` from NETWORK_CHOICES, `comment` from DRAFT_KIND_CHOICES.
+# them: `LinkedIn` from the `channels` seed row (the card shows
+# `get_network_display`, which reads the table), `comment` from
+# DRAFT_KIND_CHOICES.
 # Written out so the campaign tag is pinned in POSITION as well as in content —
 # an extractor that found the tags of the wrong card would have to match these
 # too.
