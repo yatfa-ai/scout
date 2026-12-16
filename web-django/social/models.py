@@ -157,6 +157,9 @@ LEAD_STAGE_CHOICES = [
     ('talking', 'talking'),
     ('client', 'client'),
     ('dead', 'did not work out'),
+    # schema.sql `leads_stage_check` widens with the stage; `deferred_until` itself is mapped
+    # by a later slice, so the form moves the stage and the trigger owns the date.
+    ('deferred', 'deferred'),
 ]
 
 # Mirrors of the ten `DEFAULT now()` columns in schema.sql: `people

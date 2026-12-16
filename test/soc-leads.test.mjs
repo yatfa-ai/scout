@@ -149,7 +149,7 @@ test('leads: the stages the command accepts equal leads_stage_check in the datab
   if (!dbUrl) return t.skip(dbNeeded);
   const def = (await sql(`select pg_get_constraintdef(oid) as d from pg_constraint where conname = 'leads_stage_check'`))[0].d;
   const inDb = [...def.matchAll(/'([a-z]+)'/g)].map(m => m[1]).sort();
-  assert.equal(inDb.length, 7);
+  assert.equal(inDb.length, 8);
   // every database stage is accepted by the command...
   await reset();
   for (const s of inDb) {

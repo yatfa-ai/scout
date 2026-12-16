@@ -170,6 +170,22 @@ class LeadStageAtThroughTheAdminTest(unittest.TestCase):
         self.assertGreater(after['stage_at'], before['stage_at'], 'a stage change moves stage_at')
         self.assertGreater(after['stage_at'].year, 2024)
 
+    def test_the_admin_form_accepts_the_deferred_stage_and_moving_a_deferred_lead_on_clears_its_date(self):
+        # `deferred_until` is not mapped by the admin yet (a later slice), so the form can only
+        # move the stage; the trigger owns the date. Plant a deferred lead WITH a date, then
+        # save it onward through the admin: without the trigger's clearing that save is a CHECK
+        # violation, and without 'deferred' in LEAD_STAGE_CHOICES the first save is "Select a
+        # valid choice".
+        self.save(stage='deferred')
+        self.assertEqual(_lead()['stage'], 'deferred', 'the admin form must accept the deferred stage')
+        database.sql("update leads set deferred_until = '2027-03-01' where id = %s", (lead_id,))
+        self.save(stage='talking')
+        self.assertEqual(_lead()['stage'], 'talking')
+        self.assertIsNone(
+            database.sql('select deferred_until from leads where id = %s', (lead_id,))[0]['deferred_until'],
+            'moving the lead on through the admin must clear the due-back date',
+        )
+
     def test_an_invited_row_renders_as_itself(self):
         _plant_stage_at('invited', LONG_AGO)
         result = run_probe(

@@ -201,6 +201,16 @@ test('export -> clean database -> import returns drafts, the interactions.draft_
   const lead = await runCli(path.join(repoRoot, 'bin', 'lead.mjs'),
     ['add', '--person', 'p-test', '--stage', 'commented', '--pain', 'pain', '--next', 'wait']);
   assert.equal(lead.code, 0, `lead add failed:\n${lead.output}`);
+  // A deferred lead with a due-back date: the default would be NULL, so a restore that drops
+  // the column from its INSERT (the recurring defect this file exists for) leaves it NULL and
+  // only an explicit date can catch that. `soc export` does `select *`, so the date reaches
+  // leads.jsonl whatever the restore leg does.
+  await sql(`insert into people (id, name, network, first_seen) values ('p-defer', 'Deferrer', 'linkedin', '2026-12-01') on conflict do nothing`);
+  const parked = await runCli(path.join(repoRoot, 'bin', 'lead.mjs'), ['add', '--person', 'p-defer']);
+  assert.equal(parked.code, 0, `lead add for p-defer failed:\n${parked.output}`);
+  const staged = await runCli(path.join(repoRoot, 'bin', 'lead.mjs'),
+    ['stage', JSON.parse(parked.output).id, '--stage', 'deferred', '--until', '2027-03-01']);
+  assert.equal(staged.code, 0, `lead stage --until failed:\n${staged.output}`);
   // stage_at is database-set, so a date that differs from created_at/updated_at (and from "now") can only be
   // planted with the trigger off; without it the round trip could pass on a restore that merely re-defaulted it.
   await sql('alter table leads disable trigger leads_stage_at');
@@ -210,10 +220,13 @@ test('export -> clean database -> import returns drafts, the interactions.draft_
   const snap = async () => ({
     drafts: await sql('select id, status, body, sent_url from drafts order by id'),
     links: await sql('select id, draft_id from interactions where draft_id is not null order by id'),
-    leads: await sql('select id, person, stage, stage_at, pain, next_step from leads order by id'),
+    leads: await sql('select id, person, stage, stage_at, deferred_until::text as deferred_until, pain, next_step from leads order by id'),
   });
   const before = await snap();
-  assert.ok(before.drafts.length > 0 && before.links.length > 0 && before.leads.length === 1, 'the seed created no rows');
+  assert.ok(before.drafts.length > 0 && before.links.length > 0 && before.leads.length === 2, 'the seed created no rows');
+  assert.deepEqual(before.leads.map(r => [r.person, r.stage, r.deferred_until]),
+    [['p-test', 'commented', null], ['p-defer', 'deferred', '2027-03-01']],
+    'the seed holds one ordinary lead and one deferred lead with its due-back date');
 
   const exported = await runCli(socPath, ['export', '--dir', seedDir]);
   assert.equal(exported.code, 0, `soc export failed:\n${exported.output}`);
@@ -225,10 +238,30 @@ test('export -> clean database -> import returns drafts, the interactions.draft_
   assert.deepEqual(await snap(), before, 'drafts, links or leads were not restored the way they were exported');
   assert.equal((await sql('select stage_at from leads'))[0].stage_at.toISOString(), '2025-02-03T04:05:06.000Z',
     'leads.stage_at must come back as exported, not re-defaulted to the restore time');
+  assert.equal((await sql(`select deferred_until::text from leads where person = 'p-defer'`))[0].deferred_until, '2027-03-01',
+    'leads.deferred_until must come back as exported, not re-defaulted to NULL');
 
   // sequences are moved: a new draft and a new lead do not hit the PK
   const next = await runCli(socPath, ['add', '--network', 'linkedin', '--kind', 'comment', '--url', 'https://example.com/p2', '--note', 'n', '--body', 'b']);
   assert.equal(next.code, 0, `soc add after restore failed:\n${next.output}`);
+});
+
+test('soc migrate run twice keeps exactly one deferred_until column and one leads_deferred_until_check, and the stage CHECK names deferred', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  for (let run = 1; run <= 2; run++) { // twice: the migration is idempotent
+    const m = await runCli(socPath, ['migrate']);
+    assert.equal(m.code, 0, `soc migrate (run ${run}) failed:\n${m.output}`);
+  }
+  const cols = await sql(`select data_type, is_nullable, column_default from information_schema.columns
+                           where table_name = 'leads' and column_name = 'deferred_until'`);
+  assert.deepEqual(cols, [{ data_type: 'date', is_nullable: 'YES', column_default: null }],
+    'deferred_until must exist exactly once: a nullable date column with no default');
+  const checks = await sql(`select pg_get_constraintdef(oid) as def from pg_constraint where conname = 'leads_deferred_until_check'`);
+  assert.equal(checks.length, 1, 'exactly one leads_deferred_until_check must exist');
+  assert.match(checks[0].def, /deferred_until IS NULL.*OR/i,
+    `the CHECK must tie the date to the deferred stage, got: ${checks[0].def}`);
+  const stageDef = (await sql(`select pg_get_constraintdef(oid) as def from pg_constraint where conname = 'leads_stage_check'`))[0].def;
+  assert.match(stageDef, /deferred/, `the live stage CHECK must name the deferred stage, got: ${stageDef}`);
 });
 
 test('soc export writes a SQL date as a day (YYYY-MM-DD), not as a point in time: the date does not shift between time zones', { timeout: 60_000 }, async t => {
