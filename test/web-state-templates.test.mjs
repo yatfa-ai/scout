@@ -38,14 +38,23 @@ function lift(S, src = indexHtml) {
   const parts = [
     grab(/^const esc = [^\n]*$/m, 'const esc'),
     grab(/^const when = [^\n]*$/m, 'const when'),
-    grab(/^const NET = [^\n]*$/m, 'const NET'),
+    grab(/^const netLabel = [^\n]*$/m, 'const netLabel'),
     grab(/^const KIND = [^\n]*$/m, 'const KIND'),
     grab(/^function templates\(\) \{[\s\S]*?^\}$/m, 'function templates()'),
   ];
   return new Function('S', `${parts.join('\n')}\nreturn templates;`)(S);
 }
 
-const render = (rows, src) => lift({ templates: rows }, src)();
+// The served vocabulary (the `channels` leg of GET /api/state, the four seed rows) rides every
+// S the render reads — a caller building an S without it exercises the raw-name fallback.
+const CHANNELS = [
+  { name: 'email', label: 'Email' },
+  { name: 'linkedin', label: 'LinkedIn' },
+  { name: 'reddit', label: 'Reddit' },
+  { name: 'x', label: 'X' },
+];
+
+const render = (rows, src) => lift({ templates: rows, channels: CHANNELS }, src)();
 // The card for template `id`, cut at the next card (or the end).
 const card = (html, id) => {
   const i = html.indexOf(`id="tpl${id}"`);
@@ -92,6 +101,33 @@ test('the connect and dm kinds render their display words, not undefined', () =>
   const html = render(rows);
   assert.match(card(html, 1), /connection request/);
   assert.match(card(html, 2), /direct message/);
+  assert.doesNotMatch(html, /undefined/);
+});
+
+// --- the network tag, worded from the served vocabulary -----------------------
+
+// The tag used to read the three-literal `const NET`, so an `email` or operator-added channel
+// rendered "undefined" (scout-358). Now the words come from `S.channels` — the channels leg of
+// GET /api/state — and the raw stored name is the fallback, never "undefined".
+test('an email template\'s network tag reads Email from the served vocabulary, and never undefined', () => {
+  const html = render([{ ...rows[0], network: 'email' }]);
+  assert.match(html, /<span class="tag">Email<\/span>/,
+    'the tag reads the label the served channel row carries');
+  assert.doesNotMatch(html, /undefined/,
+    'no literal const NET ever worded this channel, so no tag can fall back to undefined');
+});
+
+test('a channel the served vocabulary does not know renders its raw name', () => {
+  const html = render([{ ...rows[0], network: 'mastodon' }]);
+  assert.match(html, /<span class="tag">mastodon<\/span>/,
+    'the raw stored name is the fallback — a page loaded before the channel was added shows it');
+  assert.doesNotMatch(html, /undefined/);
+});
+
+test('a render with no served vocabulary at all still works, and the raw name is what shows', () => {
+  const html = lift({ templates: rows }, indexHtml)();
+  assert.match(card(html, 1), /<span class="tag">linkedin<\/span>/,
+    'S.channels absent (the old three-literal world) renders the raw name');
   assert.doesNotMatch(html, /undefined/);
 });
 

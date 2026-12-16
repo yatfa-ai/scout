@@ -272,18 +272,27 @@ test('the inbound leg serves what each reply answers as the parent\'s own label,
 
 // --- the client helpers, DB-free --------------------------------------------
 
-// esc, NET, inReplyLine and inbound lifted out of web/index.html with the suite's new Function
-// loader. The returned `set` installs the S the helpers and inbound() read.
+// esc, netLabel, inReplyLine and inbound lifted out of web/index.html with the suite's new Function
+// loader. The returned `set` installs the S the helpers and inbound() read — the served
+// vocabulary rides every S (the `channels` leg of GET /api/state, the four seed rows), and a
+// caller passes `extra` to over-ride or drop it.
+const CHANNELS = [
+  { name: 'email', label: 'Email' },
+  { name: 'linkedin', label: 'LinkedIn' },
+  { name: 'reddit', label: 'Reddit' },
+  { name: 'x', label: 'X' },
+];
+
 function loadInbound() {
   const pieces = [
     indexHtml.match(/^const esc = .*$/m)?.[0],
-    indexHtml.match(/^const NET = .*$/m)?.[0],
+    indexHtml.match(/^const netLabel = .*$/m)?.[0],
     indexHtml.match(/^function inReplyLine\(i\) \{[\s\S]*?^\}$/m)?.[0],
     indexHtml.match(/^function inbound\(\) \{[\s\S]*?^\}$/m)?.[0],
   ];
   assert.ok(pieces.every(Boolean),
-    'web/index.html must define esc, NET, inReplyLine and inbound');
-  return new Function(`${pieces.join('\n')}\nlet S = null;\nreturn { set: rows => { S = { inbound: rows }; }, inReplyLine, inbound };`)();
+    'web/index.html must define esc, netLabel, inReplyLine and inbound');
+  return new Function('CHANNELS', `${pieces.join('\n')}\nlet S = null;\nreturn { set: (rows, extra = {}) => { S = { channels: CHANNELS, ...extra, inbound: rows }; }, inReplyLine, inbound };`)(CHANNELS);
 }
 
 test('inReplyLine() words the served label with the In reply to prefix and shows nothing for a null',
@@ -355,4 +364,37 @@ test('inbound() escapes the label on the way out', () => {
   const html = inbound();
   assert.match(html, /<div class="contact">In reply to: &lt;b&gt;A&lt;\/b&gt; &amp; co<\/div>/);
   assert.doesNotMatch(html, /<b>/);
+});
+
+// --- the network tag, worded from the served vocabulary -----------------------
+
+// The tag used to read the three-literal `const NET`, so an `email` or operator-added channel
+// rendered "undefined" (scout-358). Now the words come from `S.channels` — the channels leg of
+// GET /api/state — and the raw stored name is the fallback, never "undefined".
+test('inbound() words an email reply\'s network tag Email from the served vocabulary, and never undefined', () => {
+  const { set, inbound } = loadInbound();
+  set([{ ...threadedRow, network: 'email' }]);
+  const html = inbound();
+  assert.match(html, /<span class="tag">Email<\/span>/,
+    'the tag reads the label the served channel row carries');
+  assert.doesNotMatch(html, /undefined/,
+    'no literal const NET ever worded this channel, so no tag can fall back to undefined');
+});
+
+test('inbound() renders a channel the served vocabulary does not know as its raw name', () => {
+  const { set, inbound } = loadInbound();
+  set([{ ...threadedRow, network: 'mastodon' }]);
+  const html = inbound();
+  assert.match(html, /<span class="tag">mastodon<\/span>/,
+    'the raw stored name is the fallback — a page loaded before the channel was added shows it');
+  assert.doesNotMatch(html, /undefined/);
+});
+
+test('inbound() renders with no served vocabulary at all: the raw name, and no crash', () => {
+  const { set, inbound } = loadInbound();
+  set([threadedRow], { channels: undefined });
+  const html = inbound();
+  assert.match(html, /<span class="tag">linkedin<\/span>/,
+    'S.channels absent (this suite\'s own old shape) renders the raw name');
+  assert.doesNotMatch(html, /undefined/);
 });

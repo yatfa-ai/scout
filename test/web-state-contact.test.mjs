@@ -397,14 +397,22 @@ test('an approved draft carries the same person fields — the leg is the whole 
 
 // --- the client helpers, DB-free --------------------------------------------
 
-// esc, when, NET, KIND, stamp, heldNotice, earlierLine, alsoOpen, needsYou and waiting lifted out of
+// esc, when, netLabel, KIND, stamp, heldNotice, earlierLine, alsoOpen, needsYou and waiting lifted out of
 // web/index.html with the suite's new Function loader. The returned `set` installs the S the
-// helpers and waiting() read.
+// helpers and waiting() read — the served vocabulary rides every S (the `channels` leg of
+// GET /api/state, the four seed rows), and a caller passes `extra` to over-ride or drop it.
+const CHANNELS = [
+  { name: 'email', label: 'Email' },
+  { name: 'linkedin', label: 'LinkedIn' },
+  { name: 'reddit', label: 'Reddit' },
+  { name: 'x', label: 'X' },
+];
+
 function loadContact() {
   const pieces = [
     indexHtml.match(/^const esc = .*$/m)?.[0],
     indexHtml.match(/^const when = .*$/m)?.[0],
-    indexHtml.match(/^const NET = .*$/m)?.[0],
+    indexHtml.match(/^const netLabel = .*$/m)?.[0],
     indexHtml.match(/^const KIND = .*$/m)?.[0],
     indexHtml.match(/^function stamp\(d\) \{[\s\S]*?^\}$/m)?.[0],
     indexHtml.match(/^function heldNotice\(d\) \{[\s\S]*?^\}$/m)?.[0],
@@ -414,8 +422,8 @@ function loadContact() {
     indexHtml.match(/^function waiting\(\) \{[\s\S]*?^\}$/m)?.[0],
   ];
   assert.ok(pieces.every(Boolean),
-    'web/index.html must define esc, when, NET, KIND, stamp, heldNotice, earlierLine, alsoOpen, needsYou and waiting');
-  return new Function(`${pieces.join('\n')}\nlet S = null, onlyMine = false;\nreturn { set: rows => { S = { waiting: rows }; }, earlierLine, alsoOpen, waiting };`)();
+    'web/index.html must define esc, when, netLabel, KIND, stamp, heldNotice, earlierLine, alsoOpen, needsYou and waiting');
+  return new Function('CHANNELS', `${pieces.join('\n')}\nlet S = null, onlyMine = false;\nreturn { set: (rows, extra = {}) => { S = { channels: CHANNELS, ...extra, waiting: rows }; }, earlierLine, alsoOpen, waiting };`)(CHANNELS);
 }
 
 test('earlierLine() words the served half exactly as queue.html does and shows nothing for a null',
@@ -571,4 +579,62 @@ test('waiting() renders no contact line and no recipient for a draft naming nobo
   assert.doesNotMatch(html, /<b>A<\/b>/);
   assert.match(html, /also open: 1 draft in &lt;b&gt;G&lt;\/b&gt; &amp; co/,
     'campaign names in the also-open half are escaped');
+});
+
+// --- the network tag, worded from the served vocabulary -----------------------
+
+// The tag used to read the three-literal `const NET`, so an `email` or operator-added channel
+// rendered "undefined" (scout-358). Now the words come from `S.channels` — the channels leg of
+// GET /api/state — and the raw stored name is the fallback, never "undefined".
+test('waiting() words an email draft\'s network tag Email from the served vocabulary, and never undefined', () => {
+  const { set, waiting } = loadContact();
+  set([{
+    id: 1, status: 'waiting', network: 'email', kind: 'dm', target_person: 'li:ann',
+    person_name: 'Ann', person_network: 'email', campaign_name: null,
+    target_note: '', body: 'the text', earlier: null,
+  }]);
+  const html = waiting();
+  assert.match(html, /<span class="tag">Email<\/span>/,
+    'the tag reads the label the served channel row carries');
+  assert.doesNotMatch(html, /undefined/,
+    'no literal const NET ever worded this channel, so no tag can fall back to undefined');
+  assert.match(html, /<span class="recipient">for Ann \(email\)<\/span>/,
+    'the recipient still spells the stored name raw — the People-tab wording, deliberately unchanged');
+});
+
+test('waiting() renders a channel the served vocabulary does not know as its raw name', () => {
+  const { set, waiting } = loadContact();
+  set([{
+    id: 1, status: 'waiting', network: 'mastodon', kind: 'dm', target_person: 'li:ann',
+    person_name: 'Ann', person_network: 'mastodon', campaign_name: null,
+    target_note: '', body: 'the text', earlier: null,
+  }]);
+  const html = waiting();
+  assert.match(html, /<span class="tag">mastodon<\/span>/,
+    'the raw stored name is the fallback — a page loaded before the channel was added shows it');
+  assert.doesNotMatch(html, /undefined/);
+});
+
+test('waiting() renders with no served vocabulary at all: the raw name, and no crash', () => {
+  const { set, waiting } = loadContact();
+  set([{ id: 1, status: 'waiting', network: 'email', kind: 'dm', target_person: null,
+    person_name: null, person_network: null, campaign_name: null,
+    target_note: '', body: 'the text', earlier: null }], { channels: undefined });
+  const html = waiting();
+  assert.match(html, /<span class="tag">email<\/span>/,
+    'S.channels absent (this suite\'s own old shape) renders the raw name');
+  assert.doesNotMatch(html, /undefined/);
+});
+
+test('waiting() escapes the served label on the tag', () => {
+  const { set, waiting } = loadContact();
+  set([{ id: 1, status: 'waiting', network: 'email', kind: 'dm', target_person: null,
+    person_name: null, person_network: null, campaign_name: null,
+    target_note: '', body: 'the text', earlier: null }], {
+    channels: [{ name: 'email', label: '<b>E</b> & co' }],
+  });
+  const html = waiting();
+  assert.match(html, /<span class="tag">&lt;b&gt;E&lt;\/b&gt; &amp; co<\/span>/,
+    'the label is served text now, so it is escaped exactly once like every served string');
+  assert.doesNotMatch(html, /<b>E<\/b>/);
 });

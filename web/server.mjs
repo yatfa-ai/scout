@@ -247,6 +247,17 @@ const routes = {
                                                where o2.person = p.id and o2.direction = 'out' and o2.campaign_id = c.id)) pp on true
                          group by c.id
                          order by c.created_at desc`),
+    // THE NETWORK VOCABULARY, read-only: the channels table itself (schema.sql), one row per
+    // channel with the label its row carries, `order by name` — the words the waiting, leads,
+    // inbound and templates panes word their network tags with. It replaces the screen's
+    // three-literal `const NET`, so an operator-added channel (its writers are the operator's
+    // SQL and the backup restore — no command, and deliberately no route here: the seven-endpoint
+    // parity surface, knowledge scout-2, is unchanged) is worded with its own label instead of
+    // rendering "undefined". A name the served vocabulary does not know renders raw in the
+    // browser (web/index.html `netLabel`) — what a page loaded before the channel was added
+    // shows until its next reload. Names are CHECK-constrained lowercase tokens, so the served
+    // order is the same under any collation.
+    channels: await q(`select name, label from channels order by name`),
   }),
 
   // Approve applies strictly to one draft; no other row is touched.
