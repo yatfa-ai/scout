@@ -157,8 +157,9 @@ LEAD_STAGE_CHOICES = [
     ('talking', 'talking'),
     ('client', 'client'),
     ('dead', 'did not work out'),
-    # schema.sql `leads_stage_check` widens with the stage; `deferred_until` itself is mapped
-    # by a later slice, so the form moves the stage and the trigger owns the date.
+    # schema.sql `leads_stage_check` widens with the stage; `deferred_until` is mapped
+    # read-only on `Leads` (it is shown, never edited), so the form moves the stage and the
+    # trigger owns the date.
     ('deferred', 'deferred'),
 ]
 
@@ -850,6 +851,14 @@ class Leads(models.Model):
     # changes, and keeps the old value otherwise), so the admin's full-row UPDATE cannot move it.
     stage_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='in stage since')
     created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
+    # Mapped READ-ONLY, on purpose: its writers are `lead.mjs stage --until` and the
+    # `leads_stage_at` trigger (which nulls it when the stage moves off 'deferred'), and an
+    # editable widget could submit a date beside another stage and hit
+    # `leads_deferred_until_check`. The admin's full-row UPDATE writes the loaded value back;
+    # when the same save moves the stage on, the trigger still ends with the date NULL.
+    deferred_until = models.DateField(
+        blank=True, null=True, editable=False, verbose_name='due back'
+    )
     updated_at = models.DateTimeField(auto_now=True, verbose_name='updated')
 
     class Meta:

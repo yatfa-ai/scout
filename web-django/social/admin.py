@@ -63,6 +63,7 @@ from django.core.exceptions import ValidationError
 from django.db import connection
 from django.db.models import (
     Count,
+    DateField,
     DateTimeField,
     DurationField,
     Exists,
@@ -77,7 +78,7 @@ from django.db.models import (
     TextField,
     Value,
 )
-from django.db.models.functions import Coalesce, Now
+from django.db.models.functions import Cast, Coalesce, Now
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html, format_html_join
@@ -756,6 +757,49 @@ class FollowUpDueFilter(admin.SimpleListFilter):
             queryset = queryset.filter(
                 last_sent_at__lte=Now() - timedelta(days=self.DAYS[value])
             )
+        return queryset
+
+
+class DueBackFilter(admin.SimpleListFilter):
+    """Deferred leads by when they are due back: the Leads pane's answer to `soc due-back`.
+
+    Buckets, all against the DATABASE's current day (the `due_back_in` annotation
+    `LeadsAdmin.get_queryset` computes):
+
+      * `due`   — `deferred_until <= today`: due today or overdue, `soc due-back`'s default
+        window;
+      * `soon`  — 1 to 30 days ahead;
+      * `later` — more than 30 days ahead;
+      * `nodate` — stage `deferred` with no date, the population `soc due-back` does not list.
+
+    Only a deferred lead with a date can match the first three (the CHECK keeps the date off
+    every other stage). An unknown value narrows nothing; the parameter is claimed whatever
+    its value, like `FollowUpDueFilter`, so a stale bookmark renders the list, not a redirect.
+    """
+
+    title = 'due back'
+    parameter_name = 'due_back'
+
+    def lookups(self, request, model_admin):
+        return (
+            ('due', 'due today or overdue'),
+            ('soon', 'due in the next 30 days'),
+            ('later', 'later'),
+            ('nodate', 'deferred, no date'),
+        )
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value == 'due':
+            return queryset.filter(due_back_in__lte=timedelta(0))
+        if value == 'soon':
+            return queryset.filter(
+                due_back_in__gt=timedelta(0), due_back_in__lte=timedelta(days=30)
+            )
+        if value == 'later':
+            return queryset.filter(due_back_in__gt=timedelta(days=30))
+        if value == 'nodate':
+            return queryset.filter(stage='deferred', deferred_until__isnull=True)
         return queryset
 
 
@@ -2356,17 +2400,19 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'person_profile_link',
         'stage',
         'in_stage',
+        'due_back',
         'person_headline',
         'pain_preview',
         'next_step',
         'created_at',
         'updated_at',
     )
-    list_filter = ('stage',)
+    list_filter = ('stage', DueBackFilter)
     search_fields = ('pain', 'next_step', 'source_url')
-    # `stage_at` is `editable=False` (the `leads_stage_at` trigger owns it), so it is in no
-    # default fieldset; naming it here is what puts the date on the change page, read-only.
-    readonly_fields = ('stage_at',)
+    # `stage_at` and `deferred_until` are `editable=False` (the `leads_stage_at` trigger owns
+    # the first, `lead.mjs stage --until` and that trigger own the second), so they are in no
+    # default fieldset; naming them here is what puts the dates on the change page, read-only.
+    readonly_fields = ('stage_at', 'deferred_until')
     # The headline comes off the related `people` row, so load it with the
     # lead instead of once per row.
     list_select_related = ('person',)
@@ -2376,13 +2422,17 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     ordering = ('-updated_at',)
 
     def get_queryset(self, request):
-        """Annotate how long each lead has been at its stage, on the DATABASE clock.
+        """Annotate how long each lead has been at its stage, and how far off it is due back.
 
         `time_in_stage` is `Now() - stage_at` computed in the same statement, the figure
         `soc leads` and the `soc dossier` lead key derive as
         `floor(extract(epoch from now() - stage_at) / 86400)`. It is never `timezone.now()`:
         the stamp is set by the database's `now()`, so the age is read against that clock too.
         An annotation, not a per-row lookup, so the changelist costs no extra query.
+
+        `due_back_in` is `deferred_until - CAST(now() AS date)`, the same arithmetic as
+        `soc due-back`'s `days_until_due`, on the database clock and calendar day (the
+        connection runs in UTC), NULL when the lead has no date. Positive is in the future.
         """
         return (
             super()
@@ -2390,9 +2440,31 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
             .annotate(
                 time_in_stage=ExpressionWrapper(
                     Now() - F('stage_at'), output_field=DurationField()
-                )
+                ),
+                due_back_in=ExpressionWrapper(
+                    F('deferred_until') - Cast(Now(), DateField()),
+                    output_field=DurationField(),
+                ),
             )
         )
+
+    @admin.display(description='due back', ordering='deferred_until')
+    def due_back(self, obj):
+        """'<date>, in N d' / '<date>, N d overdue' / '<date>, today'; empty with no date.
+
+        Whole days between the stored calendar day and the DATABASE's current day (the
+        `due_back_in` annotation), never Python's clock.
+        """
+        if obj.deferred_until is None or obj.due_back_in is None:
+            return self.get_empty_value_display()
+        days = obj.due_back_in.days
+        if days > 0:
+            relative = f'in {days} d'
+        elif days < 0:
+            relative = f'{-days} d overdue'
+        else:
+            relative = 'today'
+        return f'{obj.deferred_until.isoformat()}, {relative}'
 
     @admin.display(description='in stage', ordering='stage_at')
     def in_stage(self, obj):

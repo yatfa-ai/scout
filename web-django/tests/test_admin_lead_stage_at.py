@@ -171,8 +171,8 @@ class LeadStageAtThroughTheAdminTest(unittest.TestCase):
         self.assertGreater(after['stage_at'].year, 2024)
 
     def test_the_admin_form_accepts_the_deferred_stage_and_moving_a_deferred_lead_on_clears_its_date(self):
-        # `deferred_until` is not mapped by the admin yet (a later slice), so the form can only
-        # move the stage; the trigger owns the date. Plant a deferred lead WITH a date, then
+        # `deferred_until` is mapped read-only, so the form can only move the stage and writes
+        # the loaded date back; the trigger owns the date. Plant a deferred lead WITH a date, then
         # save it onward through the admin: without the trigger's clearing that save is a CHECK
         # violation, and without 'deferred' in LEAD_STAGE_CHOICES the first save is "Select a
         # valid choice".

@@ -496,8 +496,9 @@ class AdminKeyDeclarationTest(unittest.TestCase):
                 self.assertEqual(declared['pk_type'], 'BigAutoField')
                 self.assertEqual(
                     declared['readonly_on_change'],
-                    # `leads.stage_at` is the one readonly field a generated-key admin names.
-                    ['stage_at'] if model == 'Leads' else [],
+                    # `leads.stage_at` and `leads.deferred_until` are the only readonly fields
+                    # a generated-key admin names.
+                    ['stage_at', 'deferred_until'] if model == 'Leads' else [],
                     f'{model}: nothing to freeze — the key reaches no form',
                 )
                 self.assertNotIn(declared['pk'], declared['change_fieldset_fields'])
