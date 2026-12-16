@@ -540,9 +540,9 @@ CREATE INDEX IF NOT EXISTS posts_person_published_idx ON posts(person, published
 -- Contact points: where a person can be reached, one row per (channel, address). STORAGE ONLY.
 -- Nothing reads this table to render, approve or send anything, it holds no credentials, and
 -- address collection stays outside Scout: a row exists because an operator (or an importer they
--- wrote) filed it with `soc contact`, or because `soc migrate` filed one per person on their own
--- network from what the person row already holds (the backfill below), never because Scout looked
--- anything up.
+-- wrote) filed it with `soc contact`, or because `soc migrate` backfills one per person already
+-- stored and `soc person` files one for each person it adds, on the person's own network from what
+-- the person row already holds (the backfill below), never because Scout looked anything up.
 --
 -- `channel` is a free lowercase token on purpose (`email`, `phone`, ...): it takes the shape the
 -- `channels` names take without being tied to them, and is independent of the `network` foreign keys on people/drafts/templates/interactions, whose vocabulary is the
