@@ -13,7 +13,7 @@
 // Needs a real Postgres (scratch database, TEST_DATABASE_URL then the usual local DSNs);
 // skips honestly without one, like test/web-state-inbound.test.mjs, whose harness this
 // mirrors. The render-side pins (a label worded, a raw-name fallback, `S.channels` absent)
-// live in the three web-state-* render suites, DB-free.
+// live in the four web-state-* render suites (contact, leads, inbound, templates), DB-free.
 //
 // Run: npm test   (or: node --test test/)
 import test, { before, after } from 'node:test';

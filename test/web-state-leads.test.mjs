@@ -5,16 +5,24 @@
 //   3 days 5 hours in stage -> 3        23 hours in stage -> 0   (floor, not round)
 //
 // The same boundary test/soc-leads.test.mjs and test/soc-dossier.test.mjs pin for their
-// surfaces. There is no render-level pin: no test in this repo asserts page HTML.
+// surfaces, and this suite carries two legs. The DB leg below pins the served fields; the
+// render half pins the tag DB-free — esc, netLabel, STAGE and leads() lifted out of
+// web/index.html with the `new Function` loader (the earlierLine/waiting pattern of
+// test/web-state-contact.test.mjs) — because the tag used to read the three-literal
+// `const NET` and an email or operator-added channel rendered "undefined" (scout-358): an
+// email lead words its tag Email from the served vocabulary, a channel the vocabulary does
+// not know renders its raw name, and no lead tag can render "undefined".
 //
-// Needs a real Postgres (scratch database, TEST_DATABASE_URL then the usual local DSNs);
-// skips honestly without one, like test/web-approval-gate.test.mjs. Not hosted in
-// test/web-server.test.mjs, which is DB-free by design.
+// The DB leg needs a real Postgres (scratch database, TEST_DATABASE_URL then the usual
+// local DSNs) and skips honestly without one, like test/web-approval-gate.test.mjs; the
+// render half runs without one. Not hosted in test/web-server.test.mjs, which is DB-free
+// by design.
 //
 // Run: npm test   (or: node --test test/)
 import test, { before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
@@ -23,6 +31,7 @@ const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.join(testDir, '..');
 const socPath = path.join(repoRoot, 'bin', 'soc.mjs');
 const serverPath = path.join(repoRoot, 'web', 'server.mjs');
+const indexHtml = fs.readFileSync(path.join(repoRoot, 'web', 'index.html'), 'utf8');
 
 const SCRATCH_DB = `scout_web_state_leads_test_${process.pid}`;
 const CANDIDATE_DSN = [
@@ -198,4 +207,81 @@ test('GET /api/state leads carry stage_at and days_in_stage as whole days on the
   const seeded = Object.fromEntries(baseline.map(r => [String(r.id), r.stage_at]));
   assert.equal(new Date(old.stage_at).toISOString(), seeded[ids.old].toISOString());
   assert.equal(new Date(recent.stage_at).toISOString(), seeded[ids.recent].toISOString());
+});
+
+// --- the rendered card, DB-free ----------------------------------------------
+
+// esc, netLabel, STAGE and leads lifted out of web/index.html with the `new Function` loader
+// (the earlierLine/waiting pattern of test/web-state-contact.test.mjs). The returned `set`
+// installs the S the helpers and leads() read — the served vocabulary rides every S (the
+// `channels` leg of GET /api/state, the four seed rows), and a caller passes `extra` to
+// over-ride or drop it.
+const CHANNELS = [
+  { name: 'email', label: 'Email' },
+  { name: 'linkedin', label: 'LinkedIn' },
+  { name: 'reddit', label: 'Reddit' },
+  { name: 'x', label: 'X' },
+];
+
+function loadLeads() {
+  const pieces = [
+    indexHtml.match(/^const esc = .*$/m)?.[0],
+    indexHtml.match(/^const netLabel = .*$/m)?.[0],
+    indexHtml.match(/^const STAGE = .*$/m)?.[0],
+    indexHtml.match(/^function leads\(\) \{[\s\S]*?^\}$/m)?.[0],
+  ];
+  assert.ok(pieces.every(Boolean),
+    'web/index.html must define esc, netLabel, STAGE and leads');
+  return new Function('CHANNELS', `${pieces.join('\n')}\nlet S = null;\nreturn { set: (rows, extra = {}) => { S = { channels: CHANNELS, ...extra, leads: rows }; }, leads };`)(CHANNELS);
+}
+
+// One served lead row — the leads leg's shape (`l.*` joined with the person's name, network,
+// profile and headline, plus the database-computed days_in_stage). None of its text carries
+// the word the asserts below forbid ("undefined"), so a dropped netLabel fallback cannot
+// pass against the fixture's own text — the scout-124 rule.
+const leadRow = over => ({
+  id: 42, person: 'li:dana', stage: 'invited', stage_at: '2026-12-12T10:30:00.000Z',
+  days_in_stage: 3, name: 'Dana Lead', network: 'linkedin',
+  profile: 'https://linkedin.example/in/dana', headline: 'growth at a small shop',
+  pain: null, next_step: null, ...over,
+});
+
+// The tag used to read the three-literal `const NET`, so an `email` or operator-added channel
+// rendered "undefined" (scout-358). Now the words come from `S.channels` — the channels leg of
+// GET /api/state — and the raw stored name is the fallback, never "undefined".
+test('leads() words an email lead\'s network tag Email from the served vocabulary, and never undefined', () => {
+  const { set, leads } = loadLeads();
+  set([leadRow({ network: 'email' })]);
+  const html = leads();
+  assert.match(html, /<span>Dana Lead · Email<\/span>/,
+    'the tag reads the label the served channel row carries');
+  assert.doesNotMatch(html, /undefined/,
+    'no literal const NET ever worded this channel, so no tag can fall back to undefined');
+});
+
+test('leads() renders a channel the served vocabulary does not know as its raw name', () => {
+  const { set, leads } = loadLeads();
+  set([leadRow({ network: 'mastodon' })]);
+  const html = leads();
+  assert.match(html, /<span>Dana Lead · mastodon<\/span>/,
+    'the raw stored name is the fallback — a page loaded before the channel was added shows it');
+  assert.doesNotMatch(html, /undefined/);
+});
+
+test('leads() renders with no served vocabulary at all: the raw name, and no crash', () => {
+  const { set, leads } = loadLeads();
+  set([leadRow()], { channels: undefined });
+  const html = leads();
+  assert.match(html, /<span>Dana Lead · linkedin<\/span>/,
+    'S.channels absent (this suite\'s own old shape) renders the raw name');
+  assert.doesNotMatch(html, /undefined/);
+});
+
+test('leads() escapes the served label on the way out — the site newly escapes it', () => {
+  const { set, leads } = loadLeads();
+  set([leadRow({ name: 'Dana <b>Lead</b> & co', network: 'email' })], { channels: [{ name: 'email', label: '<b>E</b> & co' }] });
+  const html = leads();
+  assert.match(html, /<span>Dana &lt;b&gt;Lead&lt;\/b&gt; &amp; co · &lt;b&gt;E&lt;\/b&gt; &amp; co<\/span>/,
+    'the label is served operator text and escapes with the name on this hand-built line');
+  assert.doesNotMatch(html, /<b>/);
 });
