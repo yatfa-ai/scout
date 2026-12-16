@@ -3,7 +3,7 @@
 // sending happens elsewhere, and only for a draft row whose status is approved.
 import fs from 'node:fs';
 import path from 'node:path';
-import { makeFlag, makeGuards } from '../lib/cli.mjs';
+import { calendarDate, makeFlag, makeGuards } from '../lib/cli.mjs';
 import { inboundId } from '../lib/interaction-id.mjs';
 import { POST_KINDS } from '../lib/posts.mjs';
 import { placeholderProblem, renderTemplate, TEMPLATE_KINDS } from '../lib/template.mjs';
@@ -1840,6 +1840,63 @@ const commands = {
       [stage, stageBefore, untouched, limit]));
   },
 
+  // soc due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]
+  //
+  // Read-only: one JSON array, one row per DEFERRED lead that has a return date, answering "who is
+  // due back in this window" by one query. `leads.deferred_until` is written by
+  // `lead.mjs stage <id> --stage deferred --until <date>`; nothing else read it for a window.
+  // Keys, in order: id (the lead id, a string like `soc leads`), person, name, network, stage_at,
+  // deferred_until (plain YYYY-MM-DD text, never a JS Date: pg would shift it by the node timezone),
+  // days_until_due (deferred_until - current_date, an int on the DATABASE clock; negative = overdue),
+  // pain, next_step, suppressed (a contact point is bounced or opted_out; such a lead is still
+  // listed, so an opt-out is visible and never chased unseen).
+  //   * Population: stage = 'deferred' AND deferred_until IS NOT NULL. A deferred lead parked
+  //     without --until has no return date and is NOT listed (a lead with no date is not "due").
+  //   * --from / --until are INCLUSIVE real calendar dates (2027-02-30 and `soon` are exit 2 before
+  //     any query); --from after --until is exit 2. With neither flag the window is
+  //     deferred_until <= current_date (due today or overdue, database clock, never Date.now());
+  //     with either flag given, the absent side is open.
+  //   * Order: deferred_until asc, id asc; --limit (default 50, 1..500, else exit 2) trims after.
+  // Storage readout only: it writes nothing, is not part of the add-on contract, is not in
+  // CONTRACT_FLAGS and contract_version is untouched.
+  async 'due-back'() {
+    for (let i = 0; i < rest.length; i++) {
+      if (['--from', '--until', '--limit'].includes(rest[i])) { i += 1; continue; }
+      usage(`unknown argument ${rest[i]} for due-back; accepted: --from YYYY-MM-DD --until YYYY-MM-DD --limit <n>`);
+    }
+    const dayFlag = name => {
+      const v = optionalValue(name, 'YYYY-MM-DD');
+      if (v === null) return null;
+      if (calendarDate(v) === null) usage(`--${name} "${v}": expected a real calendar date (YYYY-MM-DD)`);
+      return v;
+    };
+    const from = dayFlag('from');
+    const until = dayFlag('until');
+    if (from !== null && until !== null && from > until) usage(`--from ${from} is after --until ${until}`);
+    let limit = 50;
+    if (rest.includes('--limit')) {
+      const v = need(flag('limit'), '--limit <n>');
+      if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 500) usage(`--limit "${v}": expected a whole number from 1 to 500`);
+      limit = Number(v);
+    }
+    out(await q(
+      `select l.id, l.person, p.name, p.network, l.stage_at,
+              to_char(l.deferred_until, 'YYYY-MM-DD') as deferred_until,
+              (l.deferred_until - current_date)::int as days_until_due,
+              l.pain, l.next_step,
+              exists (select 1 from contact_points cp
+                       where cp.person = l.person and cp.status in ('bounced', 'opted_out')) as suppressed
+         from leads l
+         join people p on p.id = l.person
+        where l.stage = 'deferred'
+          and l.deferred_until is not null
+          and ($1::date is null or l.deferred_until >= $1::date)
+          and l.deferred_until <= coalesce($2::date, case when $1::date is null then current_date end, 'infinity'::date)
+        order by l.deferred_until asc, l.id asc
+        limit $3`,
+      [from, until, limit]));
+  },
+
   // soc progress [--campaign <id|name>]
   //
   // Read-only: one JSON array, one row per campaign in id order (--campaign keeps one), the
@@ -2474,6 +2531,7 @@ const commands = {
   needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]   read-only JSON array, one row per person WE wrote to who went quiet, longest quiet first: id, name, network, status, last_out_ts, last_out_id, campaign_id, last_sent_at, days_quiet (the person's latest interaction is outbound, last_out_ts, last_out_id and campaign_id being that message's; last_sent_at is the newest sent_at of their sent drafts of any campaign and days_quiet the whole days since it on the database clock, both null when they have none, never aged from the free-text ts); a person is listed when no waiting or approved draft is addressed to them and none of their contact points is bounced or opted_out (wider than the Django admin's "waiting on them" filter, which ignores both); --quiet-days <n> (1..3650, else exit 2) keeps only people whose last_sent_at is at least n days old, so a person with no sent draft is excluded with it and listed last without it; --campaign and --network as in needs-reply (an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]   read-only JSON array, one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, stage, stage_at, days_in_stage (whole days since stage_at on the database clock), open_drafts (drafts addressed to the person in draft, waiting or approved), sent_since_stage (their sent drafts with sent_at >= stage_at), last_sent_at (newest sent_at of their sent drafts, null if none), suppressed (a contact point is bounced or opted_out); --stage is one of candidate, commented, invited, connected, talking, client, dead, deferred (else exit 2), --stage-before is an exclusive upper bound on stage_at (missing or unparseable is exit 2), --untouched keeps only leads with no open draft, none sent since stage_at and not suppressed (--stage connected --untouched is "accepted and not written to"); "written to" is measured only by drafts.sent_at, never by the free-text interactions.ts; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
+  due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]   read-only JSON array, one row per deferred lead that has a return date, earliest first (deferred_until, then id): id (the lead id, a string), person, name, network, stage_at, deferred_until (YYYY-MM-DD text), days_until_due (deferred_until minus the database's current date; negative = overdue), pain, next_step, suppressed (a contact point is bounced or opted_out; still listed); --from and --until are inclusive real calendar dates (else exit 2; --from after --until is exit 2); with neither flag the window is due today or overdue (<= the database's current date), with one flag the other side is open; a deferred lead with no return date (parked without --until) is NOT listed; --limit defaults to 50, max 500 (exit 2 otherwise); storage readout only, not part of the add-on contract
   progress [--campaign <id|name>]   read-only JSON array, one row per campaign in id order (--campaign keeps one; an unknown campaign is exit 3, any other flag exit 2): id, name, status, drafts, waiting, approved, sent, skipped, sent_24h, last_sent_at, contacted, replied, needs_reply -- lifetime counts of its drafts by status, sent_24h on the database clock, and the people figures of the Django admin's Campaigns pane (contacted: a sent draft of it or an out interaction naming it; replied: contacted people with an inbound message naming it or naming none; needs_reply: contacted people whose latest interaction is inbound and who have no waiting or approved draft, as soc needs-reply --campaign lists them); a campaign with nothing prints zeros and a null last_sent_at; storage readout only, not part of the add-on contract
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
   posts [--person <id>] [--kind <k>] [--since <ISO 8601>] [--addon <name>] [--limit <n>]   read-only JSON array of stored posts, newest published_at first (undated last): id, person, url, kind, text, published_at, reactions, comments, parent_url, collected_at, addon (the registered add-on that filed the post, null when none); --since is inclusive and drops undated rows; --addon keeps only the posts that add-on attributed (an unregistered name is exit 3); --limit defaults to 50, max 500 (exit 2 otherwise)

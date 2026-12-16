@@ -1,17 +1,6 @@
 // Lead funnel management: list | add | stage.
 import { q, one, close } from '../lib/db.mjs';
-import { makeFlag, makeGuards } from '../lib/cli.mjs';
-
-// --until must be a real calendar day (YYYY-MM-DD). JavaScript's Date rolls an impossible
-// date over (2027-02-30 becomes March 2nd), so the parts are round-tripped against the
-// parsed value, the same calendar check the soc CLI does for its ISO 8601 flags.
-const calendarDate = v => {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v ?? '');
-  if (!m) return null;
-  const probe = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
-  return probe.getUTCFullYear() === +m[1] && probe.getUTCMonth() === +m[2] - 1 && probe.getUTCDate() === +m[3]
-    ? v : null;
-};
+import { calendarDate, makeFlag, makeGuards } from '../lib/cli.mjs';
 
 const [cmd, ...rest] = process.argv.slice(2);
 const flag = makeFlag(rest);

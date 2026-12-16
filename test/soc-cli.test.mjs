@@ -26,7 +26,7 @@ const soc = (...args) =>
 const COMMAND_NAMES = [
   'migrate', 'queue', 'show', 'add', 'revise', 'approved',
   'sent', 'failed', 'inbound', 'question', 'person', 'export',
-  'addon', 'addons', 'needs-reply', 'waiting-on-them', 'leads', 'progress', 'messages',
+  'addon', 'addons', 'needs-reply', 'waiting-on-them', 'leads', 'due-back', 'progress', 'messages',
 ];
 
 test('bare invocation prints help (all command names) on stdout and exits 0', () => {
@@ -80,3 +80,18 @@ test('soc inbound without --network refuses with "required: --network" and exits
   assert.equal(r.stderr.toString(), 'required: --network\n');
   assert.equal(r.stdout.toString(), '');
 });
+
+// soc due-back: every refusal is exit 2 on one stderr line, before any database access (the DSN
+// above points nowhere), and prints nothing on stdout.
+for (const args of [
+  ['--from', '2027-02-30'], ['--until', '2027-02-30'], ['--from', 'soon'], ['--until', 'soon'],
+  ['--from'], ['--until'], ['--from', '2027-03-02', '--until', '2027-03-01'],
+  ['--limit', '0'], ['--limit', '501'], ['--limit', 'x'], ['--limit'], ['frobnicate'], ['--bogus', '1'],
+]) {
+  test(`soc due-back ${args.join(' ')} exits 2 without reaching the database`, () => {
+    const r = soc('due-back', ...args);
+    assert.equal(r.status, 2);
+    assert.equal(r.stdout.toString(), '');
+    assert.equal(r.stderr.toString().trim().split('\n').length, 1);
+  });
+}
