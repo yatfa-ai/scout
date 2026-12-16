@@ -309,6 +309,42 @@ test('waiting-on-them --network keeps one network of people (f)', { timeout: 60_
   assert.deepEqual(ids(await list('--network', 'reddit')), []);
 });
 
+test('waiting-on-them --network answers through contact points as soc people --network does', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await wroteTo('both', 5, { network: 'linkedin' });
+  await wroteTo('li', 5, { network: 'linkedin' });
+  await wroteTo('bounced', 5, { network: 'x' });
+  await contactPoint('both', 'active', 'both-1@example.org');
+  await contactPoint('both', 'active', 'both-2@example.org'); // two matching contact points
+  await contactPoint('bounced', 'bounced', 'bounced@example.org');
+
+  const email = await list('--network', 'email');
+  assert.equal(email.filter(r => r.id === 'both').length, 1, 'two matching contact points are one row');
+  assert.equal(email.find(r => r.id === 'both').network, 'linkedin', 'the network key still prints people.network');
+  assert.deepEqual(Object.keys(email.find(r => r.id === 'both')), KEYS);
+  assert.ok(!ids(email).includes('bounced'), 'a bounced contact point matches the filter but still excludes the person');
+  assert.ok(!ids(email).includes('li'), 'no email contact point, not filed on email');
+  assert.deepEqual(ids(await list('--network', 'linkedin')).sort(), ['both', 'li'], 'people.network match kept; a person with no contact points still matches');
+  assert.deepEqual(ids(await list('--network', 'x')), [], 'bounced person is excluded whatever the network');
+  assert.deepEqual(ids(await list('--network', 'reddit')), []);
+});
+
+test('waiting-on-them --network through a contact point combines with --campaign, --quiet-days and --limit', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  const c = await mkCampaign('NetCp');
+  await wroteTo('old', 30, { campaign: c });
+  await wroteTo('mid', 10, { campaign: c });
+  await wroteTo('new', 1, { campaign: c });
+  await wroteTo('elsewhere', 40);
+  for (const id of ['old', 'mid', 'new', 'elsewhere']) await contactPoint(id, 'active', `${id}@example.org`);
+  assert.deepEqual(ids(await list('--network', 'email')), ['elsewhere', 'old', 'mid', 'new']);
+  assert.deepEqual(ids(await list('--network', 'email', '--campaign', String(c))), ['old', 'mid', 'new']);
+  assert.deepEqual(ids(await list('--network', 'email', '--campaign', String(c), '--quiet-days', '5')), ['old', 'mid']);
+  assert.deepEqual(ids(await list('--network', 'email', '--campaign', String(c), '--limit', '1')), ['old']);
+});
+
 test('waiting-on-them refusals: an unknown campaign is exit 3; a bad --limit or --quiet-days or a valueless flag is exit 2 (f)', { timeout: 60_000 }, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
   await reset();
