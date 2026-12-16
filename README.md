@@ -480,7 +480,9 @@ one row per person who needs a reply (`id`, `name`, `network`, `status`, then `l
 latest interaction is inbound and no `waiting` or `approved` draft is addressed to them (a `draft`-status row
 does not count). It is the same list as the Django admin's "needs a reply" filter on People, and
 `--campaign` keeps only people contacted in that campaign, the figure the Campaigns pane's "needs a reply"
-column counts. "Latest" is a text sort on `ts`, so an approximate `~` stamp sorts last. `--limit` defaults to
+column counts. `--network <n>` keeps a person filed on that network (`people.network`) or holding a contact point
+on that channel, whatever its status (as `soc people --network`); the `network` key still prints `people.network`.
+"Latest" is a text sort on `ts`, so an approximate `~` stamp sorts last. `--limit` defaults to
 50 (at most 500; exit 2 otherwise), an unknown campaign is exit 3. Storage readout only; not part of the
 add-on contract.
 
@@ -497,8 +499,9 @@ the newest `sent_at` over the person's `sent` drafts of any campaign (printed as
 outbound message came from `soc import` with no sent draft. The age is never taken from `interactions.ts`, which
 is free text. `--quiet-days <n>` (a whole number from 1 to 3650, else exit 2) keeps only people whose
 `last_sent_at` is at least `n` days old, so a person with no sent draft (unknown age) is excluded with it and is
-listed after every dated row without it. `--campaign` and `--network` behave as in `soc needs-reply` (an
-unknown campaign is exit 3), `--limit` defaults to 50 (at most 500; exit 2 otherwise) and trims after the order
+listed after every dated row without it. `--campaign` and `--network` behave as in `soc needs-reply` (`--network`
+matches a person filed on that network or holding a contact point on that channel, whatever its status; the
+`bounced`/`opted_out` exclusion above still applies; an unknown campaign is exit 3), `--limit` defaults to 50 (at most 500; exit 2 otherwise) and trims after the order
 `last_sent_at`, `last_out_ts`, `last_out_id`. A person with a later inbound message is not listed (that is
 `needs-reply`'s). "Latest" is a text sort on `ts`, so an approximate `~` stamp sorts last and can mask a real
 later reply. Storage readout only; not part of the add-on contract. The People changelist's *follow-up due* filter and `last sent` column (`PeopleAdmin`) read this same definition, so the admin and this command list the same people at the same age.

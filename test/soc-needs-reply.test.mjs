@@ -97,6 +97,7 @@ async function reset() {
   await sql('delete from addons');
   // After drafts, because `drafts.target_person` references people(id). Nothing in this suite
   // writes questions or leads, the two other tables that reference people.
+  await sql('delete from contact_points');
   await sql('delete from people');
 }
 
@@ -141,6 +142,10 @@ const message = (personId, direction, ts, { campaign = null, text = null, networ
 const draftTo = async (personId, status, campaign = null) => (await sql(
   `insert into drafts (network, kind, status, body, target_person, campaign_id)
    values ('linkedin', 'dm', $1, 'body', $2, $3) returning id`, [status, personId, campaign]))[0].id;
+
+const contactPoint = (personId, status, address, channel = 'email') => sql(
+  `insert into contact_points (person, channel, address, status) values ($1, $2, $3, $4)`,
+  [personId, channel, address, status]);
 
 const mkCampaign = async name => (await sql(
   `insert into campaigns (name, purpose, status) values ($1, 'needs-reply', 'active') returning id`, [name]))[0].id;
@@ -290,6 +295,43 @@ test('needs-reply --network keeps one network of people (g)', { timeout: 60_000 
   assert.deepEqual(ids(await list('--network', 'x')), ['xx']);
   assert.deepEqual(ids(await list('--network', 'linkedin')), ['li']);
   assert.deepEqual(ids(await list('--network', 'reddit')), []);
+});
+
+test('needs-reply --network answers through contact points as soc people --network does', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await person('both', 'linkedin');
+  await person('li', 'linkedin');
+  await person('bounced', 'x');
+  for (const id of ['both', 'li', 'bounced']) await message(id, 'in', '2026-12-02T09:00:00Z');
+  await contactPoint('both', 'active', 'both-1@example.org');
+  await contactPoint('both', 'active', 'both-2@example.org'); // two matching contact points
+  await contactPoint('bounced', 'bounced', 'bounced@example.org');
+
+  const email = await list('--network', 'email');
+  assert.deepEqual(ids(email).sort(), ['both', 'bounced'], 'one row per person; a bounced contact point still matches');
+  assert.equal(email.find(r => r.id === 'both').network, 'linkedin', 'the network key still prints people.network');
+  assert.deepEqual(Object.keys(email[0]), KEYS);
+  assert.deepEqual(ids(await list('--network', 'linkedin')).sort(), ['both', 'li'], 'people.network match kept; a person with no contact points still matches');
+  assert.deepEqual(ids(await list('--network', 'x')), ['bounced']);
+  assert.deepEqual(ids(await list('--network', 'reddit')), []);
+});
+
+test('needs-reply --network through a contact point combines with --campaign and --limit', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  const c = await mkCampaign('NetCp');
+  await person('a', 'linkedin');
+  await person('b', 'linkedin');
+  await person('c', 'linkedin');
+  await message('a', 'in', '2026-12-01T09:00:00Z');
+  await message('b', 'in', '2026-12-02T09:00:00Z');
+  await message('c', 'in', '2026-12-03T09:00:00Z');
+  for (const id of ['a', 'b', 'c']) await contactPoint(id, 'active', `${id}@example.org`);
+  await sql(`insert into interactions (id, ts, network, direction, kind, person, campaign_id, text)
+              values ('c-out', '2026-12-01 08:00', 'linkedin', 'out', 'dm', 'b', $1, 'hi')`, [c]);
+  assert.deepEqual(ids(await list('--network', 'email', '--campaign', String(c))), ['b']);
+  assert.deepEqual(ids(await list('--network', 'email', '--limit', '2')), ['a', 'b'], 'limit trims after the oldest-first order');
 });
 
 test('needs-reply is oldest waiting first and --limit trims after that order (h)', { timeout: 60_000 }, async t => {

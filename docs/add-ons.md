@@ -594,7 +594,9 @@ campaign, `null` if it names none) and `text` of the person's latest message, ol
 add-on that writes answers reads this list, files its reply as a draft (`soc add ... --person <id>`), and
 the person drops off the list the moment that draft is `waiting`. `--campaign` keeps only people
 contacted in that campaign (a sent draft of it, or an outbound interaction naming it); an unknown
-campaign is exit 3. `--limit` defaults to 50, at most 500 (anything else is exit 2).
+campaign is exit 3. `--network <n>` keeps a person filed on that network or holding a contact point on that
+channel (whatever its status), as `soc people --network` does; the `network` key still prints `people.network`.
+`--limit` defaults to 50, at most 500 (anything else is exit 2).
 
 It is the same list as the Django admin's "needs a reply" filter, and the same definition is written
 twice on purpose (two runtimes): the SQL is tied to `_awaiting_reply_people` and `_contacted_in` in
@@ -610,7 +612,8 @@ to them and no `bounced` or `opted_out` contact point. A row carries `id`, `name
 newest `sent_at` of their sent drafts, any campaign) and `days_quiet` (whole days since it, on the database
 clock; both `null` when no draft of theirs was ever sent), longest quiet first. `--quiet-days <n>` (1..3650)
 keeps only people quiet for at least `n` days and drops those with an unknown age; `--campaign`, `--network`
-and `--limit` are as in `needs-reply`. Like `needs-reply` it is a storage readout and is not part of the
+(a person filed on that network or holding a contact point on that channel; a bounced contact point still
+matches the filter, but still excludes the person) and `--limit` are as in `needs-reply`. Like `needs-reply` it is a storage readout and is not part of the
 contract: `contract_version` is untouched. An add-on that follows up reads this list, files the follow-up as a
 draft, and the person drops off it the moment that draft is `waiting`.
 
