@@ -769,7 +769,7 @@ class DegradesToTheSeededChannelsTest(unittest.TestCase):
     def test_a_port_with_no_server_on_it_degrades_to_the_seeded_channels(self):
         result = run_probe(
             CHOICES_PROBE,
-            DATABASE_URL='postgres://yatfa:pw@127.0.0.1:1/scout_test',
+            DATABASE_URL='postgres://probe:probe@127.0.0.1:1/scout_test',
             SECRET_KEY=DUMMY_SECRET,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
