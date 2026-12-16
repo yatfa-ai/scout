@@ -537,6 +537,12 @@ object:
   `fail_reason`, `failed_at`, ordered by `created_at` then `id`; a NULL stays `null`, and `id` / `campaign_id`
   are strings (they are bigserials). A draft that `soc failed` sent back keeps status `waiting` with
   `approved_at` null and `fail_reason` / `failed_at` set. No drafts means `[]`, never `null`.
+- `contacts`: the person's contact points (`contact_points.person` is the id), so one human reached on two
+  channels reads as one person with their addresses and statuses. Each row has exactly `id` (a number, as
+  `soc contacts` prints it), `channel`, `address`, `label`, `status`, `status_reason`, `created_at`, `addon`
+  (the `soc contacts` row without `person`), ordered by `channel` then `id`. Every status is shown: a
+  `bounced` or `opted_out` contact point is not hidden. A NULL stays `null`. No contact points means `[]`,
+  never `null`.
 - `lead`: the last key. The person's `leads` row, so one call also answers "what stage, since when": `id`
   (a string, a bigserial), `stage`, `stage_at`, `days_in_stage`, `deferred_until`, `days_until_due`, `source_url`, `pain`, `next_step`,
   `created_at`, `updated_at`; a NULL stays `null`. `stage` is one of `candidate`, `commented`, `invited`,
@@ -548,7 +554,7 @@ object:
   since `stage_at`, counted on the database clock (the same figure `soc leads` prints). A person with no
   lead row gets `lead: null` (the key is never omitted and never `{}`). Sent counts and waiting drafts are not
   repeated here: `soc leads` and `drafts` own those. The key order of the object (`person`, `posts`,
-  `interactions`, `drafts`, `lead`) is part of this contract.
+  `interactions`, `drafts`, `contacts`, `lead`) is part of this contract.
 
 An unknown person id is exit 3 (`no such person ...` on stderr, nothing on stdout). A missing id, a second
 positional or a bad `--posts` is exit 2 before any query.
