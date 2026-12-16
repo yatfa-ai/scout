@@ -18,6 +18,9 @@
 // the target_person predicate (another person's draft leaks), restricting status to ('waiting','approved')
 // (the status-draft row disappears) -- each fails the drafts tests below.
 //
+// Contacts leg (scout-376): `contacts` sits between `drafts` and the trailing `lead`; it is the person's
+// contact_points rows (channel then id), every status shown, `[]` when none.
+//
 // Lead leg (scout-308): `lead` is the LAST key -- the person's leads row with days_in_stage on the database
 // clock, or null. Stage dates are set by INSERT, because the leads trigger resets stage_at on any UPDATE.
 //
@@ -270,9 +273,72 @@ test('a person with no drafts gets drafts [] (and lead null), person/posts/inter
   await sql(`insert into people (id, name, network) values ('nodrafts','No Drafts','linkedin')`);
   const d = await dossier('nodrafts');
   assert.deepEqual(d.drafts, []);
-  assert.deepEqual(Object.keys(d), ['person', 'posts', 'interactions', 'drafts', 'lead']);
+  assert.deepEqual(Object.keys(d), ['person', 'posts', 'interactions', 'drafts', 'contacts', 'lead']);
   assert.equal(Object.keys(d).at(-1), 'lead');
   assert.equal(d.lead, null);
+});
+
+const CONTACT_KEYS = ['id', 'channel', 'address', 'label', 'status', 'status_reason', 'created_at', 'addon'];
+
+test('contacts: one person on linkedin and email gets both rows ordered by channel, exactly the keys, id a number, bounced status and addon shown verbatim', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into people (id, name, network) values ('twochan','Two Chan','linkedin')`);
+  await sql(`insert into addons (name) values ('contacts-importer') on conflict do nothing`);
+  const [em] = await sql(
+    `insert into contact_points (person, channel, address, label, status, status_reason, addon)
+     values ('twochan','email','two@example.org','work','bounced','mailbox full','contacts-importer') returning id`);
+  const [li] = await sql(
+    `insert into contact_points (person, channel, address) values ('twochan','linkedin','https://linkedin.com/in/twochan') returning id`);
+  const d = await dossier('twochan');
+  assert.deepEqual(d.contacts.map(c => c.channel), ['email', 'linkedin']);
+  for (const c of d.contacts) {
+    assert.deepEqual(Object.keys(c), CONTACT_KEYS);
+    assert.equal(typeof c.id, 'number');
+  }
+  const [e, l] = d.contacts;
+  assert.equal(e.id, Number(em.id));
+  assert.equal(e.address, 'two@example.org');
+  assert.equal(e.label, 'work');
+  assert.equal(e.status, 'bounced');
+  assert.equal(e.status_reason, 'mailbox full');
+  assert.equal(e.addon, 'contacts-importer');
+  assert.match(e.created_at, /^\d{4}-\d\d-\d\dT/);
+  assert.equal(l.id, Number(li.id));
+  assert.equal(l.status, 'active');
+  assert.equal(l.label, null);
+  assert.equal(l.status_reason, null);
+  assert.equal(l.addon, null);
+  assert.deepEqual(Object.keys(d), ['person', 'posts', 'interactions', 'drafts', 'contacts', 'lead']);
+  assert.equal(Object.keys(d).at(-1), 'lead');
+});
+
+test('contacts: two contact points on one channel are ordered by id, and another person\'s contact points never leak in', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into people (id, name, network) values ('samechan','Same Chan','linkedin'), ('neighbour','Neighbour','linkedin')`);
+  const [a] = await sql(`insert into contact_points (person, channel, address) values ('samechan','email','zzz@example.org') returning id`);
+  const [b] = await sql(`insert into contact_points (person, channel, address) values ('samechan','email','aaa@example.org') returning id`);
+  await sql(`insert into contact_points (person, channel, address) values ('neighbour','email','other@example.org')`);
+  const d = await dossier('samechan');
+  assert.deepEqual(d.contacts.map(c => c.id), [Number(a.id), Number(b.id)]);
+});
+
+test('contacts: a person with no contact points gets [] (the key is present, not null or omitted)', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into people (id, name, network) values ('nocontacts','No Contacts','linkedin')`);
+  const d = await dossier('nocontacts');
+  assert.deepEqual(d.contacts, []);
+  assert.ok(Object.keys(d).includes('contacts'));
+});
+
+test('contacts: a person filed by \`soc person\` shows their network contact point', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const filed = await soc(['person', '--id', 'filedcp', '--name', 'Filed Cp', '--network', 'linkedin', '--profile', 'https://linkedin.com/in/filedcp']);
+  assert.equal(filed.code, 0, filed.output);
+  const d = await dossier('filedcp');
+  assert.equal(d.contacts.length, 1);
+  assert.equal(d.contacts[0].channel, 'linkedin');
+  assert.equal(d.contacts[0].address, 'https://linkedin.com/in/filedcp');
+  assert.equal(d.contacts[0].status, 'active');
 });
 
 test('drafts lists only draft/waiting/approved addressed to the person, ordered by created_at then id, with exactly the listed keys', T, async t => {
