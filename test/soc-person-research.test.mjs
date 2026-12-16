@@ -325,6 +325,7 @@ test('a refused research call writes nothing: the person is as it was', T, async
 
 test('soc people lists never-researched first, then oldest researched_at, id as the tiebreak, with the documented keys', T, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`delete from contact_points`);
   await sql(`delete from people`);
   for (const [id, net, ts] of [['p-new', 'x', '2026-12-01'], ['p-old', 'linkedin', '2026-01-01'], ['p-b', 'linkedin', null], ['p-a', 'x', null], ['p-mid', 'linkedin', '2026-06-01']]) {
     const r = await soc(['person', '--id', id, '--name', id, '--network', net, ...(ts ? ['--researched-at', ts] : [])]);
@@ -404,6 +405,7 @@ test('soc people last_published_at is the max over every kind, null without a da
   assert.deepEqual(await since('--published-since', '2026-12-04', '--limit', '1'), ['lp-d'], 'limit applies after the filter');
   assert.deepEqual(await since('--limit', '1'), ['lp-f']);
   await sql(`delete from posts where person like 'lp-%'`);
+  await sql(`delete from contact_points where person like 'lp-%'`);
   await sql(`delete from people where id like 'lp-%'`);
 });
 

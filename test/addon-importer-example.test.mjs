@@ -178,10 +178,15 @@ test('the example files people, contact points and posts, every one attributed t
     { id: 'bob-example', name: 'Bob Example', network: 'linkedin', status: 'watching', attributes: { source: 'people.csv' }, addon: NAME },
     { id: 'cy-example', name: 'Cy Example', network: 'x', status: 'watching', attributes: { source: 'people.csv' }, addon: NAME },
   ], 'every person must be filed, attributed, and carry the csv they came from');
+  // The email contact points are the importer's (attributed); `soc person` itself files each person's
+  // network contact point (address = the id, the CSV carries no profile) with no add-on.
   assert.deepEqual(rows.contacts, [
     { person: 'ann-example', channel: 'email', address: 'ann@example.invalid', status: 'active', addon: NAME },
+    { person: 'ann-example', channel: 'linkedin', address: 'ann-example', status: 'active', addon: null },
     { person: 'bob-example', channel: 'email', address: 'bob@example.invalid', status: 'active', addon: NAME },
-  ], 'a contact point is filed only where the row has a channel and an address');
+    { person: 'bob-example', channel: 'linkedin', address: 'bob-example', status: 'active', addon: null },
+    { person: 'cy-example', channel: 'x', address: 'cy-example', status: 'active', addon: null },
+  ], 'an email contact point is filed only where the row has a channel and an address; each person also has their network one');
   assert.deepEqual(rows.posts, [
     { person: 'ann-example', url: 'https://linkedin.example/posts/ann-1', kind: 'post', text: 'Hello, world "quoted"', addon: NAME },
     { person: 'cy-example', url: 'https://x.example/cy/status/1', kind: 'post', text: null, addon: NAME },
@@ -202,7 +207,7 @@ test('a second run with the same CSV adds no row and says so', { timeout: 60_000
 
   const again = await example(csv);
   assert.equal(again.code, 0, `the second run must exit 0:\n${again.output}`);
-  assert.deepEqual(await rowCount(), { p: 3, c: 2, o: 2 }, 'the second run must add no person, contact point or post');
+  assert.deepEqual(await rowCount(), { p: 3, c: 5, o: 2 }, 'the second run must add no person, contact point or post');
   assert.deepEqual(await stored(), before, 'and must change nothing it stored');
   assert.deepEqual(JSON.parse(again.stdout), {
     people: 3, contacts: { inserted: 0, existing: 2 }, posts: { inserted: 0, existing: 2 }, refused: 0,
@@ -243,7 +248,7 @@ test('a paused add-on still files: the registry stops the hand-out, not the impo
   await socOk(['addon', '--name', NAME, '--enabled', 'false', '--reason', 'paused while the example is checked']);
   const r = await example(writeCsv('people-paused.csv'));
   assert.equal(r.code, 0, `got ${r.code}:\n${r.output}`);
-  assert.deepEqual(await rowCount(), { p: 3, c: 2, o: 2 }, 'everything is filed');
+  assert.deepEqual(await rowCount(), { p: 3, c: 5, o: 2 }, 'everything is filed');
   assert.equal((await sql(`select count(*)::int n from people where addon = $1`, [NAME]))[0].n, 3, 'and attributed');
 });
 
