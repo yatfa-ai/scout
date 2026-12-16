@@ -538,9 +538,12 @@ object:
   are strings (they are bigserials). A draft that `soc failed` sent back keeps status `waiting` with
   `approved_at` null and `fail_reason` / `failed_at` set. No drafts means `[]`, never `null`.
 - `lead`: the last key. The person's `leads` row, so one call also answers "what stage, since when": `id`
-  (a string, a bigserial), `stage`, `stage_at`, `days_in_stage`, `source_url`, `pain`, `next_step`,
+  (a string, a bigserial), `stage`, `stage_at`, `days_in_stage`, `deferred_until`, `days_until_due`, `source_url`, `pain`, `next_step`,
   `created_at`, `updated_at`; a NULL stays `null`. `stage` is one of `candidate`, `commented`, `invited`,
-  `connected`, `talking`, `client`, `dead` (the database CHECK). `stage_at` is since when the lead has been at
+  `connected`, `talking`, `client`, `dead`, `deferred` (the database CHECK). `deferred_until` is the return date
+  as plain `YYYY-MM-DD` text and `days_until_due` is that date minus the database's current date (negative =
+  overdue); both are `null` unless the lead is deferred with a return date. `soc due-back` is the windowed read;
+  these two only show the date beside the stage. `stage_at` is since when the lead has been at
   this stage: it moves only when the stage changes, never on a same-stage save. `days_in_stage` is whole days
   since `stage_at`, counted on the database clock (the same figure `soc leads` prints). A person with no
   lead row gets `lead: null` (the key is never omitted and never `{}`). Sent counts and waiting drafts are not
@@ -608,7 +611,10 @@ calendar date (`2027-02-30` is refused, not rolled into March).
 
 `soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]` is read-only and prints a JSON
 array, one row per lead, oldest stage first (`stage_at`, then `id`): `id` (the lead id, a string), `person`, `name`,
-`network`, `stage`, `stage_at`, `days_in_stage` (whole days on the database clock), `open_drafts` (drafts addressed
+`network`, `stage`, `stage_at`, `days_in_stage` (whole days on the database clock), `deferred_until` (the return date as `YYYY-MM-DD`
+text; `null` unless the lead is deferred with a date), `days_until_due` (that date minus the database's current
+date, negative = overdue; `null` with no date; `soc due-back` is the windowed read, these two only show the date
+beside the stage), `open_drafts` (drafts addressed
 to the person with status `draft`, `waiting` or `approved`, the set `soc dossier` shows under `drafts`),
 `sent_since_stage` (their `sent` drafts with `sent_at >= stage_at`), `last_sent_at` (the newest `sent_at` of their
 sent drafts, any time; `null` with none) and `suppressed` (a contact point of the person is `bounced` or

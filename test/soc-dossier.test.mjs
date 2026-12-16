@@ -329,7 +329,7 @@ test('dossier writes nothing', T, async t => {
   assert.equal(await counts(), before);
 });
 
-const LEAD_KEYS = ['id', 'stage', 'stage_at', 'days_in_stage', 'source_url', 'pain', 'next_step', 'created_at', 'updated_at'];
+const LEAD_KEYS = ['id', 'stage', 'stage_at', 'days_in_stage', 'deferred_until', 'days_until_due', 'source_url', 'pain', 'next_step', 'created_at', 'updated_at'];
 const leadCli = async (...args) => new Promise((resolve, reject) => {
   const c = spawn(process.execPath, [path.join(testDir, '..', 'bin', 'lead.mjs'), ...args], { env: { ...process.env, DATABASE_URL: dbUrl }, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
@@ -370,6 +370,27 @@ test('lead: exactly the listed keys, id a string, nulls stay null, stage_at/crea
   assert.deepEqual(Object.keys(b), LEAD_KEYS);
   assert.equal(b.stage, 'candidate');
   for (const k of ['source_url', 'pain', 'next_step']) assert.equal(b[k], null, `${k} stays null`);
+});
+
+test('lead: deferred_until is plain text and days_until_due is on the database clock (ahead, overdue, no date, not deferred)', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into people (id, name, network) values ('dfahead','A','linkedin'), ('dfover','O','linkedin'), ('dfnone','N','linkedin'), ('dfplain','P','linkedin')`);
+  await sql(`insert into leads (person, stage, deferred_until) values
+    ('dfahead','deferred', current_date + 5), ('dfover','deferred', current_date - 3), ('dfnone','deferred', null), ('dfplain','talking', null)`);
+  const expected = (await sql(`select to_char(current_date + 5, 'YYYY-MM-DD') as d`))[0].d;
+  const a = (await dossier('dfahead')).lead;
+  assert.strictEqual(typeof a.deferred_until, 'string', 'plain text, never a Date');
+  assert.strictEqual(a.deferred_until, expected);
+  assert.strictEqual(a.days_until_due, 5);
+  const o = (await dossier('dfover')).lead;
+  assert.strictEqual(typeof o.deferred_until, 'string');
+  assert.strictEqual(o.days_until_due, -3);
+  for (const id of ['dfnone', 'dfplain']) {
+    const l = (await dossier(id)).lead;
+    assert.deepEqual(Object.keys(l), LEAD_KEYS);
+    assert.strictEqual(l.deferred_until, null, id);
+    assert.strictEqual(l.days_until_due, null, id);
+  }
 });
 
 test('lead: days_in_stage is whole days on the database clock (3 days 5 hours -> 3; 23 hours -> 0)', T, async t => {
