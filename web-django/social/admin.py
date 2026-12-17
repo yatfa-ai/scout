@@ -4,8 +4,8 @@ Per the v2 conventions (knowledge scout-3) the admin is how people, leads,
 questions, campaigns and the send log are maintained; only the approval queue
 gets a custom UI, and it has one: `/queue/`. All eleven models are registered
 here (twelve tables in the schema; the `channels` table, the `network`
-vocabulary, stays unmodelled on purpose — the operator's `insert into
-channels` is its only writer, and every `network` field's choices read it
+vocabulary, stays unmodelled on purpose — the operator's `soc channel` or
+`insert into channels` is its writer, and every `network` field's choices read it
 through `network_choices` in `social/models.py`): `drafts` view-only
 because that queue owns its writes (see
 `DraftsAdmin`), `templates` view-only because their text is written by `soc template` and
