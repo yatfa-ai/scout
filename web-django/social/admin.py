@@ -31,7 +31,7 @@ looked identical there to one we messaged who has not replied
 questions: `network` ("filed on", `people.network` alone) and `reached on`
 (`ContactChannelFilter`: filed on OR holding a contact point on that channel, as
 `soc people --network` answers). `reached on` offers the channels of the `channels`
-table only, so a contact-point channel with no row there (e.g. `phone`) is not offered.
+table, which every contact point's channel is a row of (`contact_points_channel_fkey`).
 
 They also carry that screen's *click-through* (`_link`). The parity reference
 puts six anchors in front of the operator, and five of them belong to tables
@@ -780,9 +780,9 @@ class ContactChannelFilter(admin.SimpleListFilter):
 
     The choices are `network_choices()` — the `channels` table, cached, the
     vocabulary every other `network` field offers. A contact point whose channel
-    is not a row there (`contact_points.channel` is free text with no FK, so
-    `phone` can exist) is NOT offered: adding a choice would mean either a second
-    vocabulary or a foreign key, and neither is this filter's business.
+    is not a row there (`contact_points.channel` is a foreign key to `channels`, so
+    that cannot happen on a database migrated from schema.sql) would NOT be offered:
+    the choices stay the one `channels` vocabulary.
 
     The contact-point half is an EXISTS, so a person with two matching contact
     points is one row. Any contact-point status counts, `bounced` and `opted_out`

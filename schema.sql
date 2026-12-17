@@ -544,11 +544,12 @@ CREATE INDEX IF NOT EXISTS posts_person_published_idx ON posts(person, published
 -- stored and `soc person` files one for each person it adds, on the person's own network from what
 -- the person row already holds (the backfill below), never because Scout looked anything up.
 --
--- `channel` is a free lowercase token on purpose (`email`, `phone`, ...): it takes the shape the
--- `channels` names take without being tied to them, and is independent of the `network` foreign keys on people/drafts/templates/interactions, whose vocabulary is the
--- `channels` table, so adding a contact-point channel needs no schema change -- and reaching one
--- (an FK from this column to channels(name), which today also holds values the table does not,
--- e.g. `phone`) stays a separate decision. `address` is stored as
+-- `channel` takes its vocabulary from the `channels` table, like the `network` columns of people,
+-- drafts, interactions and templates: a foreign key (`contact_points_channel_fkey`, added after the
+-- backfill below) means a typo (`emial`) is refused by the database instead of quietly becoming a
+-- new channel, and the same mailbox cannot be filed under two spellings. A new contact-point
+-- channel is therefore a row, `insert into channels`, first. The lowercase-token CHECK stays (the
+-- foreign key is additive, and `channels.name` carries the same shape). `address` is stored as
 -- given (trimmed by `soc contact`); the database only refuses a blank one.
 --
 -- ONE ADDRESS BELONGS TO ONE PERSON: contact_points_channel_address_uniq is unique on
@@ -606,3 +607,19 @@ WHERE p.network ~ '^[a-z][a-z0-9_-]*$'
   AND NOT EXISTS (SELECT 1 FROM contact_points cp WHERE cp.person = p.id AND cp.channel = p.network)
 ORDER BY p.created_at, p.id
 ON CONFLICT DO NOTHING;
+
+-- CHANNEL FOREIGN KEY: `contact_points.channel` references channels(name), the same vocabulary the
+-- four `network` columns take (see the swap after the channels table). Last in the file because the
+-- backfill above must have run first. Two statements, both idempotent:
+--   * REGISTER what is already stored. Every channel a contact point already holds (e.g. `phone`,
+--     filed while the column was free text) becomes a `channels` row, label = name, so the foreign key
+--     can never fail on, or change the meaning of, stored data. DO NOTHING keeps an existing row's
+--     label, the seeds' included.
+--   * drop-then-add, the pattern of the four `*_network_fkey` constraints: a constraint of the target
+--     name is dropped before it is re-added, so a fresh database and an upgraded one end with the same
+--     constraint set.
+INSERT INTO channels (name, label)
+SELECT DISTINCT channel, channel FROM contact_points
+ON CONFLICT (name) DO NOTHING;
+ALTER TABLE contact_points DROP CONSTRAINT IF EXISTS contact_points_channel_fkey;
+ALTER TABLE contact_points ADD CONSTRAINT contact_points_channel_fkey FOREIGN KEY (channel) REFERENCES channels(name);

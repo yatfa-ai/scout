@@ -88,6 +88,8 @@ before(async () => {
   dbUrl = u.toString();
   const migrated = await soc(['migrate']);
   assert.equal(migrated.code, 0, `soc migrate failed:\n${migrated.output}`);
+  // `phone` is not a seed channel; a contact point on it needs its `channels` row first (contact_points_channel_fkey).
+  await sql(`insert into channels (name, label) values ('phone', 'Phone') on conflict (name) do nothing`);
 });
 after(async () => {
   fs.rmSync(seedDir, { recursive: true, force: true });

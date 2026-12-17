@@ -415,7 +415,8 @@ class ContactPoints(models.Model):
 
     Written by hand to the same conventions as `Templates`. `schema.sql` says
     what the table is: `person` names the people row the address belongs to,
-    `channel` is the free-form lowercase channel name (`email`, ...), and an
+    `channel` is a lowercase channel name that is a row of `channels`
+    (`contact_points_channel_fkey`; `email`, ...), and an
     address belongs to exactly one person (`contact_points_channel_address_uniq`,
     unique on the channel and the lower-cased address). `status` is the contact
     point's own state and nothing sets it automatically; `soc contact` owns the
