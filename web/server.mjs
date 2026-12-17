@@ -95,9 +95,18 @@ const PRIOR_CONTACT_SQL = `
               left join campaigns c2 on c2.id = d2.campaign_id
              where i2.person = d.target_person
              group by i2.direction, c2.name) g`;
+// `person_channels` is the "Reached on" source the people and leads legs serve (people.network
+// union every contact_points.channel of the person, ANY status, distinct, sorted) as a correlated
+// subselect on `pe`: no join, so no fan-out. The card's recipient reads «for Ann (email, linkedin)»
+// from it, falling back to `person_network` (kept unchanged) when it is empty; a draft naming
+// nobody has no `pe` row, so `person_name` is null and the array is empty.
 const WAITING_SQL = `
   select d.*, pe.name as person_name,
          pe.network as person_network,
+         coalesce((select array_agg(distinct u.channel order by u.channel)
+                     from (select pe.network as channel
+                           union select cp.channel from contact_points cp where cp.person = pe.id) u
+                    where u.channel is not null), '{}') as person_channels,
          c.name as campaign_name,
          e.earlier as earlier,
          c.status as campaign_status,
