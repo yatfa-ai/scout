@@ -620,7 +620,7 @@ calendar date (`2027-02-30` is refused, not rolled into March).
 
 `soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]` is read-only and prints a JSON
 array, one row per lead, oldest stage first (`stage_at`, then `id`): `id` (the lead id, a string), `person`, `name`,
-`network`, `stage`, `stage_at`, `days_in_stage` (whole days on the database clock), `deferred_until` (the return date as `YYYY-MM-DD`
+`network`, `channels` (every channel the person is reached on: `network` plus their contact points' channels, sorted, distinct, a bounced address included), `stage`, `stage_at`, `days_in_stage` (whole days on the database clock), `deferred_until` (the return date as `YYYY-MM-DD`
 text; `null` unless the lead is deferred with a date), `days_until_due` (that date minus the database's current
 date, negative = overdue; `null` with no date; `soc due-back` is the windowed read, these two only show the date
 beside the stage), `open_drafts` (drafts addressed
@@ -639,7 +639,7 @@ interaction, with no sent draft, is not seen. Storage readout only; not part of 
 
 `soc due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]` is read-only and answers "who is due back in
 this window" with one JSON array, earliest first (`deferred_until`, then `id`): `id` (the lead id, a string), `person`,
-`name`, `network`, `stage_at`, `deferred_until` (plain `YYYY-MM-DD` text), `days_until_due` (`deferred_until` minus
+`name`, `network`, `channels` (as in `soc leads`), `stage_at`, `deferred_until` (plain `YYYY-MM-DD` text), `days_until_due` (`deferred_until` minus
 the database's current date; negative means overdue), `pain`, `next_step` and `suppressed` (a contact point of the
 person is `bounced` or `opted_out`; the lead is still listed). `--from` and `--until` are inclusive real calendar
 dates (`2027-02-30` is exit 2, as is `--from` after `--until`). With neither flag the window is "due today or
