@@ -165,9 +165,9 @@ class DueBackColumnTest(unittest.TestCase):
         self.assertNotRegex(changelist, r'\d{4}-\d\d-\d\d, (in \d+ d|today|\d+ d overdue)')
 
     def test_the_column_header_sorts_by_the_stored_date(self):
-        # Column 6 of the changelist is 'due back' (the action checkbox is column 0).
+        # Column 7 of the changelist is 'due back' (the action checkbox is column 0).
         order = ['overdue', 'today', 'soon', 'edge30', 'later']
-        for sort, expected in (('6', order), ('-6', order[::-1])):
+        for sort, expected in (('7', order), ('-7', order[::-1])):
             pages = _pages(query=f'?o={sort}&stage__exact=deferred')
             self.assertEqual(pages['status'], 200)
             positions = {k: pages['changelist'].index(PEOPLE[k]) for k in order}

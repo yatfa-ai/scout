@@ -123,8 +123,8 @@ LIST_DISPLAY = {
         'created_at', 'addon_name',
     ],
     'Leads': [
-        'id', 'person', 'person_profile_link', 'stage', 'in_stage', 'due_back', 'person_headline',
-        'pain_preview', 'next_step', 'created_at', 'updated_at',
+        'id', 'person', 'person_profile_link', 'reached_on', 'stage', 'in_stage', 'due_back',
+        'person_headline', 'pain_preview', 'next_step', 'created_at', 'updated_at',
     ],
     # "Sent"'s own anchor: `url_link` REPLACES the plain `url` column it used
     # to carry, so the address the pane makes clickable is clickable here too.

@@ -33,7 +33,8 @@ questions: `network` ("filed on", `people.network` alone) and `reached on`
 `soc people --network` answers). `reached on` offers the channels of the `channels`
 table, which every contact point's channel is a row of (`contact_points_channel_fkey`).
 The People changelist also prints that same union per row in a read-only `reached on`
-column beside `network` (`PeopleAdmin.reached_on`).
+column beside `network` (`PeopleAdmin.reached_on`), and the Leads changelist carries the
+same union (`LeadsAdmin.reached_on`) from the same function.
 
 They also carry that screen's *click-through* (`_link`). The parity reference
 puts six anchors in front of the operator, and five of them belong to tables
@@ -535,23 +536,42 @@ def _last_sent_at():
     )
 
 
-def _contact_channels():
-    """The distinct channels of the outer `People` row's contact points, comma-joined.
+def _contact_channels(outer='pk'):
+    """The distinct channels of the outer row's person's contact points, comma-joined.
 
     A correlated `StringAgg(distinct=True)` over `contact_points.channel`: one subquery,
     no join, so a person with several contact points is still one row and costs no query
     per row. Any contact-point status counts (`bounced` and `opted_out` too), as in
-    `ContactChannelFilter`. NULL for a person with no contact point. `PeopleAdmin.reached_on`
-    splits it on the comma, which a channel name (a row of the `channels` table) never holds.
+    `ContactChannelFilter`. NULL for a person with no contact point. `_reached_on` splits it
+    on the comma, which a channel name (a row of the `channels` table) never holds.
+
+    `outer` names the outer column holding the person's id: `'pk'` for `People` (the
+    default), `'person'` for `Leads`. Its two consumers are `PeopleAdmin.reached_on` and
+    `LeadsAdmin.reached_on`.
     """
     return Subquery(
-        ContactPoints.objects.filter(person=OuterRef('pk'))
+        ContactPoints.objects.filter(person=OuterRef(outer))
         .order_by()
         .values('person')
         .annotate(_channels=StringAgg('channel', ',', distinct=True))
         .values('_channels'),
         output_field=TextField(),
     )
+
+
+def _reached_on(network, contact_channels):
+    """Every channel a person is reached on: `people.network` UNION their contact points'.
+
+    Distinct, sorted, comma-joined, names as stored; never empty while the person's network
+    is set (the network they are filed on is always a member). `contact_channels` is the
+    comma-joined `_contact_channels` annotation (None or empty for no contact point). The
+    one function behind `PeopleAdmin.reached_on` and `LeadsAdmin.reached_on`, so the two
+    columns cannot drift; it matches the Node screen's "Reached on" line.
+    """
+    channels = {c for c in (contact_channels or '').split(',') if c}
+    if network:
+        channels.add(network)
+    return ', '.join(sorted(channels))
 
 
 def _awaiting_reply_people():
@@ -1297,12 +1317,10 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         the person is filed on is always a member. Any contact-point status counts
         (`bounced` and `opted_out` too), matching `ContactChannelFilter`. The contact-point
         half is the `contact_channels` annotation (`_contact_channels`), so the column costs
-        no query per row. Not sortable: it is a union of two sources, not a column.
+        no query per row. Not sortable: it is a union of two sources, not a column. Shares
+        `_reached_on` with `LeadsAdmin.reached_on`, so the People and Leads columns cannot drift.
         """
-        channels = {c for c in (getattr(obj, 'contact_channels', None) or '').split(',') if c}
-        if obj.network:
-            channels.add(obj.network)
-        return ', '.join(sorted(channels))
+        return _reached_on(obj.network, getattr(obj, 'contact_channels', None))
 
     @admin.display(description='profile', ordering='profile')
     def profile_link(self, obj):
@@ -2560,6 +2578,7 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'id',
         'person',
         'person_profile_link',
+        'reached_on',
         'stage',
         'in_stage',
         'due_back',
@@ -2595,6 +2614,9 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         `due_back_in` is `deferred_until - CAST(now() AS date)`, the same arithmetic as
         `soc due-back`'s `days_until_due`, on the database clock and calendar day (the
         connection runs in UTC), NULL when the lead has no date. Positive is in the future.
+
+        `contact_channels` is the person's contact-point channels, comma-joined (`_contact_channels`
+        correlated on the lead's `person` column), read by the `reached_on` column in the same statement.
         """
         return (
             super()
@@ -2607,6 +2629,7 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
                     F('deferred_until') - Cast(Now(), DateField()),
                     output_field=DurationField(),
                 ),
+                contact_channels=_contact_channels('person'),
             )
         )
 
@@ -2654,6 +2677,17 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         anchors the person's profile and nothing else.
         """
         return _link(obj.person.profile, 'profile')
+
+    @admin.display(description='reached on')
+    def reached_on(self, obj):
+        """Every channel the lead's person is reached on: their network UNION their contact points'.
+
+        The Node Leads tab's "Reached on" line: distinct, sorted, comma-joined, any contact-point
+        status counted. The network comes off the related `people` row (`list_select_related`) and
+        the contact-point half is the `contact_channels` annotation, so no query per row. Not
+        sortable. Shares `_reached_on` with `PeopleAdmin.reached_on`.
+        """
+        return _reached_on(obj.person.network, getattr(obj, 'contact_channels', None))
 
     @admin.display(description='headline', ordering='person__headline')
     def person_headline(self, obj):
