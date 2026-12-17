@@ -196,6 +196,26 @@ test('list shows the stored lead with its stage and the person it belongs to', {
   assert.equal(listed.length, 1);
   assert.equal(listed[0].stage, 'talking');
   assert.equal(listed[0].name, 'Test', 'list joins people, so the contact name should come back');
+  assert.equal(listed[0].network, 'linkedin', 'network keeps printing people.network');
+  assert.deepEqual(listed[0].channels, ['linkedin'], 'a person with no contact points is reached on their network alone');
+});
+
+test('list gives a person with two contact points one row whose channels are network plus contact points, sorted', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`insert into contact_points (person, channel, address, status) values
+             ($1, 'linkedin', 'https://linkedin.example/in/test', 'active'),
+             ($1, 'email', 'test@example.com', 'bounced')`, [PERSON_ID]);
+  try {
+    const r = await lead(['list']);
+    assert.equal(r.code, 0, `lead list failed:\n${r.output}`);
+    const listed = JSON.parse(r.stdout);
+    assert.equal(listed.length, 1, 'several contact points must not multiply the lead row');
+    assert.equal(listed[0].network, 'linkedin', 'network still prints people.network alone');
+    assert.deepEqual(listed[0].channels, ['email', 'linkedin'],
+      'channels is the distinct sorted union of network and contact-point channels, any status');
+  } finally {
+    await sql('delete from contact_points where person = $1', [PERSON_ID]);
+  }
 });
 
 test('add for the same person updates the existing lead instead of inserting a second one (upsert)', { timeout: 60_000 }, async t => {

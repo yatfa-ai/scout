@@ -599,6 +599,7 @@ shows a "Due back" line on the lead card (the date and "in N d", "today" or "N d
 
 `leads.stage_at` says since when the lead has been at its current stage; `lead.mjs list` shows it, and so do `soc leads`, the `lead` key of `soc dossier`, the
 in-stage column of the Django Leads pane and the web screen's Leads tab.
+`lead.mjs list` also prints a `channels` key beside `network`: the person's network plus every contact point's channel (any status), distinct and sorted, as `soc leads` prints it; `network` still prints `people.network` alone.
 The database sets it (a trigger on `leads`): it moves when the stage changes and at no other time,
 so re-running `add` with the same stage, saving a lead in the Django admin, or editing `pain` /
 `next_step` leaves it alone, and no writer can set it by hand. For leads that existed before the
@@ -607,7 +608,7 @@ a history: it keeps no earlier stages, so the date a connection request was sent
 lead is `connected`. Remembering every stage change would need a history table, which does not exist yet.
 
 ```sh
-node bin/lead.mjs list                                      # leads by funnel stage
+node bin/lead.mjs list                                      # leads by funnel stage (with `channels`: network + contact points)
 node bin/lead.mjs add --person <people-id> [--stage --url --pain --next]
 node bin/lead.mjs stage <id> --stage <stage>                # move a lead to another stage
 node bin/lead.mjs stage <id> --stage deferred --until 2027-03-01   # park until the day they gave
