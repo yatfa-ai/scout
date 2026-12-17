@@ -130,7 +130,7 @@ VOLUME_INTERACTION_PREFIX = 'zz-follow-up-in-'
 
 # `PeopleAdmin.list_display`, one cell per column after the action checkbox.
 PEOPLE_COLUMNS = [
-    'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status', 'turn',
+    'id', 'name', 'profile_link', 'network', 'reached_on', 'headline_preview', 'segment', 'status', 'turn',
     'last_sent', 'interaction_count', 'first_seen', 'researched_at', 'job_hunting_state',
     'created_at', 'addon_name',
 ]

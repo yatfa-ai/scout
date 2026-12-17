@@ -118,7 +118,7 @@ LIST_DISPLAY = {
         'topic', 'answer_preview', 'status',
     ],
     'People': [
-        'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status',
+        'id', 'name', 'profile_link', 'network', 'reached_on', 'headline_preview', 'segment', 'status',
         'turn', 'last_sent', 'interaction_count', 'first_seen', 'researched_at', 'job_hunting_state',
         'created_at', 'addon_name',
     ],

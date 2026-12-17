@@ -301,6 +301,7 @@ PEOPLE_COLUMNS = [
     'name',
     'profile_link',
     'network',
+    'reached_on',
     'headline_preview',
     'segment',
     'status',

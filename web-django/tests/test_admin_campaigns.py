@@ -210,7 +210,7 @@ PROGRESS_COLUMNS = ('draft_count', 'awaiting_decision_count', 'sent_count')
 # that changelist is pinned in `tests/test_admin_whose_turn.py`; this module only
 # follows the links the campaigns pane draws into it.
 PEOPLE_COLUMNS = [
-    'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status', 'turn', 'last_sent',
+    'id', 'name', 'profile_link', 'network', 'reached_on', 'headline_preview', 'segment', 'status', 'turn', 'last_sent',
     'interaction_count', 'first_seen', 'researched_at', 'job_hunting_state', 'created_at',
     'addon_name',
 ]
