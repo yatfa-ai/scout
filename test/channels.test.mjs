@@ -186,7 +186,7 @@ test('soc migrate seeds exactly the four channels with labels, and a second migr
     assert.deepEqual(await rows(), before, 'the second migrate must leave the vocabulary unchanged');
   });
 
-test('the four network columns carry exactly four named foreign keys to channels and no *_network_check',
+test('the four network columns and contact_points.channel carry exactly five named foreign keys to channels and no *_network_check',
   { timeout: 60_000 }, async t => {
     if (!dbUrl) return t.skip(dbNeeded);
     // The named constraint is part of the contract: an operator reading pg_constraint must be able
@@ -196,11 +196,12 @@ test('the four network columns carry exactly four named foreign keys to channels
                             where contype = 'f' and confrelid = 'channels'::regclass
                             order by conname`);
     assert.deepEqual(fks, [
+      { conname: 'contact_points_channel_fkey', tbl: 'contact_points' },
       { conname: 'drafts_network_fkey', tbl: 'drafts' },
       { conname: 'interactions_network_fkey', tbl: 'interactions' },
       { conname: 'people_network_fkey', tbl: 'people' },
       { conname: 'templates_network_fkey', tbl: 'templates' },
-    ], 'exactly the four enforced tables must reference channels, each by its named key');
+    ], 'exactly the four enforced tables and contact_points must reference channels, each by its named key');
 
     const checks = await sql(`select conrelid::regclass::text as tbl, conname
                                 from pg_constraint
@@ -223,7 +224,11 @@ test('a fresh database and an upgraded one end with identical constraint sets',
     const blockEndMarker = 'ALTER TABLE templates ADD CONSTRAINT templates_network_fkey FOREIGN KEY (network) REFERENCES channels(name);';
     const blockEnd = schema.indexOf(blockEndMarker);
     assert.ok(blockStart >= 0 && blockEnd > blockStart, 'could not locate the channels block in schema.sql');
-    const oldSchema = schema.slice(0, blockStart) + schema.slice(blockEnd + blockEndMarker.length);
+    // The contact_points foreign key block is the last thing in the file and needs the channels table, so
+    // the old file lacks it too.
+    const contactFkStart = schema.indexOf('-- CHANNEL FOREIGN KEY:');
+    assert.ok(contactFkStart > blockEnd, 'could not locate the contact_points channel block in schema.sql');
+    const oldSchema = schema.slice(0, blockStart) + schema.slice(blockEnd + blockEndMarker.length, contactFkStart);
 
     const freshDb = `scout_channels_fresh_${process.pid}`;
     const upgradedDb = `scout_channels_upgraded_${process.pid}`;
@@ -237,6 +242,10 @@ test('a fresh database and an upgraded one end with identical constraint sets',
       // A row from before the slice: the upgrade must keep it, and the FK add must accept it.
       await applyTo(upgradedDb,
         `insert into people (id, name, network) values ('upgrade-survivor', 'Upgrade Survivor', 'linkedin')`);
+      // A contact point on a channel the old schema allowed freely (and the seed lacks): the upgrade must
+      // register it, so the new foreign key validates and the row survives.
+      await applyTo(upgradedDb,
+        `insert into contact_points (person, channel, address) values ('upgrade-survivor', 'phone', '+10000000000')`);
       await applyTo(upgradedDb, schema);
 
       // Both sides read their own database (dbUrl stays the main scratch database); the fingerprint
@@ -250,7 +259,8 @@ test('a fresh database and an upgraded one end with identical constraint sets',
           return (await c.query(`select conname, contype, pg_get_constraintdef(oid) as def
                                    from pg_constraint
                                   where conrelid in ('people'::regclass, 'drafts'::regclass,
-                                                     'interactions'::regclass, 'templates'::regclass)
+                                                     'interactions'::regclass, 'templates'::regclass,
+                                                     'contact_points'::regclass)
                                   order by conname`)).rows;
         } finally {
           await c.end();
@@ -271,9 +281,10 @@ test('a fresh database and an upgraded one end with identical constraint sets',
       assert.deepEqual(channels, [
         { name: 'email', label: 'Email' },
         { name: 'linkedin', label: 'LinkedIn' },
+        { name: 'phone', label: 'phone' },
         { name: 'reddit', label: 'Reddit' },
         { name: 'x', label: 'X' },
-      ], 'the upgrade path must seed the vocabulary too');
+      ], 'the upgrade path must seed the vocabulary too, and register a channel a stored contact point already used');
     } finally {
       await dropDb(freshDb);
       await dropDb(upgradedDb);
@@ -382,4 +393,49 @@ test('export -> truncate -> import keeps a custom channel and the person on it, 
     assert.equal(rerun.code, 0, `the restore must stay re-runnable:\n${rerun.output}`);
     assert.deepEqual(await sql(`select name, label from channels order by name`), restored,
       'a re-run must leave the vocabulary exactly as the first restore left it');
+  });
+
+test('contact_points.channel is a foreign key to channels: an unknown channel is refused by name, a channel row is accepted',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    await sql(`insert into people (id, name, network) values ('cp-fk-person', 'CP FK', 'linkedin')`);
+    const file = channel => sql(
+      `insert into contact_points (person, channel, address) values ('cp-fk-person', $1, $2)`,
+      [channel, `${channel}-addr@example.org`]);
+    await assert.rejects(file('emial'), /contact_points_channel_fkey/, 'a typo of email must be refused by the foreign key');
+    assert.deepEqual(await sql(`select 1 from contact_points where channel = 'emial'`), [], 'nothing was written');
+    await file('email'); // the positive control: only the name differs
+    await sql(`insert into channels (name, label) values ('matrix', 'Matrix') on conflict (name) do nothing`);
+    await file('matrix');
+    const [def] = await sql(`select pg_get_constraintdef(oid) as def from pg_constraint where conname = 'contact_points_channel_fkey'`);
+    assert.match(def.def, /FOREIGN KEY \(channel\) REFERENCES channels\(name\)/);
+    // The lowercase-token CHECK is kept beside the key.
+    await assert.rejects(file('Email'), /check|fkey/i);
+  });
+
+test('a stored contact point on a channel the table lacks survives the migrate: it is registered as a row, and a second migrate is a no-op',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    // The pre-slice shape: no key, so a free token can be stored.
+    await sql(`insert into people (id, name, network) values ('cp-old-person', 'CP Old', 'linkedin')`);
+    await sql(`alter table contact_points drop constraint contact_points_channel_fkey`);
+    await sql(`insert into contact_points (person, channel, address) values ('cp-old-person', 'phone', '+10000000001')`);
+    await sql(`delete from channels where name = 'phone'`);
+
+    const first = await soc(['migrate']);
+    assert.equal(first.code, 0, `soc migrate failed:\n${first.output}`);
+    assert.deepEqual(await sql(`select name, label from channels where name = 'phone'`), [{ name: 'phone', label: 'phone' }],
+      'the stored channel must become a channels row, label = name');
+    assert.deepEqual(await sql(`select address from contact_points where channel = 'phone'`), [{ address: '+10000000001' }],
+      'the stored contact point must survive');
+    const catalog = () => sql(`select conname, pg_get_constraintdef(oid) as def from pg_constraint
+                                where conrelid = 'contact_points'::regclass order by conname`);
+    const afterFirst = await catalog();
+    assert.ok(afterFirst.some(c => c.conname === 'contact_points_channel_fkey'), 'the key is back');
+    const channelsFirst = await sql('select name, label from channels order by name');
+
+    const second = await soc(['migrate']);
+    assert.equal(second.code, 0, `the second soc migrate failed:\n${second.output}`);
+    assert.deepEqual(await catalog(), afterFirst, 'the second migrate must leave the constraint set unchanged');
+    assert.deepEqual(await sql('select name, label from channels order by name'), channelsFirst, 'and the vocabulary unchanged');
   });

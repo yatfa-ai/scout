@@ -20,8 +20,9 @@ Claims, each the behaviour rather than a configuration tuple:
   4. `?channel=` and `?channel=nonsense` narrow nothing and render 200 (a
      redirect would mean the parameter was not claimed);
   5. the sidebar section "reached on" lists the `channels` table's labels in the
-     table's order, an operator-added channel included, and a contact point on a
-     channel with no `channels` row (`phone`) is not offered;
+     table's order, an operator-added channel included (`contact_points.channel`
+     is a foreign key to it, so a contact point cannot sit on a channel the table
+     lacks);
   6. a channel the operator added matches through a contact point too;
   7. it composes with the `whose turn` filter and leaves the plain `network`
      filter answering from `people.network` alone;
@@ -57,7 +58,7 @@ B = 'em:b'  # filed on email, no contact point
 C = 'li:c'  # filed on linkedin, nothing else
 D = 'li:d'  # filed on linkedin, two email contact points
 E = 'li:e'  # filed on linkedin, a BOUNCED email contact point only
-F = 'x:f'  # filed on x, an operator-added `mastodon` contact point and a `phone` one
+F = 'x:f'  # filed on x, an operator-added `mastodon` contact point and an operator-added `phone` one
 G = 'li:g'  # filed on linkedin, an email contact point, and a message from them
 
 NAMES = {
@@ -232,7 +233,10 @@ def _seed():
     _contact(D, 'email', 'active', 'two')
     _contact(E, 'email', 'bounced')
     _contact(F, MASTODON, 'active')
-    # A channel the `channels` table has no row for: stored, never offered.
+    # A second operator-added channel; its row comes first (the contact_points foreign key).
+    database.sql(
+        'insert into channels (name, label) values (%s, %s)', ('phone', 'Phone (ops)')
+    )
     _contact(F, 'phone', 'active')
     _contact(G, 'email', 'opted_out')
     # G wrote to us last: `?turn=me` selects G among these people.
@@ -327,16 +331,19 @@ class ContactChannelFilterTest(unittest.TestCase):
         # F is filed on x, so only the contact point can put them under mastodon.
         self.assertEqual(self.ids_of(self.changelist(f'?channel={MASTODON}')), [F])
 
+    def test_a_second_operator_added_channel_matches_through_a_contact_point(self):
+        self.assertEqual(self.ids_of(self.changelist('?channel=phone')), [F])
+
     def test_an_empty_or_unknown_value_narrows_nothing_and_renders(self):
-        for query in ('?channel=', '?channel=nonsense', '?channel=phone'):
+        for query in ('?channel=', '?channel=nonsense'):
             with self.subTest(query=query):
                 self.assertEqual(self.ids_of(self.changelist(query)), EVERYONE)
 
-    def test_the_sidebar_lists_the_channels_table_labels_and_no_contact_point_only_channel(self):
+    def test_the_sidebar_lists_the_channels_table_labels_operator_added_ones_included(self):
         choices = self.section(self.changelist(), 'reached on')['choices']
         labels = [c['label'] for c in choices if c['label'] != 'All']
         self.assertIn('Mastodon (ops)', labels)
-        self.assertNotIn('phone', [label.lower() for label in labels])
+        self.assertIn('Phone (ops)', labels)
         rows = database.sql('select label from channels order by name')
         self.assertEqual(labels, [r['label'] for r in rows])
         hrefs = {c['label']: c['href'] for c in choices}

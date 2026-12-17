@@ -157,6 +157,17 @@ try {
   }
   await cli.query(`select setval(pg_get_serial_sequence('posts','id'), max(id)) from posts having max(id) is not null`);
 
+  // The channel vocabulary, read ONCE, before the contact_points leg, for it, the templates leg and the interactions leg
+  // further down, through lib/channels.mjs#channelNames on the importer's own transaction client -- so the
+  // answer carries every channel the channels leg above restored out of the dump, and a channel
+  // that exists only in channels.jsonl is a valid `network` for the operator rows this run writes.
+  // A row WITH an id is a restore and bypasses the list (the foreign key on the column is the
+  // database's own word; the contact_points leg registers a channel it names that the list lacks, which
+  // pushes it onto this array); the list below is what an operator-written row is checked against before
+  // it is written, so a bad one is a readable rollback naming the line and never a raw FK error.
+  const cliRows = async (text, params = []) => (await cli.query(text, params)).rows;
+  const channels = await channelNames(cliRows);
+
   // contact points after people: contact_points.person points at them. A record WITH an id is a
   // restore: ids are kept, the sequence moves past them, and EVERY column rides in the explicit list
   // because `soc export` is `select *` -- a column left out here is dropped on restore with exit 0
@@ -165,8 +176,10 @@ try {
   //
   // A record WITHOUT an id is one the operator wrote (README: "Importing your own records"): `person`,
   // `channel` and `address` are required, `status` defaults to active, label and reason to NULL. It
-  // is checked BEFORE it is written and names its line: an unknown person (not in people.jsonl and
-  // not in this database) rolls the whole import back, and so does an address (channel plus
+  // is checked BEFORE it is written and names its line: a channel that is not a row of `channels`
+  // (nor in channels.jsonl) rolls the whole import back, listing the table's rows, as the templates and
+  // interactions legs do; so does an unknown person (not in people.jsonl and
+  // not in this database), and so does an address (channel plus
   // lower(address)) already owned by ANOTHER person, naming both. It is inserted by that key with
   // `do nothing`, so a re-run inserts 0 and a contact point already in this database is kept as the
   // operator has it. `addon` (an add-on name) must be in addons.jsonl (the first leg) or already
@@ -177,6 +190,14 @@ try {
   let skippedContacts = 0;
   for (const { line, row: r } of readLines('contact_points')) {
     if (r.id != null) {
+      // A restore record's channel must be a `channels` row (contact_points_channel_fkey). A dump
+      // written under the old schema may hold a channel the dump's channels.jsonl lacks (`phone`, a
+      // free token then), so it is registered first (label = name, as the schema's own upgrade does)
+      // and an old backup restores whole. A shape the channels CHECK refuses still fails the import.
+      if (typeof r.channel === 'string' && !channels.includes(r.channel)) {
+        await cli.query(`insert into channels (name,label) values ($1,$1) on conflict (name) do nothing`, [r.channel]);
+        channels.push(r.channel);
+      }
       await cli.query(
         `insert into contact_points (id,person,channel,address,label,status,status_reason,created_at,addon)
          values ($1,$2,$3,$4,$5,$6,$7,coalesce($8::timestamptz,now()),$9) on conflict (id) do nothing`,
@@ -197,6 +218,7 @@ try {
       throw new Error(`${where}: add-on "${r.addon}" is not in addons.jsonl and not in this database`);
     }
     if (!/^[a-z][a-z0-9_-]*$/.test(r.channel)) throw new Error(`${where}: channel "${r.channel}": expected a lowercase token matching [a-z][a-z0-9_-]*`);
+    if (!channels.includes(r.channel)) throw new Error(`${where}: channel "${r.channel}": expected ${channels.join(', ')}`);
     const status = r.status ?? 'active';
     if (!CONTACT_STATUSES.includes(status)) throw new Error(`${where}: status "${status}": expected ${CONTACT_STATUSES.join(', ')}`);
     if (!(await cli.query(`select 1 from people where id = $1`, [r.person])).rows.length) {
@@ -251,16 +273,6 @@ try {
     }
   }
   await cli.query(`select setval(pg_get_serial_sequence('campaigns','id'), max(id)) from campaigns having max(id) is not null`);
-
-  // The channel vocabulary, read ONCE for the templates leg below and the interactions leg further
-  // down, through lib/channels.mjs#channelNames on the importer's own transaction client -- so the
-  // answer carries every channel the channels leg above restored out of the dump, and a channel
-  // that exists only in channels.jsonl is a valid `network` for the operator rows this run writes.
-  // A row WITH an id is a restore and bypasses the list (the foreign key on the column is the
-  // database's own word); the list below is what an operator-written row is checked against before
-  // it is written, so a bad one is a readable rollback naming the line and never a raw FK error.
-  const cliRows = async (text, params = []) => (await cli.query(text, params)).rows;
-  const channels = await channelNames(cliRows);
 
   // templates after campaigns: templates.campaign_id points at them.
   //

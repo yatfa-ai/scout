@@ -280,6 +280,10 @@ def setUpModule():
                values (%s, 'email', 'boris@example.com', 'bounced', %s)""",
             (BORIS, LONG_REASON),
         )
+        # contact_points.channel is a foreign key to channels(name): the channel row first.
+        database.sql(
+            "insert into channels (name, label) values ('phone', 'Phone') on conflict (name) do nothing"
+        )
         database.sql(
             """insert into contact_points (person, channel, address, status, status_reason)
                values (%s, 'phone', '+49 30 1234567', 'opted_out', 'asked us to stop')""",

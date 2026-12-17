@@ -138,6 +138,8 @@ before(async () => {
   restoreUrl = dsnFor(RESTORE_DB);
   assert.equal((await soc(['migrate'])).code, 0);
   assert.equal((await run(socPath, ['migrate'], restoreUrl)).code, 0);
+  // `phone` and `sms` are not seed channels; a contact point on either needs its `channels` row first (contact_points_channel_fkey).
+  await sql(`insert into channels (name, label) values ('phone', 'Phone'), ('sms', 'SMS') on conflict (name) do nothing`);
   assert.equal((await soc(['person', '--id', 'ann', '--name', 'Ann', '--network', 'linkedin'])).code, 0);
   assert.equal((await soc(['person', '--id', 'bob', '--name', 'Bob', '--network', 'linkedin'])).code, 0);
   for (const name of ['importer-a', 'importer-b']) {

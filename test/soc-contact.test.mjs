@@ -166,6 +166,8 @@ before(async () => {
   restoreUrl = dsnFor(RESTORE_DB);
   const migrated = await soc(['migrate']);
   assert.equal(migrated.code, 0, `soc migrate failed:\n${migrated.output}`);
+  // `phone` and `sms` are not seed channels; a contact point on either needs its `channels` row first (contact_points_channel_fkey).
+  await sql(`insert into channels (name, label) values ('phone', 'Phone'), ('sms', 'SMS') on conflict (name) do nothing`);
 });
 
 after(async () => {
@@ -355,4 +357,55 @@ test('bad operator records (a bad status, a blank address) roll back naming the 
   const blank = await importDir([{ person: 'ann', channel: 'email', address: '  ' }]);
   assert.equal(blank.code, 1, blank.output);
   assert.match(blank.stderr, /address/);
+});
+
+// --- the channel is a row of `channels` (contact_points_channel_fkey) ---------
+
+test('soc contact refuses a channel the channels table lacks (exit 2, naming its rows, nothing written); a channel inserted as a row is accepted', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const before = await points();
+  const typo = await contact('ann', 'emial', 'typo@example.org');
+  assert.equal(typo.code, 2, typo.output);
+  assert.equal(typo.stdout, '');
+  assert.match(typo.stderr, /--channel "emial": expected .*\bemail\b.*\blinkedin\b/, 'the refusal names the table rows');
+  assert.deepEqual(await points(), before, 'nothing was written');
+  assert.deepEqual(await sql(`select 1 from channels where name = 'emial'`), [], 'a typo did not mint a channel');
+
+  await sql(`insert into channels (name, label) values ('signal', 'Signal') on conflict (name) do nothing`);
+  const ok = await contact('ann', 'signal', '+10000000099');
+  assert.equal(ok.code, 0, ok.output);
+  assert.equal(json(ok).inserted, true);
+  assert.equal((await sql(`select count(*)::int n from contact_points where channel = 'signal'`))[0].n, 1);
+});
+
+test('a dump row carrying an id restores a channel its channels.jsonl lacks (an old backup holding phone); an id-less record naming an unknown channel is refused naming its line', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scout-contact-oldbackup-'));
+  try {
+    const write = (name, rows) => fs.writeFileSync(path.join(dir, `${name}.jsonl`), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+    // channels.jsonl: only the seeds, as a backup written before the foreign key would carry them.
+    write('channels', [{ name: 'email', label: 'Email', created_at: '2026-01-01T00:00:00Z' }]);
+    write('contact_points', [{ id: 9001, person: 'ann', channel: 'fax', address: '+1-fax', label: null, status: 'active',
+      status_reason: null, created_at: '2026-01-02T00:00:00Z', addon: null }]);
+    const restored = await run(importPath, ['--dir', dir], restoreUrl);
+    assert.equal(restored.code, 0, `an old backup must restore whole:\n${restored.output}`);
+    assert.deepEqual(await sql(`select channel, address from contact_points where id = 9001`, [], restoreUrl), [{ channel: 'fax', address: '+1-fax' }]);
+    assert.deepEqual(await sql(`select name, label from channels where name = 'fax'`, [], restoreUrl), [{ name: 'fax', label: 'fax' }],
+      'the channel was registered, label = name');
+    const again = await run(importPath, ['--dir', dir], restoreUrl);
+    assert.equal(again.code, 0, `a re-run stays harmless:\n${again.output}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  const before = await points(restoreUrl);
+  const bad = await importDir([
+    { person: 'ann', channel: 'email', address: 'fine-too@example.org' },
+    { person: 'ann', channel: 'telepathy', address: 'mind' },
+  ]);
+  assert.equal(bad.code, 1, bad.output);
+  assert.match(bad.stderr, /contact_points\.jsonl line 2/);
+  assert.match(bad.stderr, /channel "telepathy": expected .*\bemail\b/);
+  assert.deepEqual(await points(restoreUrl), before, 'the whole import rolled back');
+  assert.deepEqual(await sql(`select 1 from channels where name = 'telepathy'`, [], restoreUrl), []);
 });
