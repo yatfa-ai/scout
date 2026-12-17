@@ -777,3 +777,44 @@ test('GET /api/state carries each person\'s last direction, open-draft flag and 
       await sql('delete from people where id = any($1)', [people.map(pid)]);
     }
   });
+
+// The `people` leg's `channels` key (the Node People pane's "Reached on" column): the person's
+// distinct channels — `people.network` plus every `contact_points.channel`, in ANY status — as a
+// text[] sorted by channel name, built in the leg's own statement (one row per person, no fan-out).
+// Seeded:
+//   P — network 'linkedin', an active `email` contact point, a bounced `x` one, and a second `email`
+//       one (a duplicate channel)                        -> ['email', 'linkedin', 'x']
+//   Q — network 'linkedin' with only the backfilled contact point on it -> ['linkedin']
+//   R — network 'linkedin', one opted_out `reddit` point  -> ['linkedin', 'reddit']
+test('GET /api/state carries each person\'s distinct channels (network plus every contact point, any status), sorted, one row per person',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const pid = k => `tc-${process.pid}-${k}`;
+    const people = ['P', 'Q', 'R'];
+    const point = (k, channel, address, status) => sql(
+      `insert into contact_points (person, channel, address, status) values ($1, $2, $3, $4)`,
+      [pid(k), channel, `${address}-${process.pid}`, status]);
+    try {
+      for (const k of people) {
+        await sql(`insert into people (id, name, network) values ($1, $2, 'linkedin')`, [pid(k), `Person ${k}`]);
+      }
+      await point('P', 'email', 'p-one@example.test', 'active');
+      await point('P', 'x', 'p-handle', 'bounced');
+      await point('P', 'email', 'p-two@example.test', 'active');
+      await point('Q', 'linkedin', 'q-profile', 'active');
+      await point('R', 'reddit', 'r-handle', 'opted_out');
+
+      const { people: legPeople } = await getState();
+      const row = k => legPeople.find(p => p.id === pid(k));
+      assert.deepEqual(row('P').channels, ['email', 'linkedin', 'x'],
+        'distinct, sorted by name, the network included, a bounced contact point included');
+      assert.deepEqual(row('Q').channels, ['linkedin'], 'the network and its own contact point are one entry');
+      assert.deepEqual(row('R').channels, ['linkedin', 'reddit'], 'an opted_out contact point still says where the person is filed');
+      assert.equal(legPeople.filter(p => people.some(k => p.id === pid(k))).length, 3, 'no fan-out: one row per person');
+      const [{ n }] = await sql('select count(*) as n from people');
+      assert.equal(legPeople.length, Number(n), 'the leg keeps every person');
+    } finally {
+      await sql('delete from contact_points where person = any($1)', [people.map(pid)]);
+      await sql('delete from people where id = any($1)', [people.map(pid)]);
+    }
+  });

@@ -281,9 +281,9 @@ function turnOf(p) {
   return 'waiting on them';
 }
 function people() {
-  return `<table><tr><th>Name</th><th>Network</th><th>Who</th><th>Status</th><th>Turn</th><th>Last sent</th><th>Messages</th></tr>` +
+  return `<table><tr><th>Name</th><th>Network</th><th>Reached on</th><th>Who</th><th>Status</th><th>Turn</th><th>Last sent</th><th>Messages</th></tr>` +
     S.people.map(p => `<tr id="person${p.id}"><td>${p.profile?`<a href="${esc(p.profile)}" target="_blank" rel="noopener">${esc(p.name)}</a>`:esc(p.name)}</td>
-      <td>${esc(p.network)}</td><td>${esc(p.headline)}</td><td>${esc(p.status)}</td><td>${esc(turnOf(p))}</td><td>${p.last_sent_at ? esc(when(p.last_sent_at)) : '-'}</td><td>${p.n}</td></tr>`).join('') + '</table>';
+      <td>${esc(p.network)}</td><td>${(p.channels || []).length ? esc(p.channels.map(netLabel).join(', ')) : '-'}</td><td>${esc(p.headline)}</td><td>${esc(p.status)}</td><td>${esc(turnOf(p))}</td><td>${p.last_sent_at ? esc(when(p.last_sent_at)) : '-'}</td><td>${p.n}</td></tr>`).join('') + '</table>';
 }
 
 // TEMPLATES — the Django page /queue/templates/'s card for card: a template's TEXT is approved
