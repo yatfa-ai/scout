@@ -203,6 +203,10 @@ def _seed():
     _contact(E, 'email', 'egor@shared.test', label='Work desk')
     _contact(F, 'email', '100%real@wild.test')
     _contact(F, 'linkedin', 'a_b@wild.test')
+    # contact_points.channel is a foreign key to channels(name): the channel row first.
+    database.sql(
+        "insert into channels (name, label) values ('phone', 'Phone') on conflict (name) do nothing"
+    )
     _contact(G, 'phone', '+000 555 0100')
     # E wrote to us last: `?turn=me` selects E among these people.
     database.sql(
@@ -309,7 +313,7 @@ class PeopleContactSearchTest(unittest.TestCase):
     def test_it_composes_with_the_reached_on_filter(self):
         # B holds an email and a linkedin contact point; E and D hold email ones.
         self.assertEqual(self.found('twice.test', channel='email'), [B])
-        self.assertEqual(self.found('twice.test', channel='phone'), [B])  # unknown value narrows nothing
+        self.assertEqual(self.found('twice.test', channel='nonsense'), [B])  # unknown value narrows nothing
         self.assertEqual(self.found('+000 555', channel='email'), [])  # G: phone only, filed on linkedin
         self.assertEqual(self.found('.test', channel='email'), sorted([A, B, D, E, F]))
 
