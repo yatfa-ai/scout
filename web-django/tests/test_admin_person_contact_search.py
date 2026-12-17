@@ -65,7 +65,7 @@ PROFILES = {C: 'https://example.test/in/clara-unique-slug'}
 EVERYONE = sorted(NAMES)
 
 PEOPLE_COLUMNS = [
-    'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status', 'turn',
+    'id', 'name', 'profile_link', 'network', 'reached_on', 'headline_preview', 'segment', 'status', 'turn',
     'last_sent', 'interaction_count', 'first_seen', 'researched_at', 'job_hunting_state',
     'created_at', 'addon_name',
 ]

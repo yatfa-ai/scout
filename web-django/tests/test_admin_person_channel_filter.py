@@ -28,6 +28,8 @@ Claims, each the behaviour rather than a configuration tuple:
      filter answering from `people.network` alone;
   8. the declaration: the filter is a `SimpleListFilter` placed right after the
      bare `network` field filter.
+  9. the read-only `reached on` COLUMN prints `people.network` UNION the contact points'
+     channels (sorted, distinct, any status, never empty) at a constant query count.
 
 Two halves, the convention of the sibling modules: metadata with no database (a
 probe subprocess) and rendered pages against a scratch database built from
@@ -60,6 +62,7 @@ D = 'li:d'  # filed on linkedin, two email contact points
 E = 'li:e'  # filed on linkedin, a BOUNCED email contact point only
 F = 'x:f'  # filed on x, an operator-added `mastodon` contact point and an operator-added `phone` one
 G = 'li:g'  # filed on linkedin, an email contact point, and a message from them
+H = 'li:h'  # filed on linkedin, only the backfilled contact point on its own network
 
 NAMES = {
     A: 'Anna Both',
@@ -69,17 +72,18 @@ NAMES = {
     E: 'Egor Bounced',
     F: 'Fedor Other',
     G: 'Gleb Talks',
+    H: 'Hana Own',
 }
-NETWORKS = {A: 'linkedin', B: 'email', C: 'linkedin', D: 'linkedin', E: 'linkedin', F: 'x', G: 'linkedin'}
+NETWORKS = {A: 'linkedin', B: 'email', C: 'linkedin', D: 'linkedin', E: 'linkedin', F: 'x', G: 'linkedin', H: 'linkedin'}
 EVERYONE = sorted(NAMES)
 
 EMAIL = sorted([A, B, D, E, G])
-LINKEDIN = sorted([A, C, D, E, G])
+LINKEDIN = sorted([A, C, D, E, G, H])
 
 MASTODON = 'mastodon'
 
 PEOPLE_COLUMNS = [
-    'id', 'name', 'profile_link', 'network', 'headline_preview', 'segment', 'status', 'turn',
+    'id', 'name', 'profile_link', 'network', 'reached_on', 'headline_preview', 'segment', 'status', 'turn',
     'last_sent', 'interaction_count', 'first_seen', 'researched_at', 'job_hunting_state',
     'created_at', 'addon_name',
 ]
@@ -180,6 +184,36 @@ print(json.dumps({
 }, ensure_ascii=False))
 """
 
+QUERY_COUNT = """
+import json
+import os
+import django
+django.setup()
+from django.test.utils import setup_test_environment
+setup_test_environment()
+from django.contrib.auth.models import User
+from django.db import connection
+from django.test import Client
+from django.test.utils import CaptureQueriesContext
+from django.urls import reverse
+
+client = Client()
+client.force_login(User.objects.get(username='channel-filter-tests-operator'))
+url = reverse('admin:social_people_changelist')
+client.get(url)  # warm-up
+with CaptureQueriesContext(connection) as captured:
+    response = client.get(url)
+body = response.content.decode('utf-8')
+print(json.dumps({
+    'status': response.status_code,
+    'queries': len(captured.captured_queries),
+    'rows': body.count('class="action-select"'),
+}))
+"""
+
+VOLUME = 40
+VOLUME_PREFIX = 'vol:'
+
 MIGRATE_AND_CREATE_OPERATOR = """
 import django
 django.setup()
@@ -239,6 +273,7 @@ def _seed():
     )
     _contact(F, 'phone', 'active')
     _contact(G, 'email', 'opted_out')
+    _contact(H, 'linkedin', 'active')
     # G wrote to us last: `?turn=me` selects G among these people.
     database.sql(
         """insert into interactions (id, ts, network, direction, kind, person)
@@ -366,6 +401,71 @@ class ContactChannelFilterTest(unittest.TestCase):
             self.ids_of(self.changelist('?network__exact=email')), [B]
         )
         self.assertEqual(self.section(self.changelist(), 'network')['title'], 'network')
+
+    # The read-only `reached on` column: `people.network` UNION the contact points' channels.
+    def reached_on(self, person_id):
+        page = self.changelist()
+        column = PEOPLE_COLUMNS.index('reached_on') + ACTION_CHECKBOX
+        id_column = PEOPLE_COLUMNS.index('id') + ACTION_CHECKBOX
+        rows = [r for r in page['rows'] if r[id_column] == person_id]
+        self.assertEqual(len(rows), 1)
+        return rows[0][column]
+
+    def test_a_linkedin_person_with_an_email_contact_point_reads_both_sorted(self):
+        self.assertEqual(self.reached_on(A), 'email, linkedin')
+
+    def test_a_person_with_only_the_backfilled_own_network_contact_point_reads_one_channel(self):
+        self.assertEqual(self.reached_on(H), 'linkedin')
+
+    def test_two_contact_points_on_the_same_channel_read_it_once(self):
+        self.assertEqual(self.reached_on(D), 'email, linkedin')
+
+    def test_a_bounced_and_an_opted_out_contact_point_still_count(self):
+        self.assertEqual(self.reached_on(E), 'email, linkedin')
+        self.assertEqual(self.reached_on(G), 'email, linkedin')
+
+    def test_a_person_with_no_contact_point_reads_their_network(self):
+        self.assertEqual(self.reached_on(C), 'linkedin')
+        self.assertEqual(self.reached_on(B), 'email')
+
+    def test_operator_added_channels_read_as_stored_and_sorted(self):
+        self.assertEqual(self.reached_on(F), 'mastodon, phone, x')
+
+    def test_the_changelist_costs_the_same_queries_at_a_few_people_and_at_many(self):
+        def probe():
+            result = run_probe(
+                QUERY_COUNT, DATABASE_URL=database.url, SECRET_KEY=DUMMY_SECRET
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        before = probe()
+        database.sql(
+            """insert into people (id, name, network)
+               select %s || g, 'Volume ' || g, 'linkedin' from generate_series(1, %s) g""",
+            (VOLUME_PREFIX, VOLUME),
+        )
+        # Every volume person populates the subquery: one email and one linkedin contact point.
+        database.sql(
+            """insert into contact_points (person, channel, address, status)
+               select %s || g, c, %s || g || c, 'active'
+               from generate_series(1, %s) g, unnest(array['email', 'linkedin']) c""",
+            (VOLUME_PREFIX, 'vol-', VOLUME),
+        )
+        try:
+            after = probe()
+        finally:
+            database.sql('delete from contact_points where person like %s', (VOLUME_PREFIX + '%',))
+            database.sql('delete from people where id like %s', (VOLUME_PREFIX + '%',))
+
+        self.assertEqual(before['status'], 200)
+        # Positive control: the volume reached the page, so equal counts say something.
+        self.assertEqual(after['rows'], before['rows'] + VOLUME)
+        self.assertEqual(
+            after['queries'],
+            before['queries'],
+            f'the changelist grew a query per row: {before["queries"]} → {after["queries"]}',
+        )
 
 
 if __name__ == '__main__':

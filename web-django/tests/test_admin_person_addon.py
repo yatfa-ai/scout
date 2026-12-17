@@ -51,7 +51,7 @@ BORIS = 'li:boris'  # filed with no --addon
 # `PeopleAdmin.list_display`, one cell per column (the admin offers an action, so a checkbox
 # cell comes first).
 ACTION_CHECKBOX = 1
-ADDON_CELL = ACTION_CHECKBOX + 14  # the fifteenth column: 'addon_name', last
+ADDON_CELL = ACTION_CHECKBOX + 15  # the sixteenth column: 'addon_name', last
 
 READ_DECLARATIONS = """
 import json

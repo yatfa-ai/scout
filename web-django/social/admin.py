@@ -32,6 +32,8 @@ questions: `network` ("filed on", `people.network` alone) and `reached on`
 (`ContactChannelFilter`: filed on OR holding a contact point on that channel, as
 `soc people --network` answers). `reached on` offers the channels of the `channels`
 table, which every contact point's channel is a row of (`contact_points_channel_fkey`).
+The People changelist also prints that same union per row in a read-only `reached on`
+column beside `network` (`PeopleAdmin.reached_on`).
 
 They also carry that screen's *click-through* (`_link`). The parity reference
 puts six anchors in front of the operator, and five of them belong to tables
@@ -63,6 +65,7 @@ from datetime import timedelta
 
 from django import forms
 from django.contrib import admin
+from django.contrib.postgres.aggregates import StringAgg
 from django.contrib.admin.utils import display_for_value
 from django.core.exceptions import ValidationError
 from django.db import connection
@@ -532,6 +535,25 @@ def _last_sent_at():
     )
 
 
+def _contact_channels():
+    """The distinct channels of the outer `People` row's contact points, comma-joined.
+
+    A correlated `StringAgg(distinct=True)` over `contact_points.channel`: one subquery,
+    no join, so a person with several contact points is still one row and costs no query
+    per row. Any contact-point status counts (`bounced` and `opted_out` too), as in
+    `ContactChannelFilter`. NULL for a person with no contact point. `PeopleAdmin.reached_on`
+    splits it on the comma, which a channel name (a row of the `channels` table) never holds.
+    """
+    return Subquery(
+        ContactPoints.objects.filter(person=OuterRef('pk'))
+        .order_by()
+        .values('person')
+        .annotate(_channels=StringAgg('channel', ',', distinct=True))
+        .values('_channels'),
+        output_field=TextField(),
+    )
+
+
 def _awaiting_reply_people():
     """The primary keys of everyone whose turn it is with us: "needs a reply".
 
@@ -970,6 +992,11 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     in `PERSON_RESEARCH_FIELDS`, so the change page shows it read-only and the form's UPDATE
     never writes it: a `soc person --addon` that lands while a form is open survives the save.
 
+    The `reached on` column answers "where can we reach them" read-only: the person's
+    `network` UNION the channels of their contact points (`reached_on`), one correlated
+    subquery in `get_queryset` and no query per row; `network` stays the plain "filed on"
+    column beside it.
+
     The search box also finds a person by the address or label of any of their contact
     points (`get_search_results`), so an email held only as a contact point is not a dead end.
     """
@@ -979,6 +1006,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'name',
         'profile_link',
         'network',
+        'reached_on',
         'headline_preview',
         'segment',
         'status',
@@ -1257,8 +1285,24 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
                 last_direction=_last_direction(),
                 has_open_draft=_has_open_draft(),
                 last_sent_at=_last_sent_at(),
+                contact_channels=_contact_channels(),
             )
         )
+
+    @admin.display(description='reached on')
+    def reached_on(self, obj):
+        """Every channel this person is reached on: `people.network` UNION their contact points'.
+
+        Distinct, sorted, comma-joined, names as stored; never empty, because the network
+        the person is filed on is always a member. Any contact-point status counts
+        (`bounced` and `opted_out` too), matching `ContactChannelFilter`. The contact-point
+        half is the `contact_channels` annotation (`_contact_channels`), so the column costs
+        no query per row. Not sortable: it is a union of two sources, not a column.
+        """
+        channels = {c for c in (getattr(obj, 'contact_channels', None) or '').split(',') if c}
+        if obj.network:
+            channels.add(obj.network)
+        return ', '.join(sorted(channels))
 
     @admin.display(description='profile', ordering='profile')
     def profile_link(self, obj):
