@@ -2,11 +2,12 @@
 
 Per the v2 conventions (knowledge scout-3) the admin is how people, leads,
 questions, campaigns and the send log are maintained; only the approval queue
-gets a custom UI, and it has one: `/queue/`. All eleven models are registered
+gets a custom UI, and it has one: `/queue/`. All twelve models are registered
 here (twelve tables in the schema; the `channels` table, the `network`
-vocabulary, stays unmodelled on purpose — the operator's `soc channel` or
-`insert into channels` is its writer, and every `network` field's choices read it
-through `network_choices` in `social/models.py`): `drafts` view-only
+vocabulary, is view-only — the operator's `soc channel` or
+`insert into channels` is its writer, every `network` field's choices read it
+through `network_choices` in `social/models.py`, and no `network` field is a
+foreign key to it on the Django side — see `ChannelsAdmin`): `drafts` view-only
 because that queue owns its writes (see
 `DraftsAdmin`), `templates` view-only because their text is written by `soc template` and
 approved on `/queue/templates/` (see `TemplatesAdmin`), `contact_points` view-only because
@@ -101,6 +102,7 @@ from .links import web_href
 from .models import (
     Addons,
     Campaigns,
+    Channels,
     ContactPoints,
     Drafts,
     Interactions,
@@ -414,14 +416,14 @@ class FrozenPrimaryKeyAdmin(admin.ModelAdmin):
     untouched, including its duplicate-key error.
 
     ⚠️ The discriminator is `pk.formfield() is None`, not `pk.editable`. Every
-    one of this project's eleven models reports `editable = True` on its
+    one of this project's twelve models reports `editable = True` on its
     primary key, `BigAutoField` included — `AutoFieldMixin.formfield` returns
     None instead, which is how a generated id stays out of forms. Freezing on
     `editable` would therefore add a readonly `id` row to the `campaigns`,
     `drafts`, `leads`, `ledger`, `templates`, `contact_points` and `posts` detail pages,
-    which never showed one; `formfield() is None` splits the eleven cleanly 4/7. Of the four
-    on the text side, three are the writable admins that inherit this and the fourth
-    is `addons`, whose admin is view-only and inherits nothing: it renders no
+    which never showed one; `formfield() is None` splits the twelve cleanly 5/7. Of the five
+    on the text side, three are the writable admins that inherit this and the other two
+    are `addons` and `channels`, whose admins are view-only and inherit nothing: they render no
     form, so there is no key to freeze. Both halves — the split, and the
     view-only exception — are pinned by
     `tests/test_admin_primary_key_frozen.py`.
@@ -2230,6 +2232,105 @@ class FailureOnRecordFilter(admin.SimpleListFilter):
         if self.value() == 'recorded':
             return queryset.filter(failed_at__isnull=False)
         return queryset
+
+
+def _rows_on_channel(model, column):
+    """A correlated count of `model` rows whose `column` names the outer channel.
+
+    `Channels` carries no Django-side relation to the four `network` fields or
+    to `contact_points.channel` (they stay plain text; `schema.sql` holds the
+    foreign keys), so `Count('reverse_name')` is unavailable and each count is
+    a subquery on the column itself. `Coalesce(..., 0)` is what makes a channel
+    with nothing on it read a measured `0` instead of the empty marker, and
+    `order_by()` clears any model ordering so the `GROUP BY` is on the column
+    alone.
+    """
+    return Coalesce(
+        Subquery(
+            model.objects.filter(**{column: OuterRef('name')})
+            .order_by()
+            .values(column)
+            .annotate(n=Count('*'))
+            .values('n'),
+            output_field=IntegerField(),
+        ),
+        Value(0),
+    )
+
+
+@admin.register(Channels)
+class ChannelsAdmin(admin.ModelAdmin):
+    """View-only: which channels exist and what rides on each.
+
+    A channel is a row of the `channels` table, written by `soc channel`, by
+    SQL (`insert into channels`) or by the backup restore; nothing sends on
+    one. This pane has no add, change or delete, on the `AddonsAdmin`
+    precedent, so the changelist offers no bulk action either
+    (`get_actions` empties with the delete permission).
+
+    Beside the name, label and created stamp, five columns count what sits on
+    the channel: people, contact points (`contact_points.channel`), drafts,
+    interactions and templates (the `network` column of each). Each is an
+    annotated correlated subquery in `get_queryset` — `Channels` has no
+    Django-side relation to count through — so the whole page costs the same
+    statements at any number of channels, and a channel with nothing on it
+    shows real zeros. Each count column sorts by its own figure.
+    """
+
+    list_display = (
+        'name',
+        'label',
+        'created_at',
+        'people_count',
+        'contact_points_count',
+        'drafts_count',
+        'interactions_count',
+        'templates_count',
+    )
+    search_fields = ('name', 'label')
+    # `created_at` is `editable=False`, which takes it out of the detail page's
+    # default fieldsets (`models.py` says why); the changelist carries it as a
+    # column and this puts it on the detail page too.
+    readonly_fields = ('created_at',)
+    ordering = ('name',)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).annotate(
+            people_total=_rows_on_channel(People, 'network'),
+            contact_points_total=_rows_on_channel(ContactPoints, 'channel'),
+            drafts_total=_rows_on_channel(Drafts, 'network'),
+            interactions_total=_rows_on_channel(Interactions, 'network'),
+            templates_total=_rows_on_channel(Templates, 'network'),
+        )
+
+    @admin.display(description='people', ordering='people_total')
+    def people_count(self, obj):
+        return obj.people_total
+
+    @admin.display(description='contact points', ordering='contact_points_total')
+    def contact_points_count(self, obj):
+        return obj.contact_points_total
+
+    @admin.display(description='drafts', ordering='drafts_total')
+    def drafts_count(self, obj):
+        return obj.drafts_total
+
+    @admin.display(description='interactions', ordering='interactions_total')
+    def interactions_count(self, obj):
+        return obj.interactions_total
+
+    @admin.display(description='templates', ordering='templates_total')
+    def templates_count(self, obj):
+        return obj.templates_total
 
 
 @admin.register(Drafts)

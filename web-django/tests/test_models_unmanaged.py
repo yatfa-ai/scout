@@ -38,6 +38,10 @@ EXPECTED_TABLES = {
     # The stored message texts, one per campaign and name; storage only, and
     # `TemplatesAdmin` is view-only.
     'Templates': 'templates',
+    # The channel vocabulary (`soc channel` writes it), read-only in the admin;
+    # modelled so the admin can show what rides on each channel. No `network`
+    # field is a ForeignKey to it.
+    'Channels': 'channels',
     # A person's channel and address, read-only in the admin (`soc contact`
     # writes them); modelled so the delete collector can see the reference.
     'ContactPoints': 'contact_points',
@@ -59,7 +63,7 @@ class ModelsAreUnmanagedTest(unittest.TestCase):
         managed = [name for name, meta in self.models.items() if meta['managed']]
         self.assertEqual(managed, [], f'managed models would let migrate alter social: {managed}')
 
-    def test_the_eleven_existing_tables_are_mapped(self):
+    def test_the_twelve_existing_tables_are_mapped(self):
         self.assertEqual(
             {name: meta['table'] for name, meta in self.models.items()},
             EXPECTED_TABLES,

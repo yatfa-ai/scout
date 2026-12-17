@@ -118,7 +118,7 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   add-on is handed nothing by `soc approved --addon <name>`; pausing does not recall anything
   already handed out, and reports from a paused add-on are still accepted. An add-on is not
   registered here, and its note is not edited here: both stay with `soc addon`.
-- **The admin over the eleven models** — twelve tables in all; the `channels` table (the `network` vocabulary) has no Django model yet. Six of its panes are on the queue's tab row: campaigns, the send
+- **The admin over the twelve models** — one per table, the `channels` table (the `network` vocabulary) included, which is listed view-only because `soc channel` writes it: the pane shows each channel's name, label and created stamp and how many people, contact points, drafts, interactions and templates sit on it (real zeros for a channel with nothing on it), and no `network` field is a foreign key to it on the Django side. Six of its panes are on the queue's tab row: campaigns, the send
   log (*Sent*), leads, market questions, the replies to us (`direction = in`) and people. Its
   changelists carry the content the Node screen puts in front of the operator, so each pane is
   readable without opening a detail page. The interactions changelist — the record of what
@@ -158,19 +158,19 @@ model is unmanaged, so it issues no DDL and changes no data. What it serves toda
   the same way: posts are read in the admin and written by `soc post`, which owns the
   upsert-on-url and add-on rules, and a person who still has one is refused with the post
   named. A date or a count nobody observed is blank there, and a measured `0` shows as `0`.
-  The nine columns `schema.sql` gives a `DEFAULT now()` —
+  The eleven columns `schema.sql` gives a `DEFAULT now()` —
   `created_at` on `people`,
-  `drafts`, `campaigns`, `leads`, `addons`, `templates` and `contact_points`, plus `leads.updated_at` and
+  `drafts`, `campaigns`, `leads`, `addons`, `templates`, `channels` and `contact_points`, plus `leads.stage_at`, `leads.updated_at` and
   `posts.collected_at` — are the database's to
   fill, so adding a person, a campaign or a lead needs no hand-typed timestamp, a correction
   leaves `created_at` exactly as it was, and advancing a lead bumps `updated_at` the way
   `bin/lead.mjs` does on both of its write paths — which is what makes the just-advanced lead
-  the first row of a changelist ordered by `-updated_at`. Six of the nine stay changelist
+  the first row of a changelist ordered by `-updated_at`. Eight of the eleven stay changelist
   columns, where they are scanned, and are no longer on the detail pages; `addons.created_at`,
   `templates.created_at` and `contact_points.created_at` are the exceptions — the add-on changelist
   gives its row to those figures and the template and contact-point changelists to their own
-  columns, so each stamp is read on the detail page instead (`posts.collected_at` is a changelist column
-  and, being read-only, is on the detail page as well).
+  columns, so each stamp is read on the detail page instead (`posts.collected_at` and `channels.created_at` are changelist columns
+  and, being read-only, are on the detail page as well).
 
 **The Node app (`npm run web`, port 4177) remains the primary UI** until the acceptance-parity
 slice of the rebuild is done.
@@ -202,13 +202,13 @@ does not have yet. Creating them is a one-time
 cd web-django && python manage.py migrate && python manage.py createsuperuser
 ```
 
-This is safe and was verified on a copy of the schema: all eleven Scout models are unmanaged,
+This is safe and was verified on a copy of the schema: all twelve Scout models are unmanaged,
 so `migrate` emits no DDL for them — it only adds Django's own `auth_*`, `django_*` tables, and
-`people`, `campaigns`, `drafts`, `interactions`, `questions`, `ledger`, `leads`, `addons`, `templates`, `contact_points` and `posts`
+`people`, `campaigns`, `drafts`, `interactions`, `questions`, `ledger`, `leads`, `addons`, `templates`, `channels`, `contact_points` and `posts`
 come out byte-identical, constraints, indexes and rows included. The schema still changes only
-through `schema.sql`, and it now covers twelve tables: the `channels` table — the `network`
-vocabulary of `people`, `drafts`, `interactions` and `templates` — has no Django model in this
-slice, so no admin pane reads it.
+through `schema.sql`, and it covers twelve tables, one model each: the `channels` table — the
+`network` vocabulary of `people`, `drafts`, `interactions` and `templates` — is modelled so its
+admin pane can read it, and no `network` field is a foreign key to it on the Django side.
 
 Its tests:
 

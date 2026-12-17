@@ -163,10 +163,10 @@ LEAD_STAGE_CHOICES = [
     ('deferred', 'deferred'),
 ]
 
-# Mirrors of the ten `DEFAULT now()` columns in schema.sql: `people
+# Mirrors of the eleven `DEFAULT now()` columns in schema.sql: `people
 # .created_at`, `drafts.created_at`, `campaigns.created_at`, `leads
 # .created_at`, `leads.stage_at`, `leads.updated_at`, `addons.created_at`, `templates
-# .created_at`, `contact_points.created_at` and `posts.collected_at`, each
+# .created_at`, `channels.created_at`, `contact_points.created_at` and `posts.collected_at`, each
 # `timestamptz NOT NULL DEFAULT now()`. Four of them came through `inspectdb`, which cannot
 # see a database-side default, so it emitted a bare `DateTimeField()` for each
 # of them — and a `NOT NULL` field with no default is a *required* admin form
@@ -190,7 +190,7 @@ LEAD_STAGE_CHOICES = [
 #
 # ⚠️ `editable=False` also removes a column from the default *detail*-page
 # fieldsets, and `readonly_fields` alone does not bring it back (a readonly
-# field renders only when `fields`/`fieldsets` also names it). Seven of the ten
+# field renders only when `fields`/`fieldsets` also names it). Eight of the eleven
 # stay in their changelists, which is where the operator scans them (`posts
 # .collected_at` among them: `PostsAdmin` is view-only, but its changelist
 # carries the stamp as its 'collected' column). The other
@@ -546,6 +546,38 @@ class Addons(models.Model):
         # is the row an operator is usually looking for.
         return f'{self.name} [{"active" if self.enabled else "paused"}]'
 
+
+class Channels(models.Model):
+    """A channel: the vocabulary a `network` (or a contact point's `channel`) is drawn from.
+
+    One row per channel, named once: `name` is the token an operator speaks and
+    the value the `network` columns of `people`, `drafts`, `interactions` and
+    `templates` store (and, by shape, `contact_points.channel`); `label` is its
+    human-readable form. Written by `soc channel` (an idempotent add or
+    relabel), by SQL (`insert into channels`) or by the backup restore, never
+    by this app: nothing sends on a channel, the table is vocabulary storage,
+    and `ChannelsAdmin` is view-only.
+
+    ⚠️ Deliberately NOT a foreign-key target on the Django side. `schema.sql`
+    holds the FKs from the four `network` columns to `channels(name)`; those
+    four fields stay plain text with `choices=network_choices` — a cached raw
+    cursor read of this very table (an uncached read costs a query per
+    rendered row: 128 statements against 18 on a changelist) — so this model
+    exists to be READ by the admin, not to be reached through a relation.
+    """
+
+    name = models.TextField(primary_key=True)
+    label = models.TextField(verbose_name='label')
+    created_at = models.DateTimeField(db_default=Now(), editable=False, verbose_name='created')
+
+    class Meta:
+        managed = False
+        db_table = 'channels'
+        verbose_name = 'channel'
+        verbose_name_plural = 'channels'
+
+    def __str__(self):
+        return f'{self.label} ({self.name})'
 
 
 class Posts(models.Model):

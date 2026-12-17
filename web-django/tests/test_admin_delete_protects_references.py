@@ -19,7 +19,7 @@ refuse *before* touching the database and name the protecting rows.
 
 Two halves, the convention of the sibling modules:
 
-  1. metadata, no database — a census of every foreign key on the eleven models,
+  1. metadata, no database — a census of every foreign key on the twelve models,
      with the set pinned *whole*: a future `inspectdb` re-run that re-introduces
      a `DO_NOTHING` key, or drops one of these sixteen, fails here. ⚠️
      `Leads.person` is a `OneToOneField`, so a census filtering with
@@ -170,14 +170,16 @@ import django
 django.setup()
 from django.db import models
 from social.models import (
-    Addons, Campaigns, ContactPoints, Drafts, Interactions, Leads, Ledger, People, Posts,
+    Addons, Campaigns, Channels, ContactPoints, Drafts, Interactions, Leads, Ledger, People, Posts,
     Questions, Templates,
 )
 
 # Every model of the app, so a new foreign key anywhere shows up in the census.
+# `Channels` is in it as the standing proof that the `network` fields stay
+# non-FK on the Django side: the census must not grow a key to it.
 MODELS = (
     People, Campaigns, Addons, Drafts, Interactions, Questions, Ledger, Leads, Templates,
-    ContactPoints, Posts,
+    Channels, ContactPoints, Posts,
 )
 
 keys = {}
