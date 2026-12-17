@@ -27,7 +27,11 @@ headline and the message count for 'People', the headline and the pain for
 'People' carries one thing no Node pane does, because none could answer it:
 whose turn it is with a person. A person who replied and was never answered
 looked identical there to one we messaged who has not replied
-(`PeopleAdmin.turn` and `WhoseTurnFilter`).
+(`PeopleAdmin.turn` and `WhoseTurnFilter`). Its sidebar also carries two network
+questions: `network` ("filed on", `people.network` alone) and `reached on`
+(`ContactChannelFilter`: filed on OR holding a contact point on that channel, as
+`soc people --network` answers). `reached on` offers the channels of the `channels`
+table only, so a contact-point channel with no row there (e.g. `phone`) is not offered.
 
 They also carry that screen's *click-through* (`_link`). The parity reference
 puts six anchors in front of the operator, and five of them belong to tables
@@ -101,6 +105,7 @@ from .models import (
     Posts,
     Questions,
     Templates,
+    network_choices,
 )
 
 admin.site.site_header = 'Yatfa Scout admin'
@@ -761,6 +766,51 @@ class FollowUpDueFilter(admin.SimpleListFilter):
         return queryset
 
 
+class ContactChannelFilter(admin.SimpleListFilter):
+    """People reachable on a channel: filed on it OR holding a contact point on it.
+
+    The People changelist's answer to `soc people|needs-reply|waiting-on-them
+    --network` (`bin/soc.mjs`), which match `people.network = $1 OR EXISTS (a
+    contact_points row on that channel)`. The plain `network` filter beside it
+    reads `people.network` alone, so a person filed on linkedin who also holds an
+    email contact point was listed under linkedin here and under email in the CLI;
+    this filter is the same question with the same answer, and `network` is kept
+    as it was for the question "filed on".
+
+    The choices are `network_choices()` — the `channels` table, cached, the
+    vocabulary every other `network` field offers. A contact point whose channel
+    is not a row there (`contact_points.channel` is free text with no FK, so
+    `phone` can exist) is NOT offered: adding a choice would mean either a second
+    vocabulary or a foreign key, and neither is this filter's business.
+
+    The contact-point half is an EXISTS, so a person with two matching contact
+    points is one row. Any contact-point status counts, `bounced` and `opted_out`
+    included, exactly as the CLI counts them: this filter says where a person
+    can be found, not whether to write to them.
+
+    An unknown value — a stale bookmark, `?channel=nonsense`, `?channel=` —
+    narrows nothing and the changelist still renders with every row. The
+    parameter is claimed whatever its value, which keeps it out of Django's
+    `DisallowedModelAdminLookup` (a redirect, not a page), the rule
+    `WhoseTurnFilter` and `FollowUpDueFilter` follow.
+    """
+
+    title = 'reached on'
+    parameter_name = 'channel'
+
+    def lookups(self, request, model_admin):
+        return tuple((name, label) for name, label in network_choices())
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if not value or value not in {name for name, _ in network_choices()}:
+            return queryset
+        return queryset.filter(
+            Q(network=value)
+            | Exists(ContactPoints.objects.filter(person=OuterRef('pk'), channel=value))
+        )
+
+
 class DueBackFilter(admin.SimpleListFilter):
     """Deferred leads by when they are due back: the Leads pane's answer to `soc due-back`.
 
@@ -947,6 +997,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         FollowUpDueFilter,
         CampaignFilter,
         'network',
+        ContactChannelFilter,
         'status',
         'segment',
         ResearchedFilter,
