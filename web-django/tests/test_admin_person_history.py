@@ -6,9 +6,11 @@ campaign?" and until this slice the page an operator opens to ask it —
 fields. The answer lives in two other tables: `drafts.target_person` (a real
 foreign key) and `interactions.person` (plain `text` in `schema.sql`, no
 relation to lean on, so no inline is possible). `PeopleAdmin.history` renders
-both as read-only tables under the form.
+both as read-only tables under the form, and a third, **Contact points**, for the
+channels the person can be reached on (`contact_points.person`, a real foreign
+key), so one human on LinkedIn and email reads as one page.
 
-Eight claims, each the behaviour rather than a configuration tuple:
+Eleven claims, each the behaviour rather than a configuration tuple:
 
   1. the change page names **both campaigns** and **both directions** for the
      person, and none of another person's rows — Ann reads Alpha (a sent
@@ -31,8 +33,16 @@ Eight claims, each the behaviour rather than a configuration tuple:
      is what makes its absence measurable;
   7. the **add form** carries no history row — there is no person yet to
      describe, and without the guard Django renders the field over an unsaved
-     instance (two empty tables above the key the operator is still typing);
-  8. a person with no history at all still renders both tables, saying `none`.
+     instance (empty tables above the key the operator is still typing);
+  8. a person with no history at all still renders all three tables, saying `none`;
+  9. the **Contact points** table shows the person's own channel, address,
+     status and note — an email and a LinkedIn contact point, one of them
+     bounced with a reason — and none of another person's;
+ 10. markup in a contact point's address or status reason reaches the page
+     **escaped**;
+ 11. the contact points table is capped at `HISTORY_LIMIT` rows and says how
+     many more there are (claims 5 and 6 above cover all three tables: the
+     cost claim pins the figure, 9 statements, at three rows and at sixty).
 
 Two halves, the convention of the sibling modules:
 
@@ -57,7 +67,7 @@ Mutant checks, each run by hand against this module (revert the mutation
 afterwards):
 
   * **guard removed** (`history` offered on the add form too): claim 7 fails —
-    the add page grows a `History` row over two empty tables — and the
+    the add page grows a `History` row over empty tables — and the
     existing `tests/test_admin_primary_key_frozen.py` example
     `test_the_add_form_still_asks_for_the_key` fails with it (for `People`),
     because that pin is the exact regression the guard prevents;
@@ -90,7 +100,7 @@ ANNA = 'li:anna'
 ANNA_NAME = 'Anna Petrova'
 BORIS = 'li:boris'
 BORIS_NAME = 'Boris Smirnov'
-# A person nothing was ever written to: the empty branch of both tables.
+# A person nothing was ever written to: the empty branch of every table.
 CAROL = 'li:carol'
 CAROL_NAME = 'Carol Ivers'
 
@@ -121,10 +131,21 @@ I_IMPORTED_TEXT = 'an imported past contact, filed under a campaign'
 D_BOB_BODY = 'zz-bob-draft-4417'
 I_BOB_TEXT = 'zz-bob-message-4417'
 
-# The volume rows: enough to push both tables past `HISTORY_LIMIT`.
+# The volume rows: enough to push every table past `HISTORY_LIMIT`.
 VOLUME = 57  # 3 fixture rows + 57 = 60 = 50 shown + 10 more
 VOLUME_DRAFT_PREFIX = 'zz-volume-draft-'
 VOLUME_MESSAGE_PREFIX = 'zz-volume-message-'
+VOLUME_CONTACT_PREFIX = 'zz-volume-contact-'
+
+# Ann's two contact points (filed in this order, so `id` order is this order)
+# and Bob's one. Addresses that appear nowhere else on Ann's page, so the
+# absence claim for Bob's row is not satisfied or broken by a shared word.
+CP_EMAIL_ADDRESS = 'anna.petrova@example.test'
+CP_LINKEDIN_ADDRESS = 'https://www.linkedin.com/in/anna-petrova-4417'
+CP_LINKEDIN_REASON = 'connection request bounced: profile moved'
+CP_BORIS_ADDRESS = 'zz-boris-contact-4417@example.test'
+CP_MARKUP_ADDRESS = 'x<em>scout-382</em>@example.test'
+CP_MARKUP_REASON = 'reason <b>scout-382</b> marker'
 
 # --- probes ----------------------------------------------------------------
 
@@ -385,6 +406,7 @@ def _reseed():
         'leads',
         'interactions',
         'drafts',
+        'contact_points',
         'ledger',
         'people',
         'campaigns',
@@ -473,6 +495,21 @@ def _reseed():
         (ANNA, I_MARKUP_TEXT),
     )
     database.sql(
+        """insert into contact_points (person, channel, address, status, status_reason)
+           values (%s, 'email', %s, 'active', null)""",
+        (ANNA, CP_EMAIL_ADDRESS),
+    )
+    database.sql(
+        """insert into contact_points (person, channel, address, status, status_reason)
+           values (%s, 'linkedin', %s, 'bounced', %s)""",
+        (ANNA, CP_LINKEDIN_ADDRESS, CP_LINKEDIN_REASON),
+    )
+    database.sql(
+        """insert into contact_points (person, channel, address, status)
+           values (%s, 'email', %s, 'active')""",
+        (BORIS, CP_BORIS_ADDRESS),
+    )
+    database.sql(
         """insert into interactions (id, ts, network, direction, kind, person, text)
            values ('i-boris-in', '2026-11-21 12:00', 'linkedin', 'in', 'reply', %s, %s)""",
         (BORIS, I_BOB_TEXT),
@@ -489,8 +526,8 @@ def _add_volume_rows(volume):
     live N+1 (the warning `tests/test_admin_read_surface.py` carries on its own
     bulk helper).
 
-    Dated before the fixture rows, so the fixture stays at the top of both
-    tables and the volume rows sit behind it.
+    Dated before the fixture rows, so the fixture stays at the top of every
+    table and the volume rows sit behind it.
     """
     database.sql(
         """insert into drafts (network, kind, status, target_person, campaign_id, body,
@@ -510,7 +547,25 @@ def _add_volume_rows(volume):
     )
 
 
+def _add_volume_contact_points(volume):
+    """`volume` more contact points for Ann, each with a status reason.
+
+    Reasons are populated for the same reason the other volume rows populate
+    their foreign keys: a page of identical cheap rows would let the cost claim
+    pass over a per-row cost it could not see.
+    """
+    database.sql(
+        """insert into contact_points (person, channel, address, status, status_reason)
+           select %s, 'email', %s || g || '@example.test', 'bounced', 'zz-volume-reason ' || g
+           from generate_series(1, %s) g""",
+        (ANNA, VOLUME_CONTACT_PREFIX, volume),
+    )
+
+
 def _remove_volume_rows():
+    database.sql(
+        'delete from contact_points where address like %s', (f'{VOLUME_CONTACT_PREFIX}%',)
+    )
     database.sql('delete from interactions where id like %s', (f'{VOLUME_MESSAGE_PREFIX}%',))
     # `drafts.id` is a `bigserial`, so these rows are found by their body.
     database.sql('delete from drafts where body like %s', (f'{VOLUME_DRAFT_PREFIX}%',))
@@ -542,7 +597,7 @@ class HistoryDeclarationTest(unittest.TestCase):
     def test_the_add_form_offers_no_history_row(self):
         # There is no person yet to describe: Django renders a readonly field
         # over an unsaved instance, so without the guard the add form would
-        # grow two empty tables above the key the operator is still typing.
+        # grow empty tables above the key the operator is still typing.
         self.assertEqual(
             self.declared['readonly_on_add'],
             [],
@@ -596,7 +651,7 @@ class HistoryTestCase(unittest.TestCase):
 class PersonHistoryTest(HistoryTestCase):
     def test_the_page_names_both_campaigns_and_both_directions_and_only_this_person(self):
         page = self.history()
-        drafts, messages = page['tables']
+        drafts, messages, contact_points = page['tables']
 
         self.assertEqual(drafts['caption'], 'Drafts')
         self.assertEqual(drafts['head'], ['campaign', 'type', 'status', 'sent or created'])
@@ -623,11 +678,25 @@ class PersonHistoryTest(HistoryTestCase):
             ],
         )
 
+        self.assertEqual(contact_points['caption'], 'Contact points')
+        self.assertEqual(contact_points['head'], ['channel', 'address', 'status', 'note'])
+        self.assertEqual(
+            contact_points['rows'],
+            [
+                # The order they were filed in (`id`), a bounced one carrying its reason
+                # and an active one with none, which reads as the admin's empty marker.
+                ['email', CP_EMAIL_ADDRESS, 'active', '-'],
+                ['linkedin', CP_LINKEDIN_ADDRESS, 'bounced', CP_LINKEDIN_REASON],
+            ],
+        )
+        self.assertIsNone(contact_points['more'])
+
         # Nothing of Bob's: not his message text, not his draft, not his name.
         # `Drafts` carries no body column, so his draft is ruled out by the
         # table being exactly Ann's three rows above rather than by a grep.
         self.assertNotIn(I_BOB_TEXT, page['block'])
         self.assertNotIn(BORIS_NAME, page['block'])
+        self.assertNotIn(CP_BORIS_ADDRESS, page['block'])
 
     def test_a_sent_draft_shows_when_it_went_out_and_an_unsent_one_when_it_was_written(self):
         page = self.history()
@@ -674,10 +743,29 @@ class PersonHistoryTest(HistoryTestCase):
             'the stored markup must not reach the page as markup',
         )
 
+    def test_markup_in_a_contact_point_address_and_reason_is_escaped(self):
+        database.sql(
+            """insert into contact_points (person, channel, address, status, status_reason)
+               values (%s, 'email', %s, 'bounced', %s)""",
+            (ANNA, CP_MARKUP_ADDRESS, CP_MARKUP_REASON),
+        )
+        page = self.history()
+        block = page['block']
+        self.assertIn('x&lt;em&gt;scout-382&lt;/em&gt;@example.test', block)
+        self.assertIn('reason &lt;b&gt;scout-382&lt;/b&gt; marker', block)
+        self.assertNotIn('<em>scout-382</em>', block)
+        self.assertNotIn('<b>scout-382</b>', block)
+        # Read back through the extractor too: the cells hold the stored text verbatim.
+        self.assertEqual(
+            page['tables'][2]['rows'][-1],
+            ['email', CP_MARKUP_ADDRESS, 'bounced', CP_MARKUP_REASON],
+        )
+
     def test_each_table_shows_50_rows_and_says_how_many_more(self):
         _add_volume_rows(VOLUME)
+        _add_volume_contact_points(VOLUME)
         page = self.history()
-        drafts, messages = page['tables']
+        drafts, messages, contact_points = page['tables']
 
         self.assertEqual(len(drafts['rows']), 50)
         self.assertEqual(drafts['more'], '10 more')
@@ -687,10 +775,17 @@ class PersonHistoryTest(HistoryTestCase):
         # imported past contact), against three drafts, so the messages cut is
         # 5 + VOLUME - 50 while the drafts cut stays 10.
         self.assertEqual(messages['more'], f'{5 + VOLUME - 50} more')
+        # Two fixture contact points plus the volume.
+        self.assertEqual(len(contact_points['rows']), 50)
+        self.assertEqual(contact_points['more'], f'{2 + VOLUME - 50} more')
+        # Oldest first: the cap cuts the newest, so the fixture's own two lead.
+        self.assertEqual(contact_points['rows'][0][1], CP_EMAIL_ADDRESS)
+        self.assertEqual(contact_points['rows'][1][1], CP_LINKEDIN_ADDRESS)
 
     def test_the_page_costs_the_same_queries_at_three_rows_and_at_sixty(self):
         before = self.probe(QUERY_COUNT, PROBE_PERSON=ANNA)
         _add_volume_rows(VOLUME)
+        _add_volume_contact_points(VOLUME)
         try:
             after = self.probe(QUERY_COUNT, PROBE_PERSON=ANNA)
         finally:
@@ -707,19 +802,35 @@ class PersonHistoryTest(HistoryTestCase):
             'the measured page must be a full one, cut at the cap',
         )
         self.assertEqual(
+            after['tables'][2]['more'],
+            f'{2 + VOLUME - 50} more',
+            'the contact points table must be a full page too',
+        )
+        # The old figure was 7; each table adds one count and one
+        # page, and there is exactly one more table, so exactly two more.
+        self.assertEqual(
+            before['queries'],
+            9,
+            'the page costs the session, the user, the person and a count and a page '
+            'per table; 9 with three tables',
+        )
+        self.assertEqual(
             after['queries'],
             before['queries'],
             'the history grew a query per row: '
             f'{before["queries"]} → {after["queries"]}',
         )
 
-    def test_a_person_with_no_history_sees_two_empty_tables(self):
+    def test_a_person_with_no_history_sees_three_empty_tables(self):
         page = self.history(CAROL)
-        drafts, messages = page['tables']
+        drafts, messages, contact_points = page['tables']
         self.assertEqual(drafts['rows'], [['none']])
         self.assertEqual(messages['rows'], [['none']])
+        self.assertEqual(contact_points['caption'], 'Contact points')
+        self.assertEqual(contact_points['rows'], [['none']])
         self.assertIsNone(drafts['more'])
         self.assertIsNone(messages['more'])
+        self.assertIsNone(contact_points['more'])
 
 
 class AddFormTest(HistoryTestCase):
