@@ -89,7 +89,7 @@ async function reset() {
   for (const t of ['contact_points', 'interactions', 'ledger', 'drafts', 'leads', 'people']) await sql(`delete from ${t}`);
 }
 
-const KEYS = ['id', 'person', 'name', 'network', 'stage_at', 'deferred_until', 'days_until_due',
+const KEYS = ['id', 'person', 'name', 'network', 'channels', 'stage_at', 'deferred_until', 'days_until_due',
   'pain', 'next_step', 'suppressed'];
 
 // A lead in `stage`; `offset` is days from the database's current_date (null = no date). The date is
@@ -221,4 +221,23 @@ test('due-back: every refusal is exit 2 with one stderr line, and nothing is wri
     ['--limit', '0'], ['--limit', '501'], ['--limit', 'many'], ['--limit'], ['whoever'], ['--stage', 'deferred'],
   ]) await refused(args);
   assert.deepEqual(await sql(`select * from leads order by id`), before);
+});
+
+test('due-back: channels is people.network plus every contact point channel (sorted, distinct, any status); several contact points never multiply the row', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('both', 'deferred', -1);
+  await sql(`insert into contact_points (person, channel, address, status) values ('both', 'email', 'a@example.com', 'active')`);
+  await sql(`insert into contact_points (person, channel, address, status) values ('both', 'email', 'b@example.com', 'active')`);
+  await lead('bare', 'deferred', -2);
+  await lead('bnc', 'deferred', -3);
+  await sql(`insert into contact_points (person, channel, address, status) values ('bnc', 'email', 'c@example.com', 'bounced')`);
+  const rows = await ok([]);
+  assert.equal(rows.length, 3, 'one row per lead');
+  const by = Object.fromEntries(rows.map(r => [r.person, r]));
+  assert.deepEqual(by.both.channels, ['email', 'linkedin']);
+  assert.equal(by.both.network, 'linkedin');
+  assert.deepEqual(by.bare.channels, ['linkedin'], 'no contact point: just people.network');
+  assert.deepEqual(by.bnc.channels, ['email', 'linkedin'], 'a bounced contact point is still a channel');
+  assert.equal(by.bnc.suppressed, true);
 });

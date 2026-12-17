@@ -116,7 +116,7 @@ async function reset() {
   await sql('delete from people');
 }
 
-const KEYS = ['id', 'person', 'name', 'network', 'stage', 'stage_at', 'days_in_stage',
+const KEYS = ['id', 'person', 'name', 'network', 'channels', 'stage', 'stage_at', 'days_in_stage',
   'deferred_until', 'days_until_due', 'open_drafts', 'sent_since_stage', 'last_sent_at', 'suppressed'];
 
 // A lead whose stage_at is set explicitly (the trigger only rewrites it on UPDATE).
@@ -374,4 +374,22 @@ test('leads: deferred_until is plain text and days_until_due is on the database 
   }
   const only = await list('--stage', 'deferred');
   assert.deepEqual(people(only), ['ahead', 'overdue', 'nodate'], 'filters and order unchanged');
+});
+
+test('leads: channels is people.network plus every contact point channel (sorted, distinct, any status); several contact points never multiply the row', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('both', 'connected', '2026-11-01T10:00:00Z');
+  await contact('both', 'active', 'both@example.com');
+  await sql(`insert into contact_points (person, channel, address, status) values ('both', 'email', 'second@example.com', 'active')`);
+  await lead('bare', 'connected', '2026-11-02T10:00:00Z');
+  await lead('bnc', 'connected', '2026-11-03T10:00:00Z');
+  await contact('bnc', 'bounced', 'bnc@example.com');
+  const by = Object.fromEntries((await list()).map(r => [r.person, r]));
+  assert.equal(Object.keys(by).length, 3, 'one row per lead');
+  assert.deepEqual(by.both.channels, ['email', 'linkedin']);
+  assert.equal(by.both.network, 'linkedin');
+  assert.deepEqual(by.bare.channels, ['linkedin'], 'no contact point: just people.network');
+  assert.deepEqual(by.bnc.channels, ['email', 'linkedin'], 'a bounced contact point is still a channel');
+  assert.equal(by.bnc.suppressed, true);
 });

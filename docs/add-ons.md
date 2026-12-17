@@ -618,7 +618,7 @@ contract: `contract_version` is untouched. An add-on that follows up reads this 
 draft, and the person drops off it the moment that draft is `waiting`.
 
 `soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]` is the read for the lead funnel
-joined to our drafts: a JSON array, one row per lead (`id`, `person`, `name`, `network`, `stage`, `stage_at`,
+joined to our drafts: a JSON array, one row per lead (`id`, `person`, `name`, `network`, `channels` (`network` plus the person's contact point channels, sorted, distinct), `stage`, `stage_at`,
 `days_in_stage`, `deferred_until`, `days_until_due`, `open_drafts`, `sent_since_stage`, `last_sent_at`, `suppressed`),
 oldest stage first. `deferred_until` (`YYYY-MM-DD` text) and `days_until_due` (that date minus the database's current
 date; negative = overdue) are `null` unless the lead is deferred with a return date; `soc due-back` is the windowed
