@@ -1,4 +1,4 @@
-// Lead funnel management: list | add | stage.
+// Lead funnel management: list | add | stage. `list` prints `network` (people.network) and `channels` (network plus contact points).
 import { q, one, close } from '../lib/db.mjs';
 import { calendarDate, makeFlag, makeGuards } from '../lib/cli.mjs';
 
@@ -8,7 +8,15 @@ const { need, out } = makeGuards('throw');
 
 try {
   if (cmd === 'list') {
-    out(await q(`select l.id, p.name, p.network, l.stage, l.stage_at, l.deferred_until, l.pain, l.next_step, p.profile
+    // `channels` is the person's network plus every contact point's channel (any status), distinct and
+    // sorted, never null: the expression `soc leads` prints. A correlated subselect, so several
+    // contact points never multiply the lead's row; `network` still prints people.network alone.
+    out(await q(`select l.id, p.name, p.network,
+                        coalesce((select array_agg(distinct u.channel order by u.channel)
+                                  from (select p.network as channel
+                                        union select cp.channel from contact_points cp where cp.person = p.id) u
+                                  where u.channel is not null), '{}') as channels,
+                        l.stage, l.stage_at, l.deferred_until, l.pain, l.next_step, p.profile
                  from leads l join people p on p.id = l.person
                  order by case l.stage when 'talking' then 0 when 'connected' then 1
                  when 'invited' then 2 when 'commented' then 3 when 'candidate' then 4 else 5 end, l.id`));
