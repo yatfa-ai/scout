@@ -1,10 +1,12 @@
 // Pins the recipient and the «Earlier with this person / also open» line of the web approval
 // screen. GET /api/state's waiting leg (web/server.mjs) now carries WHO each open draft is for
-// (`person_name`, `person_network`), the campaign's own name (`campaign_name`) and the person's
+// (`person_name`, `person_network`, `person_channels`), the campaign's own name (`campaign_name`) and the person's
 // earlier messages (`earlier`), worded by the database exactly as the Django queue's card words
 // them (web-django/social/views.py: EARLIER_MESSAGE, _earlier_segment, _prior_contact), and
-// web/index.html's waiting() renders the recipient in the meta row («for Ann (linkedin)», plain
-// text — the Node screen has no person page to link to) and one `.contact` line under the note.
+// web/index.html's waiting() renders the recipient in the meta row («for Ann (linkedin)», or
+// «for Ann (email, linkedin)» when the person is reached on more than one channel — the served
+// `person_channels`, people.network union contact_points.channel; plain text — the Node screen has
+// no person page to link to) and one `.contact` line under the note.
 // This was queue.html's one remaining declared parity deviation; the two approval screens now
 // agree word for word.
 //
@@ -169,6 +171,7 @@ const PEOPLE = {
   dana: ['li:dana', 'Dana', 'reddit'],
   eve: ['li:eve', 'Eve', 'linkedin'],
   frank: ['li:frank', 'Frank', 'linkedin'],
+  gus: ['li:gus', 'Gus', 'linkedin'],
 };
 
 async function addCampaign(name) {
@@ -178,11 +181,11 @@ async function addCampaign(name) {
 }
 
 // One open draft (`waiting` or `approved`) — the population `WAITING_SQL` serves.
-async function addOpen(key, person, campaign, status, kind) {
+async function addOpen(key, person, campaign, status, kind, network = 'linkedin') {
   const rows = await sql(
     `insert into drafts (network, kind, status, body, target_note, target_person, campaign_id)
-     values ('linkedin', $1, $2, $3, $4, $5, $6) returning id`,
-    [kind, status, `text ${key}`, `note ${key}`, person ? PEOPLE[person][0] : null, campaign ? camp[campaign] : null]);
+     values ($7, $1, $2, $3, $4, $5, $6) returning id`,
+    [kind, status, `text ${key}`, `note ${key}`, person ? PEOPLE[person][0] : null, campaign ? camp[campaign] : null, network]);
   openIds[key] = String(rows[0].id);
 }
 
@@ -281,6 +284,12 @@ before(async () => {
   await addMessage('msg-frank-b', '2026-12-03 08:00', 'out', 'frank', frankSentB);
   await addMessage('msg-frank-in', '2026-12-03 08:00', 'in', 'frank', null);
 
+  // Gus is filed on linkedin and ALSO reached by email (an active point) and on x (a bounced one,
+  // which still counts): the email draft below is addressed to him.
+  await sql(`insert into contact_points (person, channel, address, status) values
+    ('li:gus', 'email', 'gus@example.test', 'active'),
+    ('li:gus', 'x', '@gus', 'bounced')`);
+
   // The open queue — every row here renders a card on both screens.
   await addOpen('ann-beta', 'ann', 'Beta', 'waiting', 'dm');
   await addOpen('bob-beta', 'bob', 'Beta', 'waiting', 'dm');
@@ -290,6 +299,7 @@ before(async () => {
   await addOpen('eve-alpha', 'eve', 'Alpha', 'waiting', 'comment');
   await addOpen('frank-beta', 'frank', 'Beta', 'waiting', 'dm');
   await addOpen('no-person', null, 'Alpha', 'waiting', 'comment');
+  await addOpen('gus-email', 'gus', null, 'waiting', 'dm', 'email');
 
   let port = 40000 + Math.floor(Math.random() * 20000);
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -327,6 +337,7 @@ const EXPECTED = () => ({
   [openIds['frank-beta']]: { person: 'frank', campaign: 'Beta',
     earlier: '1 reply, 1 sent (Alpha), 1 sent (Beta)' },
   [openIds['no-person']]: { person: null, campaign: 'Alpha', earlier: null },
+  [openIds['gus-email']]: { person: 'gus', campaign: null, earlier: null },
 });
 
 // --- the payload ------------------------------------------------------------
@@ -346,8 +357,12 @@ test('the waiting leg serves who each open draft is for, its campaign, and the p
       if (exp.person) {
         assert.equal(d.person_name, PEOPLE[exp.person][1], `${id}: person_name ${JSON.stringify(d)}`);
         assert.equal(d.person_network, PEOPLE[exp.person][2], `${id}: person_network ${JSON.stringify(d)}`);
+        assert.deepEqual(d.person_channels,
+          exp.person === 'gus' ? ['email', 'linkedin', 'x'] : [PEOPLE[exp.person][2]],
+          `${id}: person_channels ${JSON.stringify(d)}`);
       } else {
         assert.equal(d.person_name, null, `${id}: a draft naming nobody has no recipient`);
+        assert.deepEqual(d.person_channels, [], `${id}: and no channels, so no «for» element is drawn`);
         assert.equal(d.person_network, null, `${id}: and no network to name`);
       }
       assert.equal(d.campaign_name, exp.campaign, `${id}: campaign_name ${JSON.stringify(d)}`);
@@ -393,6 +408,21 @@ test('an approved draft carries the same person fields — the leg is the whole 
     assert.equal(approved.person_name, 'Carol');
     assert.equal(approved.person_network, 'x');
     assert.equal(approved.campaign_name, null);
+  });
+
+test('person_channels serves people.network union every contact point (a bounced one too) while person_network stays the one filed channel',
+  { timeout: 60_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const { waiting } = await getState();
+    const gus = waiting.find(d => String(d.id) === openIds['gus-email']);
+    assert.equal(gus.network, 'email', 'the draft is tagged Email');
+    assert.equal(gus.person_network, 'linkedin', 'person_network is unchanged: the one filed channel');
+    assert.deepEqual(gus.person_channels, ['email', 'linkedin', 'x'],
+      'sorted, distinct, the bounced x point included');
+    const ann = waiting.find(d => String(d.id) === openIds['ann-beta']);
+    assert.deepEqual(ann.person_channels, ['linkedin'], 'a person with only people.network: one element');
+    assert.equal(waiting.filter(d => String(d.id) === openIds['gus-email']).length, 1,
+      'the correlated subselect fans no row out');
   });
 
 // --- the client helpers, DB-free --------------------------------------------
@@ -511,6 +541,30 @@ test('waiting() renders the recipient in the meta row and the contact line under
   assert.match(html, /<div class="contact">Earlier with this person: 1 sent \(Alpha\), 1 reply<\/div>/);
   assert.doesNotMatch(html, /also open/, 'a person whose only open draft is this card says nothing here');
   assert.doesNotMatch(html, /href="\/admin/, 'the Node screen has no person page: the recipient is plain text');
+});
+
+test('waiting() words the recipient from person_channels, falls back to person_network, and escapes both', () => {
+  const { set, waiting } = loadContact();
+  const base = { id: 1, status: 'waiting', network: 'email', kind: 'dm', target_person: 'li:ann',
+    person_name: 'Ann', person_network: 'linkedin', campaign_name: null,
+    target_note: '', body: 'the text', earlier: null };
+  set([{ ...base, person_channels: ['email', 'linkedin'] }]);
+  assert.match(waiting(), /<span class="recipient">for Ann \(email, linkedin\)<\/span>/);
+  set([{ ...base, person_channels: ['linkedin'] }]);
+  assert.match(waiting(), /<span class="recipient">for Ann \(linkedin\)<\/span>/,
+    'a single channel renders byte-identically to the old wording');
+  set([{ ...base }]);
+  assert.match(waiting(), /<span class="recipient">for Ann \(linkedin\)<\/span>/,
+    'the key absent falls back to person_network');
+  set([{ ...base, person_channels: [] }]);
+  assert.match(waiting(), /<span class="recipient">for Ann \(linkedin\)<\/span>/,
+    'an empty array falls back to person_network');
+  set([{ ...base, person_channels: ['<b>x</b>', 'a&b'] }]);
+  const html = waiting();
+  assert.match(html, /for Ann \(&lt;b&gt;x&lt;\/b&gt;, a&amp;b\)/);
+  assert.doesNotMatch(html, /<b>x<\/b>/);
+  set([{ ...base, person_name: null, person_network: null, person_channels: [] }]);
+  assert.doesNotMatch(waiting(), /class="recipient"/, 'a draft naming nobody draws no «for» element');
 });
 
 test('waiting() joins both halves with "; also open: " and falls back to the also-open-only wording', () => {

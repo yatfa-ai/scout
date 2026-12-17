@@ -175,8 +175,10 @@ function waiting() {
     <span class="meta">${rows.length} of ${S.waiting.length}</span></div>` +
     '<p class="help">"Approve" applies to this card only; other drafts are not touched. After you click it, the agent sends the text and moves the card to "sent" — unless the draft\'s campaign is paused or done: then the text is held until the campaign is active again. The same holds while an active campaign\'s send window is closed: the text goes out when the window opens. And while the campaign\'s daily cap or minimum gap leaves no room for it: the text goes out when there is.</p>' +
     rows.map(d => {
-      // queue.html's card word for word: the recipient in the meta row («for Ann (linkedin)»,
-      // plain text — the Node screen has no person page to link to, unlike queue.html's link),
+      // queue.html's card word for word: the recipient in the meta row («for Ann (linkedin)», or
+      // «for Ann (email, linkedin)» for a person reached on several channels — the served
+      // `person_channels`, falling back to `person_network` when the key is absent or empty; plain
+      // text — the Node screen has no person page to link to, unlike queue.html's link),
       // and one line about the person under the note, both halves esc()'d on the way out.
       const earlier = earlierLine(d), also = alsoOpen(d);
       const contact = earlier ? (also ? `${earlier}; also open: ${esc(also)}` : earlier)
@@ -184,7 +186,7 @@ function waiting() {
       return `
     <div class="card ${d.status==='approved'?'approved':''}" id="d${d.id}">
       <div class="meta"><span class="tag">${esc(netLabel(d.network))}</span><span class="tag">${KIND[d.kind]}</span>
-        ${d.person_name ? `<span class="recipient">for ${esc(d.person_name)} (${esc(d.person_network)})</span>` : ''}
+        ${d.person_name ? `<span class="recipient">for ${esc(d.person_name)} (${esc(Array.isArray(d.person_channels) && d.person_channels.length ? d.person_channels.join(', ') : d.person_network)})</span>` : ''}
         ${d.target_url ? `<a href="${esc(d.target_url)}" target="_blank" rel="noopener">target</a>` : ''}
         ${d.status==='approved' ? `<span class="stamp">${stamp(d)}</span>` : ''}</div>
       <div class="note">${esc(d.target_note)}</div>
