@@ -12,7 +12,9 @@ written to.
 Four claims, and each has a mutant that must fail a named example:
 
   1. the recipient. A draft that names a person shows that person —
-     `People.__str__`, `name (network)` — linked to their admin change page.
+     `name (channels)` — every channel the person is reached on, `people.network`
+     UNION their contact points' (any status), the Node card's wording — linked
+     to their admin change page. A person with one channel reads `name (network)`.
      A draft that names none shows no recipient element at all, not an empty
      «for».
   2. ⚠️ the link survives a free-text primary key. `people.id` is `text`, and
@@ -33,8 +35,9 @@ Four claims, and each has a mutant that must fail a named example:
      (`select_related('target_person')`) and the page's whole history is ONE
      grouped statement over `interactions` — read for the people the open
      drafts name and nobody else, and not at all when none does. Measured: the
-     same statements at this fixture's 8 cards naming 6 people as at 60
-     naming 58.
+     same statements at this fixture's 10 cards naming 8 people as at 62
+     naming 60 (the person's contact channels are a correlated subquery in the
+     drafts statement, no statement of their own).
      Revert the join, drop the `person__in` filter, count the card's own
      draft as «also open», narrow «also open» to the filtered slice, or count
      a reply as sent — each was run as a mutant against this module, and each
@@ -91,7 +94,8 @@ QUEUE_HTML = PROJECT_DIR / 'social' / 'templates' / 'social' / 'queue.html'
 # --- the fixture -----------------------------------------------------------
 
 # key -> (people.id, name, network). The card's recipient label is
-# `People.__str__`, `name (network)`, over exactly these three columns.
+# `name (channels)`: the network, plus the channels of the person's contact
+# points (`CONTACT_POINTS`) when they have any.
 PEOPLE = {
     'ann': ('li:ann', 'Ann', 'linkedin'),
     'bob': ('li:bob', 'Bob', 'linkedin'),
@@ -106,6 +110,17 @@ PEOPLE = {
     # Has a message and no open draft: the person the history statement must
     # not be read for.
     'gina': ('li:gina', 'Gina', 'linkedin'),
+    # Filed on linkedin, plus an email contact point that BOUNCED: still a channel
+    # they are reached on, so the card reads "Hal (email, linkedin)".
+    'hal': ('li:hal', 'Hal', 'linkedin'),
+    # Filed on x with two contact points on x: the union is distinct, "Ida (x)".
+    'ida': ('x:ida', 'Ida', 'x'),
+}
+
+# person key -> [(channel, address, status)]. Only these people have contact points.
+CONTACT_POINTS = {
+    'hal': [('email', 'hal@example.test', 'bounced')],
+    'ida': [('x', 'ida-one', 'active'), ('x', 'ida-two', 'opted_out')],
 }
 
 # key -> campaign name. The second is markup, for the same reason as Eve's name.
@@ -130,6 +145,8 @@ OPEN_DRAFTS = {
     'odd_waiting': ('waiting', 'dm', 'odd', 'alpha'),
     'markup_waiting': ('waiting', 'comment', 'markup', 'gamma'),
     'frank_waiting': ('waiting', 'dm', 'frank', 'beta'),
+    'hal_waiting': ('waiting', 'dm', 'hal', 'beta'),
+    'ida_waiting': ('waiting', 'dm', 'ida', 'beta'),
     # A draft that names nobody: no recipient, no line.
     'noperson_waiting': ('waiting', 'comment', None, 'beta'),
 }
@@ -181,6 +198,8 @@ CHANGE_HREFS = {
     'odd': '/admin/social/people/od_2Fd_5Fid/change/',
     'markup': '/admin/social/people/li_3Amarkup/change/',
     'frank': '/admin/social/people/li_3Afrank/change/',
+    'hal': '/admin/social/people/li_3Ahal/change/',
+    'ida': '/admin/social/people/x_3Aida/change/',
 }
 
 # The lines the cards must carry, written out so a failure names the reading.
@@ -193,8 +212,8 @@ CAROL_APPROVED_LINE = 'Also open to this person: 1 draft in Alpha'
 # Ann's once a second DM of hers is open in Alpha (the example adds it).
 ANN_LINE_WITH_ANOTHER = ANN_LINE + '; also open: 1 draft in Alpha'
 
-# How many cards the cost example adds, each to a person of its own — 60 on
-# the page with the fixture's 8: enough that a query per card, for the person
+# How many cards the cost example adds, each to a person of its own — 62 on
+# the page with the fixture's 10: enough that a query per card, for the person
 # or for the history, is unmissable.
 VOLUME = 52
 VOLUME_PREFIX = 'volume'
@@ -359,6 +378,12 @@ def _seed():
             'insert into people (id, name, network) values (%s, %s, %s)',
             (person_id, name, network),
         )
+    for person, points in CONTACT_POINTS.items():
+        for channel, address, status in points:
+            database.sql(
+                'insert into contact_points (person, channel, address, status) values (%s, %s, %s, %s)',
+                (_person_id(person), channel, address, status),
+            )
     for name in CAMPAIGNS.values():
         database.sql('insert into campaigns (name, status) values (%s, %s)', (name, 'active'))
     for key, (kind, person, campaign) in SENT_DRAFTS.items():
@@ -402,9 +427,11 @@ def _seed():
 
 
 def _label(person_key):
-    """`People.__str__` for a fixture person: `name (network)`."""
+    """The card's recipient for a fixture person: `name (channels)`, the channels being
+    their network plus their contact points' (distinct, sorted), as the Node card words it."""
     _person_id, name, network = PEOPLE[person_key]
-    return f'{name} ({network})'
+    channels = {network} | {channel for channel, _address, _status in CONTACT_POINTS.get(person_key, [])}
+    return f'{name} ({", ".join(sorted(channels))})'
 
 
 def _change_href(person_key):
@@ -424,6 +451,14 @@ def _add_volume(volume):
     database.sql(
         """insert into people (id, name, network)
            select %s || ':person ' || g, %s || ' person ' || g, 'linkedin'
+           from generate_series(1, %s) g""",
+        (VOLUME_PREFIX, VOLUME_PREFIX, volume),
+    )
+    # An email contact point each, so the correlated channels subquery has a row to
+    # aggregate for every card: a per-card read of contact points would show.
+    database.sql(
+        """insert into contact_points (person, channel, address)
+           select %s || ':person ' || g, 'email', %s || '-' || g || '@example.test'
            from generate_series(1, %s) g""",
         (VOLUME_PREFIX, VOLUME_PREFIX, volume),
     )
@@ -447,6 +482,7 @@ def _remove_volume():
     # The drafts go first: `target_person` carries no `ON DELETE`, so the
     # database refuses to delete a person a draft still points at.
     database.sql('delete from drafts where body like %s', (f'{VOLUME_PREFIX}:%',))
+    database.sql('delete from contact_points where person like %s', (f'{VOLUME_PREFIX}:%',))
     database.sql('delete from people where id like %s', (f'{VOLUME_PREFIX}:%',))
 
 
@@ -567,6 +603,23 @@ class RecipientTest(QueuePriorContactTestCase):
         self.assertIsNotNone(meta, 'the card must carry a meta row')
         self.assertIn('<span class="recipient">', meta.group(1))
         self.assertNotIn('<span class="recipient">', card.replace(meta.group(0), ''))
+
+    def test_a_person_with_a_bounced_contact_point_is_worded_from_both_channels(self):
+        self.assertEqual(
+            self.recipient_of('hal_waiting'),
+            [(_change_href('hal'), 'Hal (email, linkedin)')],
+            'network ∪ contact points, any status: the bounced email still counts',
+        )
+
+    def test_a_channel_named_by_both_the_network_and_a_contact_point_reads_once(self):
+        self.assertEqual(
+            self.recipient_of('ida_waiting'), [(_change_href('ida'), 'Ida (x)')]
+        )
+
+    def test_a_person_with_no_contact_point_reads_exactly_as_people_str_does(self):
+        self.assertEqual(
+            self.recipient_of('ann_waiting_beta'), [(_change_href('ann'), 'Ann (linkedin)')]
+        )
 
     def test_a_draft_that_names_no_person_shows_no_recipient_at_all(self):
         card = self.card('noperson_waiting')
