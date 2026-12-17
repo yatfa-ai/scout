@@ -1,9 +1,9 @@
 """The `DEFAULT now()` columns of `schema.sql`, mirrored in the models.
 
-`schema.sql` gives ten columns a database-side default — `people.created_at`,
+`schema.sql` gives eleven columns a database-side default — `people.created_at`,
 `drafts.created_at`, `campaigns.created_at`, `leads.created_at`, `leads
 .stage_at`, `leads.updated_at`, `addons.created_at`, `templates.created_at`,
-`contact_points.created_at` and `posts.collected_at`, each `timestamptz NOT NULL
+`channels.created_at`, `contact_points.created_at` and `posts.collected_at`, each `timestamptz NOT NULL
 DEFAULT now()`. `inspectdb` cannot see a DB-side default, so the four adopted models
 declared theirs as a bare `DateTimeField()`, and a `NOT NULL` field with no
 default is a *required*
@@ -19,7 +19,7 @@ surface:
      ('-updated_at',)` while `bin/lead.mjs` maintains that column on both of
      its write paths.
 
-`models.py` now carries `db_default=Now()` + `editable=False` on the seven
+`models.py` now carries `db_default=Now()` + `editable=False` on the eight
 `created_at` columns and on `posts.collected_at`, and `auto_now=True` on `leads.updated_at`. These examples
 pin the three behaviours a future `inspectdb` re-run — or a field edit that
 drops one of those arguments — would silently undo. Nothing here is a claim
@@ -79,6 +79,9 @@ DB_DEFAULTED = {
     # The stored message texts: written by hand, on a VIEW-ONLY admin like
     # `addons`, so again the declaration alone is what this pins.
     'Templates': {'created_at': 'db_default'},
+    # The channel vocabulary: written by hand, on a VIEW-ONLY admin; its changelist
+    # carries the stamp as a column, and the declaration is what this pins.
+    'Channels': {'created_at': 'db_default'},
     # The people's contact points: written by hand, on a VIEW-ONLY admin, so
     # again the declaration alone is what this pins.
     'ContactPoints': {'created_at': 'db_default'},
@@ -132,6 +135,8 @@ CHANGELIST_TIMESTAMPS = {
     'Leads': ['created_at', 'updated_at'],
     # View-only, but the changelist has a 'collected' column of its own.
     'Posts': ['collected_at'],
+    # View-only, and the changelist lists the stamp as 'created'.
+    'Channels': ['created_at'],
 }
 
 # The two stamps scanned on a DETAIL page instead. `AddonsAdmin` gives
@@ -180,7 +185,7 @@ from django.contrib import admin
 from django.db.models import NOT_PROVIDED
 from django.db.models.functions import Now
 from social.models import (
-    Addons, Campaigns, ContactPoints, Drafts, Interactions, Leads, Ledger, People, Posts,
+    Addons, Campaigns, Channels, ContactPoints, Drafts, Interactions, Leads, Ledger, People, Posts,
     Questions, Templates,
 )
 
@@ -234,7 +239,7 @@ print(json.dumps({
     m.__name__: read(m)
     for m in (
         People, Drafts, Campaigns, Leads, Interactions, Questions, Ledger, Addons, Templates,
-        ContactPoints, Posts,
+        Channels, ContactPoints, Posts,
     )
 }))
 """
