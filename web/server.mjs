@@ -160,9 +160,17 @@ const routes = {
                        left join lateral (select max(d.sent_at) as last_sent_at from drafts d
                                            where d.target_person = p.id and d.status = 'sent') ls on true
                       order by p.first_seen desc, p.name`),
+    // `channels` is the same "Reached on" source the people leg serves (people.network union every
+    // contact_points.channel of the person, ANY status, distinct, sorted), as a correlated
+    // subselect: no join, so no fan-out and one row per lead. The Leads tab words a "Reached on"
+    // line from it only when the person has more than one channel.
     leads: await q(`select l.*, p.name, p.network, p.profile, p.headline,
                     floor(extract(epoch from now() - l.stage_at) / 86400)::int as days_in_stage,
-                    (l.deferred_until - current_date)::int as days_until_due
+                    (l.deferred_until - current_date)::int as days_until_due,
+                    coalesce((select array_agg(distinct u.channel order by u.channel)
+                                from (select p.network as channel
+                                      union select cp.channel from contact_points cp where cp.person = p.id) u
+                               where u.channel is not null), '{}') as channels
                     from leads l join people p on p.id = l.person
                     order by case l.stage when 'talking' then 0 when 'connected' then 1 when 'invited' then 2
                     when 'commented' then 3 when 'candidate' then 4 else 5 end, l.id`),
