@@ -142,10 +142,18 @@ const routes = {
     // never cast to timestamptz (a UTC-naive stamp cast reads in the server's timezone). `has_open_draft`
     // spells `queue.OPEN_STATUSES` (waiting, approved) inline, as every query here does. The four
     // turn words are worded in the browser from the first two; `last_sent_at` is NULL when never sent.
+    // `channels` is the "Reached on" column's source: the person's distinct channels, `people.network`
+    // plus every `contact_points.channel` of theirs in ANY status (bounced and opted_out included: it
+    // says where a person is filed, not whether to write — as `ContactChannelFilter` and
+    // `soc people --network` do), sorted by name, built in this statement (no per-row query).
     people: await q(`select p.*, (select count(*) from interactions i where i.person = p.id) as n,
                             li.direction as last_direction,
                             exists (select 1 from drafts d where d.target_person = p.id and d.status in ('waiting','approved')) as has_open_draft,
-                            ls.last_sent_at
+                            ls.last_sent_at,
+                            coalesce((select array_agg(distinct u.channel order by u.channel)
+                                        from (select p.network as channel
+                                              union select cp.channel from contact_points cp where cp.person = p.id) u
+                                       where u.channel is not null), '{}') as channels
                        from people p
                        left join lateral (select i.direction from interactions i where i.person = p.id
                                            order by i.ts desc, i.id desc limit 1) li on true
