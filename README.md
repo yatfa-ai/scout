@@ -595,7 +595,7 @@ stage moves off `deferred` — a `stage` command, an `add` re-add, a Django admi
 due-back date never outlives its stage, and `deferred_until` can never be stored on a lead in
 another stage (the `leads_deferred_until_check`). The Django Leads pane shows the date (read-only) in a
 "due back" column, with a due-back filter, as `soc due-back` lists it; the web screen's Leads tab
-shows a "Due back" line on the lead card (the date and "in N d", "today" or "N d overdue", counted by the database).
+shows a "Due back" line on the lead card (the date and "in N d", "today" or "N d overdue", counted by the database). When the person is reachable on more than one channel (their network plus every contact point, in any status), the card also shows a "Reached on" line naming them.
 
 `leads.stage_at` says since when the lead has been at its current stage; `lead.mjs list` shows it, and so do `soc leads`, the `lead` key of `soc dossier`, the
 in-stage column of the Django Leads pane and the web screen's Leads tab.

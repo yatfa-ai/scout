@@ -173,6 +173,15 @@ before(async () => {
   ids.dueIn = await seedDeferred('p-due-in', 'current_date + 3');
   ids.dueOver = await seedDeferred('p-due-over', 'current_date - 2');
   ids.dueNull = await seedDeferred('p-due-null', 'null');
+  // Multi-channel leads (the "Reached on" line): a person on linkedin with an active email point,
+  // a bounced x point and a second email point; and one with only the backfilled linkedin point.
+  ids.multi = await seedLead('p-multi', H23);
+  await sql(`insert into contact_points (person, channel, address, status) values
+    ('p-multi', 'email', 'a@example.test', 'active'),
+    ('p-multi', 'x', '@multi', 'bounced'),
+    ('p-multi', 'email', 'b@example.test', 'active')`);
+  ids.single = await seedLead('p-single', H23);
+  await sql(`insert into contact_points (person, channel, address) values ('p-single', 'linkedin', 'https://linkedin.example/in/single')`);
   baseline = await allLeads();
 
   let port = 40000 + Math.floor(Math.random() * 20000);
@@ -355,4 +364,50 @@ test('leads() renders no Due back line when deferred_until is null, and escapes 
   const esced = leads();
   assert.match(esced, /&lt;i&gt;x&lt;\/i&gt;/);
   assert.doesNotMatch(esced, /<i>/);
+});
+
+// --- channels ("Reached on"), the DB leg -----------------------------------------
+
+test('GET /api/state leads carry channels: network plus every contact point in any status, distinct and sorted, one row per lead',
+  { timeout: 30_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const res = await fetch(`${baseUrl}/api/state`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(res.status, 200);
+  const { leads } = JSON.parse(await res.text());
+  const byId = Object.fromEntries(leads.map(l => [String(l.id), l]));
+  assert.deepEqual(byId[ids.multi].channels, ['email', 'linkedin', 'x'],
+    'linkedin (network) + active email + bounced x + duplicate email -> distinct, sorted, status ignored');
+  assert.deepEqual(byId[ids.single].channels, ['linkedin'], 'only the backfilled point -> just linkedin');
+  assert.deepEqual(byId[ids.old].channels, ['linkedin'], 'no contact point at all -> the network alone');
+  assert.equal(leads.length, baseline.length, 'every lead is still returned');
+  assert.equal(new Set(leads.map(l => String(l.id))).size, leads.length, 'one row per lead: no fan-out');
+});
+
+// --- the "Reached on" line, DB-free --------------------------------------------
+
+test('leads() words a Reached on line from the served channels when the person has more than one', () => {
+  const { set, leads } = loadLeads();
+  set([leadRow({ channels: ['email', 'linkedin', 'x'] })]);
+  const html = leads();
+  assert.match(html, /<div class="facts"><b>Reached on:<\/b> Email, LinkedIn, X<\/div>/);
+  assert.match(html, /<span>Dana Lead · LinkedIn<\/span>/, 'the existing name · network span is kept');
+  assert.doesNotMatch(html, /undefined/);
+});
+
+test('leads() renders an unknown channel in the Reached on line as its raw name', () => {
+  const { set, leads } = loadLeads();
+  set([leadRow({ channels: ['linkedin', 'mastodon'] })]);
+  const html = leads();
+  assert.match(html, /<b>Reached on:<\/b> LinkedIn, mastodon<\/div>/);
+  assert.doesNotMatch(html, /undefined/);
+});
+
+test('leads() renders no Reached on line for a single channel, an empty channels, or no channels key', () => {
+  const { set, leads } = loadLeads();
+  for (const channels of [['linkedin'], [], undefined, null]) {
+    set([leadRow({ channels })]);
+    const html = leads();
+    assert.doesNotMatch(html, /Reached on/);
+    assert.doesNotMatch(html, /undefined/);
+  }
 });
