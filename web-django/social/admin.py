@@ -88,6 +88,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 from django.utils.http import urlencode
+from django.utils.text import smart_split, unescape_string_literal
 
 from . import queue
 from . import campaign_cap
@@ -968,6 +969,9 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     the empty marker when none was named) and `addon` is a filter beside it. The column is
     in `PERSON_RESEARCH_FIELDS`, so the change page shows it read-only and the form's UPDATE
     never writes it: a `soc person --addon` that lands while a form is open survives the save.
+
+    The search box also finds a person by the address or label of any of their contact
+    points (`get_search_results`), so an email held only as a contact point is not a dead end.
     """
 
     list_display = (
@@ -1010,6 +1014,43 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
     # ("who do we know at Acme"); `timezone` is an IANA name, not a thing one looks up by.
     search_fields = ('id', 'name', 'headline', 'relevance', 'profile', 'location', 'company', 'role')
     ordering = ('-created_at',)
+
+    def get_search_results(self, request, queryset, search_term):
+        """Django's search, plus a person's contact points' `address` and `label`.
+
+        Whitespace-split terms are still ANDed and each term still matches ANY of
+        `search_fields` — and now also a contact point of the person whose address or label
+        contains it (case-insensitive, `%` and `_` literal). Each term is answered by
+        Django's own `get_search_results` (so `search_fields` stays the single definition of
+        the existing half, quoting rules included) ORed with an EXISTS over `contact_points`.
+
+        EXISTS, not a join on `contactpoints__address`: a person with two matching contact
+        points is one row, and the changelist needs no DISTINCT. Any contact-point status
+        counts (`bounced` and `opted_out` too), as in `ContactChannelFilter`: this finds a
+        person, it does not say whether to write to them. `may_have_duplicates` is whatever
+        Django says about `search_fields`, which is False: the contact-point half adds none.
+        """
+        if not search_term or not search_term.strip():
+            return super().get_search_results(request, queryset, search_term)
+        may_have_duplicates = False
+        for bit in smart_split(search_term):
+            if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
+                bit = unescape_string_literal(bit)
+            # Re-quote so Django treats the bit as one term, whatever whitespace it holds.
+            quoted = '"' + bit.replace('\\', '\\\\').replace('"', '\\"') + '"'
+            by_field, duplicates = super().get_search_results(
+                request, self.model._default_manager.all(), quoted
+            )
+            may_have_duplicates |= duplicates
+            queryset = queryset.filter(
+                Q(pk__in=by_field.values('pk'))
+                | Exists(
+                    ContactPoints.objects.filter(person=OuterRef('pk')).filter(
+                        Q(address__icontains=bit) | Q(label__icontains=bit)
+                    )
+                )
+            )
+        return queryset, may_have_duplicates
 
     def formfield_for_dbfield(self, db_field, request, **kwargs):
         if db_field.name == 'attributes':
