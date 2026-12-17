@@ -54,8 +54,8 @@ def network_choices():
     A callable, not a list: Django evaluates callable `choices` every time
     they are used — each form render and validation, `get_network_display`,
     and the changelist filter all go through `network_choices` — so a channel
-    the operator adds while the server runs (`insert into channels`, the only
-    writer) is offered without a restart. The database constraint these
+    the operator adds while the server runs (`soc channel` or
+    `insert into channels`) is offered without a restart. The database constraint these
     choices stand in for is the FK to `channels(name)`
     (`<table>_network_fkey` in schema.sql; the CHECK over three literals it
     replaced is retired there), and they exist so the admin offers exactly the

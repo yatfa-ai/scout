@@ -247,8 +247,11 @@ The `network` vocabulary of `people`, `drafts`, `interactions` and `templates` i
 table, and it rides the same backup: `soc export` writes `channels.jsonl` and the restore brings it
 back before the people that point at it, so a channel that exists only in the dump comes back with
 it. A channel is a row, not a schema edit — add one with
-`insert into channels (name, label) values ('mastodon', 'Mastodon')` — and Scout still sends
-nothing on any channel.
+`soc channel --name mastodon --label Mastodon` (idempotent: a re-run without `--label` changes
+nothing, with `--label` it relabels; `soc channels` lists them) or with plain SQL,
+`insert into channels (name, label) values ('mastodon', 'Mastodon')`, which is the same row — and
+Scout still sends nothing on any channel: a channel is a place a record belongs to, never a promise
+that something can send there.
 
 `data/` is git-ignored: it contains real contacts and message text, so it does not belong in
 this repository. Keep backups somewhere private.
@@ -271,7 +274,7 @@ record rolls back everything and exits 1.
 | `interactions.jsonl` | `network` (a channel name from the `channels` table), `direction` (`in` or `out`), `kind`, `ts` | `id` — carry it only for a dump's own row. `person` (must already be in `people`), `post_url`, `parent_url`, `text`, `note` → NULL. `campaign` — the campaign **name**, resolved to `campaign_id` exactly as for drafts, so the past contact shows under that campaign; absent → NULL |
 | `posts.jsonl` | `person` (must already be in `people`), `url`, `kind` (`post`, `comment` or `repost`) | `id` — carry it only for a dump's own post. Without it the post is keyed by its `url`, and a re-run keeps the one already in the database. `text`, `published_at`, `reactions`, `comments`, `parent_url` → NULL (a missing date stays missing, it is never filled with now); `addon` → NULL (an add-on name; must be in `addons.jsonl` or already registered, else the import rolls back naming the line); `collected_at` → now |
 
-Contact points (`soc contact`, `soc contacts`) are storage only as far as sends go: the channel must be a row of the `channels` table (`soc contact --channel emial` is exit 2 listing the table's rows, and a new channel is `insert into channels` first, as for drafts and templates), one address belongs to one person, and
+Contact points (`soc contact`, `soc contacts`) are storage only as far as sends go: the channel must be a row of the `channels` table (`soc contact --channel emial` is exit 2 listing the table's rows, and a new channel is `soc channel` first (or `insert into channels`), as for drafts and templates), one address belongs to one person, and
 nothing reads them to approve or send. `soc migrate` backfills one contact point for every person already stored, and `soc person` files one for each person it adds, on the person's own network (`people.network`, which is left untouched): the address is the trimmed `profile`, else the person's `id`, `status` is `active`, and a contact point already filed on that channel for the person is kept as filed. So `soc contacts` lists those rows; `soc contact --person B` with an address already backfilled for person A is refused by the duplicate guard (exit 3, naming both), which is the intended identity behaviour; and `soc suppressed` (which reads only `bounced` and `opted_out`) is unchanged. Two people sharing a profile (or differing only in case) get one contact point between them: the second keeps `people.network` and has none, which a later change that drops the column must resolve first. An importer names itself with `soc contact --addon <name>` (a
 registered name, else exit 3 with nothing written; a trailing `--addon` is exit 2; a paused add-on is
 still accepted); the last add-on to name a contact point re-attributes it, a run with no `--addon` keeps

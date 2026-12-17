@@ -428,8 +428,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS templates_campaign_name_uniq ON templates(camp
 -- takes, one row per channel, named once. The `name` is the value those four columns store and the
 -- token an operator speaks (lowercase, the same shape `contact_points.channel` already takes); the
 -- `label` is its human-readable form, which a screen can show without re-deriving one from the
--- name. Nothing sends anything on any channel: the table is vocabulary STORAGE, and no command
--- creates or edits a channel in this slice -- its writers are the operator's SQL (a channel is a
+-- name. Nothing sends anything on any channel: the table is vocabulary STORAGE, and its
+-- writers are `soc channel` (an idempotent add or relabel), the operator's SQL (a channel is a
 -- row, `insert into channels`, which is the whole point: the vocabulary stopped being a schema
 -- edit) and the backup restore, which carries channels.jsonl back. The four seed rows are the
 -- networks the CHECK used to hold, so a database migrated from any earlier schema reads exactly as
@@ -548,7 +548,7 @@ CREATE INDEX IF NOT EXISTS posts_person_published_idx ON posts(person, published
 -- drafts, interactions and templates: a foreign key (`contact_points_channel_fkey`, added after the
 -- backfill below) means a typo (`emial`) is refused by the database instead of quietly becoming a
 -- new channel, and the same mailbox cannot be filed under two spellings. A new contact-point
--- channel is therefore a row, `insert into channels`, first. The lowercase-token CHECK stays (the
+-- channel is therefore a row, `soc channel` (or `insert into channels`), first. The lowercase-token CHECK stays (the
 -- foreign key is additive, and `channels.name` carries the same shape). `address` is stored as
 -- given (trimmed by `soc contact`); the database only refuses a blank one.
 --
