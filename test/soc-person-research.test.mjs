@@ -334,7 +334,7 @@ test('soc people lists never-researched first, then oldest researched_at, id as 
   await sql(`update people set status = 'replied' where id = 'p-old'`);
   assert.deepEqual(await ids([]), ['p-a', 'p-b', 'p-old', 'p-mid', 'p-new']);
   const row = JSON.parse((await soc(['people'])).stdout)[2];
-  assert.deepEqual(Object.keys(row), ['id', 'name', 'network', 'status', 'segment', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at', 'last_published_at', 'addon']);
+  assert.deepEqual(Object.keys(row), ['id', 'name', 'network', 'channels', 'status', 'segment', 'location', 'timezone', 'role', 'company', 'job_hunting', 'researched_at', 'last_published_at', 'addon']);
   assert.equal(row.last_published_at, null, 'no posts: null');
   assert.equal(row.researched_at, '2026-01-01T00:00:00.000Z');
 });
@@ -465,4 +465,32 @@ test('a wrong JSON type in a research key is rejected by Postgres and rolls the 
   assert.equal(r.code, 1, r.output);
   assert.equal(await person('good-before', restoreUrl), undefined, 'nothing from the failed import is kept');
   assert.equal(await person('bad-type', restoreUrl), undefined);
+});
+
+test('soc people prints channels right after network, still ends with addon: network UNION every contact point channel, one row per person', T, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await sql(`delete from contact_points`);
+  await sql(`delete from people`);
+  for (const [id, net] of [['ch-multi', 'linkedin'], ['ch-solo', 'x'], ['ch-bounced', 'linkedin']]) {
+    const r = await soc(['person', '--id', id, '--name', id, '--network', net]);
+    assert.equal(r.code, 0, r.output);
+  }
+  await sql(`insert into contact_points (person, channel, address, status) values
+               ('ch-multi', 'email', 'm1@example.org', 'active'),
+               ('ch-multi', 'email', 'm2@example.org', 'active'),
+               ('ch-bounced', 'email', 'b@example.org', 'bounced')`);
+  const rows = JSON.parse((await soc(['people'])).stdout);
+  assert.equal(rows.length, 3, 'several contact points never multiply rows');
+  const by = Object.fromEntries(rows.map(r => [r.id, r]));
+  assert.deepEqual(by['ch-multi'].channels, ['email', 'linkedin']);
+  assert.equal(by['ch-multi'].network, 'linkedin', 'network still prints people.network');
+  assert.deepEqual(by['ch-solo'].channels, ['x'], 'no contact point beyond the network one: [network]');
+  assert.deepEqual(by['ch-bounced'].channels, ['email', 'linkedin'], 'a bounced contact point is still listed');
+  for (const r of rows) {
+    assert.equal(Object.keys(r)[3], 'channels', 'channels directly after network');
+    assert.equal(Object.keys(r).at(-1), 'addon');
+    assert.equal(Object.keys(r).at(-2), 'last_published_at');
+  }
+  await sql(`delete from contact_points`);
+  await sql(`delete from people`);
 });

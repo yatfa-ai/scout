@@ -126,7 +126,7 @@ after(async () => {
 
 const dbNeeded = 'no live local Postgres (set TEST_DATABASE_URL) — waiting-on-them checks skipped';
 
-const KEYS = ['id', 'name', 'network', 'status', 'last_out_ts', 'last_out_id', 'campaign_id', 'last_sent_at', 'days_quiet'];
+const KEYS = ['id', 'name', 'network', 'channels', 'status', 'last_out_ts', 'last_out_id', 'campaign_id', 'last_sent_at', 'days_quiet'];
 
 const person = (id, network = 'linkedin') => sql(
   `insert into people (id, name, network, first_seen, status) values ($1, $2, $3, current_date, 'watching')`,
@@ -179,7 +179,7 @@ test('waiting-on-them lists a person whose latest message is outbound and who ha
   assert.deepEqual(Object.keys(rows[0]), KEYS);
   const [db] = await sql(`select max(sent_at) as s from drafts where target_person = 'ann'`);
   assert.deepEqual(rows[0], {
-    id: 'ann', name: 'Name of ann', network: 'linkedin', status: 'watching',
+    id: 'ann', name: 'Name of ann', network: 'linkedin', channels: ['linkedin'], status: 'watching',
     last_out_ts: '2026-12-01T09:00:00Z', last_out_id: rows[0].last_out_id, campaign_id: String(c),
     last_sent_at: db.s.toISOString(), days_quiet: 10,
   });
@@ -401,4 +401,34 @@ test('waiting-on-them is documented in soc help and is not an add-on contract co
   assert.match(help.stdout, /^ {2}waiting-on-them \[--campaign <id\|name>\] \[--network <n>\] \[--quiet-days <n>\] \[--limit <n>\]/m);
   const contract = JSON.parse((await soc(['contract'])).stdout);
   assert.equal(Object.hasOwn(contract.commands, 'waiting-on-them'), false);
+});
+
+test('waiting-on-them prints channels right after network: network UNION every contact point channel, one row per person', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await wroteTo('multi', 5, { network: 'linkedin' });
+  await wroteTo('solo', 5, { network: 'x' });
+  await wroteTo('bounced', 5, { network: 'linkedin' });
+  await contactPoint('multi', 'active', 'multi-1@example.org');
+  await contactPoint('multi', 'active', 'multi-2@example.org'); // several contact points never multiply rows
+  await contactPoint('bounced', 'bounced', 'bounced@example.org');
+
+  const rows = await list();
+  const by = Object.fromEntries(rows.map(r => [r.id, r]));
+  assert.deepEqual(ids(rows).sort(), ['multi', 'solo'], 'a bounced contact point still excludes the person, exactly as before');
+  assert.equal(rows.length, 2, 'one row per person');
+  assert.deepEqual(by.multi.channels, ['email', 'linkedin'], 'linkedin person with an email contact point');
+  assert.equal(by.multi.network, 'linkedin', 'network still prints people.network');
+  assert.deepEqual(by.solo.channels, ['x'], 'no contact point: just the network');
+  assert.deepEqual(Object.keys(by.multi).slice(0, 4), ['id', 'name', 'network', 'channels']);
+});
+
+test('waiting-on-them channels lists every contact point channel of an active person, sorted', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await wroteTo('ok', 5, { network: 'linkedin' });
+  await contactPoint('ok', 'active', 'ok@example.org');
+  await sql(`insert into contact_points (person, channel, address, status) values ('ok', 'x', 'ok-x', 'active')`);
+  const rows = await list();
+  assert.deepEqual(rows.map(r => r.channels), [['email', 'linkedin', 'x']]);
 });

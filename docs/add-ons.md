@@ -562,7 +562,7 @@ researches: the same exit codes (a trailing flag is 2, an unregistered name is 3
 paused add-on is accepted), the name stored in `people.addon`, output still `ok`. The last add-on to name
 a person re-attributes them; a run with no `--addon` (a research-flag-only refresh included) keeps the
 stored name, and a research-flag-only run that does name an add-on attributes an existing person. Every
-row of `soc people` ends with an `addon` key (the registered name, or `null`), and `soc people --addon
+row of `soc people` (which prints `channels` right after `network`: every channel the person is reached on, sorted, distinct, any contact point status) ends with an `addon` key (the registered name, or `null`), and `soc people --addon
 <name>` keeps only the people that add-on attributed, exactly as `soc posts --addon` does (a trailing flag
 is exit 2, an unregistered name exit 3, a paused add-on is accepted, it ANDs with `--network`/`--status`
 and the other filters before `--limit`, and unattributed people never match). The `person` object of `soc
@@ -589,13 +589,13 @@ A runnable importer that uses all three, with the traps (a bare `soc person` re-
 `soc needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]` is the read for the replies still
 waiting on a human: a JSON array, one row per person whose latest interaction is inbound and to whom no
 open draft (`waiting` or `approved`; a `draft`-status row does not count) is addressed. A row carries
-`id`, `name`, `network`, `status`, then `last_in_ts`, `last_in_id`, `campaign_id` (that message's own
+`id`, `name`, `network`, `channels` (every channel the person is reached on: `network` plus their contact points' channels, sorted, distinct, a bounced address included, never `null`), `status`, then `last_in_ts`, `last_in_id`, `campaign_id` (that message's own
 campaign, `null` if it names none) and `text` of the person's latest message, oldest waiting first. An
 add-on that writes answers reads this list, files its reply as a draft (`soc add ... --person <id>`), and
 the person drops off the list the moment that draft is `waiting`. `--campaign` keeps only people
 contacted in that campaign (a sent draft of it, or an outbound interaction naming it); an unknown
 campaign is exit 3. `--network <n>` keeps a person filed on that network or holding a contact point on that
-channel (whatever its status), as `soc people --network` does; the `network` key still prints `people.network`.
+channel (whatever its status), as `soc people --network` does; the `network` key still prints `people.network` and `channels` lists every channel the person is reached on, so a row shows why it matched.
 `--limit` defaults to 50, at most 500 (anything else is exit 2).
 
 It is the same list as the Django admin's "needs a reply" filter, and the same definition is written
@@ -607,7 +607,7 @@ the eight commands, so `contract_version` is untouched. Known limit: "latest" is
 `soc waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]` is the read for
 the people WE wrote to who went quiet, the half of the worklist `needs-reply` does not cover: a JSON array,
 one row per person whose latest interaction is outbound, with no open draft (`waiting` or `approved`) addressed
-to them and no `bounced` or `opted_out` contact point. A row carries `id`, `name`, `network`, `status`,
+to them and no `bounced` or `opted_out` contact point. A row carries `id`, `name`, `network`, `channels` (as in `soc needs-reply`; a bounced address is still listed there, though it excludes the person), `status`,
 `last_out_ts`, `last_out_id`, `campaign_id` (that message's own campaign, `null` if none), `last_sent_at` (the
 newest `sent_at` of their sent drafts, any campaign) and `days_quiet` (whole days since it, on the database
 clock; both `null` when no draft of theirs was ever sent), longest quiet first. `--quiet-days <n>` (1..3650)
