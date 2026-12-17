@@ -126,7 +126,7 @@ after(async () => {
 
 const dbNeeded = 'no live local Postgres (set TEST_DATABASE_URL) — needs-reply checks skipped';
 
-const KEYS = ['id', 'name', 'network', 'status', 'last_in_ts', 'last_in_id', 'campaign_id', 'text'];
+const KEYS = ['id', 'name', 'network', 'channels', 'status', 'last_in_ts', 'last_in_id', 'campaign_id', 'text'];
 
 
 const person = (id, network = 'linkedin') => sql(
@@ -169,7 +169,7 @@ test('needs-reply lists a person whose latest message is inbound and who has no 
   await message('ann', 'in', '2026-12-02T09:00:00Z', { campaign: c, text: 'sounds good, tell me more' });
   const rows = await list();
   assert.deepEqual(rows, [{
-    id: 'ann', name: 'Name of ann', network: 'linkedin', status: 'watching',
+    id: 'ann', name: 'Name of ann', network: 'linkedin', channels: ['linkedin'], status: 'watching',
     last_in_ts: '2026-12-02T09:00:00Z', last_in_id: rows[0].last_in_id, campaign_id: String(c),
     text: 'sounds good, tell me more',
   }]);
@@ -352,4 +352,29 @@ test('needs-reply is documented in soc help and is not an add-on contract comman
   assert.match(help.stdout, /^ {2}needs-reply \[--campaign <id\|name>\] \[--network <n>\] \[--limit <n>\]/m);
   const contract = JSON.parse((await soc(['contract'])).stdout);
   assert.equal(Object.hasOwn(contract.commands, 'needs-reply'), false);
+});
+
+test('needs-reply prints channels right after network: network UNION every contact point channel, one row per person', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await person('multi', 'linkedin');
+  await person('solo', 'x');
+  await person('bounced', 'linkedin');
+  for (const id of ['multi', 'solo', 'bounced']) await message(id, 'in', '2026-12-02T09:00:00Z');
+  await contactPoint('multi', 'active', 'multi-1@example.org');
+  await contactPoint('multi', 'active', 'multi-2@example.org'); // several contact points never multiply rows
+  await contactPoint('bounced', 'bounced', 'bounced@example.org');
+
+  const rows = await list();
+  assert.equal(rows.length, 3, 'one row per person');
+  const by = Object.fromEntries(rows.map(r => [r.id, r]));
+  assert.deepEqual(by.multi.channels, ['email', 'linkedin'], 'linkedin person with an email contact point');
+  assert.equal(by.multi.network, 'linkedin', 'network still prints people.network');
+  assert.deepEqual(by.solo.channels, ['x'], 'no contact point: just the network');
+  assert.deepEqual(by.bounced.channels, ['email', 'linkedin'], 'a bounced contact point is still listed');
+  assert.deepEqual(Object.keys(by.multi).slice(0, 4), ['id', 'name', 'network', 'channels']);
+
+  const viaEmail = await list('--network', 'email');
+  assert.deepEqual(ids(viaEmail).sort(), ['bounced', 'multi']);
+  assert.ok(viaEmail.every(r => r.channels.includes('email')), 'a row matched through a contact point says why in channels');
 });

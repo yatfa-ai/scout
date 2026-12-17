@@ -1686,7 +1686,9 @@ const commands = {
   //
   // --network keeps a person filed on that network (people.network) OR holding a contact point on that
   // channel, whatever the contact point's status. EXISTS, never a join, so a person with two matching
-  // contact points is one row; the `network` key still prints people.network. A strict superset of the
+  // contact points is one row; the `network` key still prints people.network and `channels` (right after it)
+  // lists every channel the person is reached on: people.network UNION their contact_points.channel, sorted,
+  // distinct, any contact-point status, never null (the expression `soc leads` prints), so a row says why it matched. A strict superset of the
   // old people.network match; `needs-reply` and `waiting-on-them` answer --network the same way.
   async people() {
     const network = optionalValue('network', '<network>');
@@ -1707,7 +1709,12 @@ const commands = {
       process.exit(3);
     }
     out(await q(
-      `select p.id, p.name, p.network, p.status, p.segment, p.location, p.timezone, p.role, p.company,
+      `select p.id, p.name, p.network,
+              coalesce((select array_agg(distinct u.channel order by u.channel)
+                         from (select p.network as channel
+                               union select cp.channel from contact_points cp where cp.person = p.id) u
+                        where u.channel is not null), '{}') as channels,
+              p.status, p.segment, p.location, p.timezone, p.role, p.company,
               p.job_hunting, p.researched_at, lp.last_published_at, p.addon
          from people p
          left join (select person, max(published_at) as last_published_at from posts group by person) lp
@@ -1728,7 +1735,7 @@ const commands = {
   //
   // Read-only: the "needs a human next" worklist as a JSON array, one row per PERSON (not per
   // message): people whose latest interaction is inbound and to whom no open draft is addressed.
-  // The columns after id/name/network/status come from that latest interaction, which is inbound by
+  // The columns after id/name/network/channels/status come from that latest interaction, which is inbound by
   // definition: last_in_ts, last_in_id, campaign_id (that message's own campaign, null if none) and
   // text. Oldest waiting first (last_in_ts asc, last_in_id asc); --limit defaults to 50, at most 500,
   // anything else exit 2 (as `soc people`).
@@ -1741,6 +1748,9 @@ const commands = {
   // rows without --limit equals `CampaignsAdmin.people_needing_reply`. test/soc-needs-reply.test.mjs
   // mirrors web-django/tests/test_admin_campaigns.py; change the two together.
   //   * `interactions.person` has no foreign key: only people that exist in `people` appear.
+  //   * `channels` (right after `network`, which still prints people.network) is every channel the person is
+  //     reached on: people.network UNION their contact_points.channel, sorted, distinct, any contact-point status,
+  //     never null; the same correlated subselect `soc leads` prints, so several contact points never multiply rows.
   //   * "latest" is a TEXT sort on `ts`, so an approximate `~` stamp sorts last.
   //   * An unknown --campaign is exit 3 (campaignByRef). Storage readout only: nothing reads it to
   //     approve or send, and it is not in CONTRACT_FLAGS (contract_version is untouched).
@@ -1755,7 +1765,12 @@ const commands = {
     }
     const campaign = ref === null ? null : await campaignByRef(ref);
     out(await q(
-      `select p.id, p.name, p.network, p.status,
+      `select p.id, p.name, p.network,
+              coalesce((select array_agg(distinct u.channel order by u.channel)
+                         from (select p.network as channel
+                               union select cp.channel from contact_points cp where cp.person = p.id) u
+                        where u.channel is not null), '{}') as channels,
+              p.status,
               li.ts as last_in_ts, li.id as last_in_id, li.campaign_id, li.text
          from people p
          join lateral (select i.id, i.ts, i.direction, i.campaign_id, i.text
@@ -1794,7 +1809,7 @@ const commands = {
   // `WhoseTurnFilter`), which has no age, does not hide people with a follow-up already queued and
   // ignores contact points; the admin filter is untouched. Chasing an opt-out must never be invited.
   //
-  // Keys, in order: id, name, network, status, last_out_ts, last_out_id, campaign_id (that last out
+  // Keys, in order: id, name, network, channels, status, last_out_ts, last_out_id, campaign_id (that last out
   // message's own campaign, null if none), last_sent_at, days_quiet.
   //   * `last_sent_at` = max(drafts.sent_at) over the person's `sent` drafts of ANY campaign,
   //     printed as `soc progress` prints it. `days_quiet` = floor(days since it) as an int on the
@@ -1808,6 +1823,10 @@ const commands = {
   //   * Order: last_sent_at asc nulls last, last_out_ts asc, last_out_id asc; --limit trims after.
   //   * "latest" is a TEXT sort on `ts`, so a `~` stamp sorts last and can mask a real later reply;
   //     inherited from needs-reply and the admin, documented and not fixed.
+  //   * `channels` (right after `network`, which still prints people.network) is every channel the person is
+  //     reached on: people.network UNION their contact_points.channel, sorted, distinct, never null. ANY
+  //     contact-point status counts, so a bounced address is still listed there (the person is excluded from
+  //     this worklist by the rule above all the same).
   //   * `interactions.person` has no foreign key: only people that exist in `people` appear.
   // Storage readout only: nothing reads it to approve or send, it is not in CONTRACT_FLAGS and
   // contract_version is untouched.
@@ -1828,7 +1847,12 @@ const commands = {
     }
     const campaign = ref === null ? null : await campaignByRef(ref);
     out(await q(
-      `select p.id, p.name, p.network, p.status,
+      `select p.id, p.name, p.network,
+              coalesce((select array_agg(distinct u.channel order by u.channel)
+                         from (select p.network as channel
+                               union select cp.channel from contact_points cp where cp.person = p.id) u
+                        where u.channel is not null), '{}') as channels,
+              p.status,
               lo.ts as last_out_ts, lo.id as last_out_id, lo.campaign_id,
               ls.last_sent_at,
               floor(extract(epoch from now() - ls.last_sent_at) / 86400)::int as days_quiet
@@ -2658,9 +2682,9 @@ const commands = {
   inbound --network --text [--id --person --address --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person address url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [--addon <name>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. --addon <name> (optional) attributes the person to a registered add-on, as on post (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract). Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2. It also files the person's contact point on --network in the same statement (see contact)
-  people [--network <n>] [--status <s>] [--addon <name>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --network keeps people filed on that network or holding a contact point on that channel; --addon keeps only the people that add-on attributed (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed people never match); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)
-  needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); --network keeps a person filed on that network or holding a contact point on that channel, whatever its status (as people --network; the network key still prints people.network); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
-  waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]   read-only JSON array, one row per person WE wrote to who went quiet, longest quiet first: id, name, network, status, last_out_ts, last_out_id, campaign_id, last_sent_at, days_quiet (the person's latest interaction is outbound, last_out_ts, last_out_id and campaign_id being that message's; last_sent_at is the newest sent_at of their sent drafts of any campaign and days_quiet the whole days since it on the database clock, both null when they have none, never aged from the free-text ts); a person is listed when no waiting or approved draft is addressed to them and none of their contact points is bounced or opted_out (wider than the Django admin's "waiting on them" filter, which ignores both); --quiet-days <n> (1..3650, else exit 2) keeps only people whose last_sent_at is at least n days old, so a person with no sent draft is excluded with it and listed last without it; --campaign and --network as in needs-reply (--network: a person filed on that network or holding a contact point on that channel, whatever its status; a bounced or opted_out contact point still excludes the person; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
+  people [--network <n>] [--status <s>] [--addon <name>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --network keeps people filed on that network or holding a contact point on that channel; --addon keeps only the people that add-on attributed (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed people never match); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)
+  needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); --network keeps a person filed on that network or holding a contact point on that channel, whatever its status (as people --network; the network key still prints people.network and channels lists every channel the person is reached on); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
+  waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]   read-only JSON array, one row per person WE wrote to who went quiet, longest quiet first: id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, last_out_ts, last_out_id, campaign_id, last_sent_at, days_quiet (the person's latest interaction is outbound, last_out_ts, last_out_id and campaign_id being that message's; last_sent_at is the newest sent_at of their sent drafts of any campaign and days_quiet the whole days since it on the database clock, both null when they have none, never aged from the free-text ts); a person is listed when no waiting or approved draft is addressed to them and none of their contact points is bounced or opted_out (wider than the Django admin's "waiting on them" filter, which ignores both); --quiet-days <n> (1..3650, else exit 2) keeps only people whose last_sent_at is at least n days old, so a person with no sent draft is excluded with it and listed last without it; --campaign and --network as in needs-reply (--network: a person filed on that network or holding a contact point on that channel, whatever its status; a bounced or opted_out contact point still excludes the person, though it still counts in channels; the network key still prints people.network and channels lists every channel the person is reached on; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]   read-only JSON array, one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), stage, stage_at, days_in_stage (whole days since stage_at on the database clock), deferred_until (YYYY-MM-DD text, null unless the lead is deferred with a return date), days_until_due (deferred_until minus the database's current date; negative = overdue; null with no date; due-back is the windowed read), open_drafts (drafts addressed to the person in draft, waiting or approved), sent_since_stage (their sent drafts with sent_at >= stage_at), last_sent_at (newest sent_at of their sent drafts, null if none), suppressed (a contact point is bounced or opted_out); --stage is one of candidate, commented, invited, connected, talking, client, dead, deferred (else exit 2), --stage-before is an exclusive upper bound on stage_at (missing or unparseable is exit 2), --untouched keeps only leads with no open draft, none sent since stage_at and not suppressed (--stage connected --untouched is "accepted and not written to"); "written to" is measured only by drafts.sent_at, never by the free-text interactions.ts; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]   read-only JSON array, one row per deferred lead that has a return date, earliest first (deferred_until, then id): id (the lead id, a string), person, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), stage_at, deferred_until (YYYY-MM-DD text), days_until_due (deferred_until minus the database's current date; negative = overdue), pain, next_step, suppressed (a contact point is bounced or opted_out; still listed); --from and --until are inclusive real calendar dates (else exit 2; --from after --until is exit 2); with neither flag the window is due today or overdue (<= the database's current date), with one flag the other side is open; a deferred lead with no return date (parked without --until) is NOT listed; --limit defaults to 50, max 500 (exit 2 otherwise); storage readout only, not part of the add-on contract
   progress [--campaign <id|name>]   read-only JSON array, one row per campaign in id order (--campaign keeps one; an unknown campaign is exit 3, any other flag exit 2): id, name, status, drafts, waiting, approved, sent, skipped, sent_24h, last_sent_at, contacted, replied, needs_reply -- lifetime counts of its drafts by status, sent_24h on the database clock, and the people figures of the Django admin's Campaigns pane (contacted: a sent draft of it or an out interaction naming it; replied: contacted people with an inbound message naming it or naming none; needs_reply: contacted people whose latest interaction is inbound and who have no waiting or approved draft, as soc needs-reply --campaign lists them); a campaign with nothing prints zeros and a null last_sent_at; storage readout only, not part of the add-on contract

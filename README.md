@@ -460,7 +460,7 @@ nothing written; a trailing `--addon` is exit 2; a paused add-on is still accept
 a person re-attributes them, and a run with no `--addon` keeps the stored name. See `docs/add-ons.md`,
 "Importers and enrichers".
 
-`soc people` is read-only and prints a JSON array (`id`, `name`, `network`, `status`, `segment`, the six
+`soc people` is read-only and prints a JSON array (`id`, `name`, `network`, `channels` (every channel the person is reached on: `network` plus their contact points' channels, sorted, distinct, any contact point status, never `null`), `status`, `segment`, the six
 columns, `last_published_at`, then `addon`: the add-on that attributed the person, or `null`), least recently researched first: never-researched people come first,
 then by `researched_at` ascending. `--unresearched` keeps only the never-researched; `--researched-before` is an exclusive upper
 bound on `researched_at` and therefore leaves them out; giving both is exit 2. `last_published_at` is the
@@ -469,26 +469,26 @@ defines it), and `null` when the person has no dated post. `--published-since <I
 whose `last_published_at` is at or after the bound (inclusive, like `soc posts --since`; people with no dated
 post never match) and combines by AND with the other filters, `--limit` applying after it; a missing or
 unparseable value is exit 2. It is a storage readout only: nothing reads it to approve or send, and it is not
-part of the add-on contract. `--addon <name>` keeps only the people that add-on attributed (as `soc posts --addon`: a trailing flag is exit 2, an unregistered name exit 3, a paused add-on is accepted; ANDed with the other filters, `--limit` applying after it; unattributed people never match). `--network <n>` keeps the people filed on that network (`people.network`) or holding a contact point on that channel, whatever its status; the `network` key still prints `people.network`. `--limit` defaults to 50 (at most 500). The columns are in `soc export` and `bin/import.mjs` restores them; neither command is part
+part of the add-on contract. `--addon <name>` keeps only the people that add-on attributed (as `soc posts --addon`: a trailing flag is exit 2, an unregistered name exit 3, a paused add-on is accepted; ANDed with the other filters, `--limit` applying after it; unattributed people never match). `--network <n>` keeps the people filed on that network (`people.network`) or holding a contact point on that channel, whatever its status; the `network` key still prints `people.network` and `channels` lists every channel the person is reached on, so a row shows why it matched. `--limit` defaults to 50 (at most 500). The columns are in `soc export` and `bin/import.mjs` restores them; neither command is part
 of the add-on contract.
 
 `soc progress [--campaign <id|name>]` is read-only and prints a JSON array, one row per campaign in id order (`id`, `name`, `status`, `drafts`, `waiting`, `approved`, `sent`, `skipped`, `sent_24h`, `last_sent_at`, `contacted`, `replied`, `needs_reply`): the lifetime figures of the Django admin's Campaigns pane, copied from its definitions; an unknown campaign is exit 3, any other flag exit 2. Storage readout only; not part of the add-on contract.
 
 `soc needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]` is read-only and prints a JSON array,
-one row per person who needs a reply (`id`, `name`, `network`, `status`, then `last_in_ts`, `last_in_id`,
+one row per person who needs a reply (`id`, `name`, `network`, `channels` (as in `soc people`), `status`, then `last_in_ts`, `last_in_id`,
 `campaign_id` and `text` of their latest message), oldest waiting first. A person needs a reply when their
 latest interaction is inbound and no `waiting` or `approved` draft is addressed to them (a `draft`-status row
 does not count). It is the same list as the Django admin's "needs a reply" filter on People, and
 `--campaign` keeps only people contacted in that campaign, the figure the Campaigns pane's "needs a reply"
 column counts. `--network <n>` keeps a person filed on that network (`people.network`) or holding a contact point
-on that channel, whatever its status (as `soc people --network`); the `network` key still prints `people.network`.
+on that channel, whatever its status (as `soc people --network`); the `network` key still prints `people.network` and `channels` lists every channel the person is reached on.
 "Latest" is a text sort on `ts`, so an approximate `~` stamp sorts last. `--limit` defaults to
 50 (at most 500; exit 2 otherwise), an unknown campaign is exit 3. Storage readout only; not part of the
 add-on contract.
 
 `soc waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]` is the other half of
 that worklist: read-only, a JSON array with one row per person WE wrote to who went quiet (`id`, `name`,
-`network`, `status`, then `last_out_ts`, `last_out_id` and `campaign_id` of our latest message, `last_sent_at`
+`network`, `channels` (as in `soc people`; a bounced address is still listed there), `status`, then `last_out_ts`, `last_out_id` and `campaign_id` of our latest message, `last_sent_at`
 and `days_quiet`), longest quiet first. A person is listed when their latest interaction is outbound, no
 `waiting` or `approved` draft is addressed to them (a `draft`-status row does not hide them) and none of their
 contact points is `bounced` or `opted_out`. That last rule is deliberately wider than the Django admin's
