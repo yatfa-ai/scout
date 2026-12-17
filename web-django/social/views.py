@@ -62,6 +62,7 @@ from django.urls import reverse
 from django.views.decorators.http import require_POST
 
 from . import queue
+from .admin import _contact_channels, _reached_on
 from .campaign_pace import apply_pace_holds, pace_annotations
 from .addon_figures import annotate_figures, handout_now, unattributed_figures
 from .links import web_href
@@ -297,8 +298,13 @@ def _prior_contact(drafts):
 
     A `contact` is `{recipient, earlier, open_by_campaign}`:
 
-    * `recipient` — `{label, href}`: `People.__str__` (`name (network)`) and
-      the person's admin change page.
+    * `recipient` — `{label, href}`: `name (channels)` and the person's admin
+      change page, where `channels` is every channel the person is reached on
+      (`people.network` ∪ their contact points', any status — `admin._reached_on`,
+      the Node card's rule), read off the `person_contact_channels` annotation
+      `queue_page` puts on the drafts statement, so it costs no statement. A
+      one-channel person with no contact point reads `name (network)`, as
+      `People.__str__` does; `People.__str__` itself is not used here.
     * `earlier` — the messages already exchanged with that person, one string
       per (direction, campaign) group, oldest contact first.
     * `open_by_campaign` — how many open drafts are addressed to that person
@@ -343,7 +349,10 @@ def _prior_contact(drafts):
         contact = contacts.setdefault(
             person.pk,
             {
-                'recipient': {'label': str(person), 'href': _person_href(person.pk)},
+                'recipient': {
+                    'label': f'{person.name} ({_reached_on(person.network, draft.person_contact_channels)})',
+                    'href': _person_href(person.pk),
+                },
                 'earlier': [],
                 'open_by_campaign': Counter(),
             },
@@ -443,9 +452,11 @@ def queue_page(request):
     # `DraftsAdmin.list_select_related` in `social/admin.py`; that example is
     # what keeps it here.
     #
-    # `'target_person'` for the same reason about the card's recipient:
-    # `People.__str__` reads the person's own `name` and `network`, so without
-    # the join every card that names a person costs one more query.
+    # `'target_person'` for the same reason about the card's recipient: the
+    # label reads the person's own `name` and `network`, so without the join
+    # every card that names a person costs one more query. The person's other
+    # channels (`person_contact_channels`, a correlated subquery over their
+    # contact points) ride the same statement, so the label costs no query either.
     # `tests/test_queue_prior_contact.py` measures the whole card on a queue
     # of 8 open drafts naming 6 people and on one of 60 naming 58: the same
     # statements, the person included in the one that reads the drafts.
@@ -464,6 +475,7 @@ def queue_page(request):
                 F('campaign__send_until_hour'),
                 F('campaign__send_days'),
             ),
+            person_contact_channels=_contact_channels('target_person'),
             **pace_annotations(),
         )
         .filter(status__in=queue.OPEN_STATUSES)

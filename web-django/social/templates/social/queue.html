@@ -166,7 +166,7 @@ the same row. {% endcomment %}
     `tests/test_queue_campaign.py` pins both halves. {% endcomment %}
     {% if draft.campaign %}<span class="tag">{{ draft.campaign }}</span>{% endif %}
     {% comment %} Who the draft is for, on a card whose draft names a person:
-    the `People` row (`name (network)`) linked to that person's admin change
+    the person (`name (channels)` — every channel they are reached on, as the Node card words it) linked to that person's admin change
     page. `drafts.target_person` is nullable — a post, or a draft filed
     without `--person`, names nobody — so the guard is what keeps an empty
     «for» off that card. The view loads the person with the draft
