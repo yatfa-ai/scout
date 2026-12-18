@@ -434,7 +434,8 @@ class ContactPoints(models.Model):
     model: no form here ever writes a row, and `managed = False` keeps Django
     out of the DDL either way.
 
-    `soc migrate` backfills, and `soc person` files for each new person, one contact
+    `soc migrate` backfills, and `soc person`, `bin/import.mjs` and the admin's People add
+    form (`PeopleAdmin.save_model`) file for each new person, one contact
     point per person on the person's own network (`people.network`; address is the trimmed profile, else the person
     id), so a person normally has at least one; `people.network` is untouched.
 

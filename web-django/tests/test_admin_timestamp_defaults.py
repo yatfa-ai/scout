@@ -539,7 +539,9 @@ class AdminWriteTestCase(unittest.TestCase):
         if database is None:
             return
         # Anything an example added, and then the two seeded leads as they were.
+        # The add form files the person's network contact point, which would block the delete.
         database.sql('delete from leads where person = %s', (PROBE_PERSON,))
+        database.sql('delete from contact_points where person = %s', (PROBE_PERSON,))
         database.sql('delete from people where id = %s', (PROBE_PERSON,))
         for row in baseline:
             database.sql(
