@@ -582,6 +582,8 @@ person change page shows the add-on beside its history, and the person form's sa
 This is storage only: `soc post`, `soc person` and `soc contact` are not among
 the eight commands, so `contract_version` is untouched.
 
+`soc merge-person --from <id> --into <id>` is console only too, like `soc contact`: it is not part of the add-on contract, nothing is sent, and `contract_version` is untouched. It puts a person filed twice back into one row: `--from`'s contact points, drafts, interactions, questions, posts and lead are re-pointed to `--into`, `--from`'s `attributes` are laid under `--into`'s (`--into` wins a collision), its network contact point is filed on `--into` unless that address is already held, and `--from`'s row is deleted (its other column values are dropped with it). Both people having a lead is exit 3 and nothing is written. Interaction ids already minted keep their value, but they are content hashes that include the person (`inboundId`), so an add-on that re-sends an identical report naming the old `--from` id has it refused as an unknown person, not deduped: after a merge, report under the `--into` id. A re-run of the merge itself is exit 3 `no such person <from>`.
+
 A runnable importer that uses all three, with the traps (a bare `soc person` re-run resets an existing person's status to `watching`), is `examples/csv-importer-addon.mjs`, walked through in `docs/writing-an-add-on.md` ("A second example: an importer").
 
 ## Finding replies to answer
