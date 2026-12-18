@@ -820,7 +820,39 @@ class FollowUpDueFilter(admin.SimpleListFilter):
         return queryset
 
 
-class ContactChannelFilter(admin.SimpleListFilter):
+class _ReachedOnFilter(admin.SimpleListFilter):
+    """Shared base of the "reached on" filters: filed on a network OR holding a contact point on it.
+
+    A subclass names the two lookups that differ per changelist: `network_lookup`, the model's
+    path to `people.network` (`network` on People, `person__network` on Leads), and
+    `person_ref`, the outer column holding the person's id (`pk` on People, `person` on Leads).
+    Everything else is the one rule the CLI states as `people.network = $1 OR EXISTS (a
+    contact_points row on that channel)`.
+    """
+
+    title = 'reached on'
+    parameter_name = 'channel'
+    network_lookup = 'network'
+    person_ref = 'pk'
+
+    def lookups(self, request, model_admin):
+        return tuple((name, label) for name, label in network_choices())
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if not value or value not in {name for name, _ in network_choices()}:
+            return queryset
+        return queryset.filter(
+            Q(**{self.network_lookup: value})
+            | Exists(
+                ContactPoints.objects.filter(
+                    person=OuterRef(self.person_ref), channel=value
+                )
+            )
+        )
+
+
+class ContactChannelFilter(_ReachedOnFilter):
     """People reachable on a channel: filed on it OR holding a contact point on it.
 
     The People changelist's answer to `soc people|needs-reply|waiting-on-them
@@ -849,20 +881,26 @@ class ContactChannelFilter(admin.SimpleListFilter):
     `WhoseTurnFilter` and `FollowUpDueFilter` follow.
     """
 
-    title = 'reached on'
-    parameter_name = 'channel'
+    network_lookup = 'network'
+    person_ref = 'pk'
 
-    def lookups(self, request, model_admin):
-        return tuple((name, label) for name, label in network_choices())
 
-    def queryset(self, request, queryset):
-        value = self.value()
-        if not value or value not in {name for name, _ in network_choices()}:
-            return queryset
-        return queryset.filter(
-            Q(network=value)
-            | Exists(ContactPoints.objects.filter(person=OuterRef('pk'), channel=value))
-        )
+class LeadReachedOnFilter(_ReachedOnFilter):
+    """Leads whose person is reachable on a channel: the Leads twin of `soc leads|due-back --network`.
+
+    `soc leads` and `soc due-back` (`bin/soc.mjs`) keep a lead when its person is filed on
+    that network (`people.network`) OR holds a contact point on that channel, any status. This
+    is `ContactChannelFilter`'s rule through the lead's `person` (`person__network`, and the
+    EXISTS correlated on `leads.person`), so a lead filed on linkedin whose person also holds
+    an email contact point is listed under both, once, `bounced` and `opted_out` included.
+    The same channel the read-only `reached on` column prints.
+
+    An unknown, empty or stale value narrows nothing and the page renders, as for
+    `ContactChannelFilter`.
+    """
+
+    network_lookup = 'person__network'
+    person_ref = 'person'
 
 
 class NoContactPointFilter(admin.SimpleListFilter):
@@ -2831,7 +2869,7 @@ class LeadsAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'created_at',
         'updated_at',
     )
-    list_filter = ('stage', DueBackFilter)
+    list_filter = ('stage', DueBackFilter, LeadReachedOnFilter)
     search_fields = ('pain', 'next_step', 'source_url')
     # `stage_at` and `deferred_until` are `editable=False` (the `leads_stage_at` trigger owns
     # the first, `lead.mjs stage --until` and that trigger own the second), so they are in no
