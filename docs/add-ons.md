@@ -598,6 +598,7 @@ the person drops off the list the moment that draft is `waiting`. `--campaign` k
 contacted in that campaign (a sent draft of it, or an outbound interaction naming it); an unknown
 campaign is exit 3. `--network <n>` keeps a person filed on that network or holding a contact point on that
 channel (whatever its status), as `soc people --network` does; the `network` key still prints `people.network` and `channels` lists every channel the person is reached on, so a row shows why it matched.
+A person the operator answered by hand leaves the list once the answer is filed with `soc outbound` (an `out` interaction with no draft, console only and not part of this contract); an add-on does not call it.
 `--limit` defaults to 50, at most 500 (anything else is exit 2).
 
 It is the same list as the Django admin's "needs a reply" filter, and the same definition is written
@@ -628,7 +629,7 @@ read, these two only show the date beside the stage.
 `--untouched` keeps the leads with no open draft, no sent draft or hand-sent interaction since `stage_at` and no `bounced` or `opted_out`
 contact point; `--stage connected --untouched` is "accepted and not written to". An add-on that opens
 conversations reads this list and files each opener as a draft; the lead drops off it the moment that draft
-exists. "Written to" is `drafts.sent_at` plus `hand_sent_since_stage` (`out` interactions with no draft, minute-precision `ts` at or after `stage_at`). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary. Like `needs-reply` it is a storage readout and is not part of the contract: `contract_version` is
+exists. "Written to" is `drafts.sent_at` plus `hand_sent_since_stage` (`out` interactions with no draft, minute-precision `ts` at or after `stage_at`). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by `soc outbound`, or by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary. Like `needs-reply` it is a storage readout and is not part of the contract: `contract_version` is
 untouched.
 
 `soc funnel [--stage <s>] [--blocker <b>] [--limit <n>]` is read-only and answers "where does everyone stand, and what
@@ -658,7 +659,7 @@ ONE value per lead, the first match of this table, evaluated in SQL:
 `waiting_on_them` is one value, listed in `counts` where the table first yields it (row 3). `out_without_draft` is the
 all-time number of the person's `out` interactions with no `draft_id` (a message sent by hand): information only.
 `hand_sent_since_stage` is the number of those whose `ts` is a real minute-precision stamp at or after `stage_at`; it
-feeds the blocker, so a hand-sent message counts as written-to (`needs_reply` and `suppressed` still win). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary.
+feeds the blocker, so a hand-sent message counts as written-to (`needs_reply` and `suppressed` still win). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by `soc outbound`, or by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary.
 Storage readout only; not part of the add-on contract, so `contract_version` is untouched.
 
 ## Exit codes and streams
