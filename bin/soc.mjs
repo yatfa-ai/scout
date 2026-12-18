@@ -2841,6 +2841,70 @@ const commands = {
     out(rows.map(r => ({ ...r, id: Number(r.id) })));
   },
 
+  // soc same-person [--include-same-network] [--limit <n>]
+  //
+  // The finder `soc merge-person` needs. Read-only: ONE JSON array of GROUPS, each a set of two or
+  // more `people` rows whose normalised name is equal, `lower(regexp_replace(btrim(name), '\s+', ' ',
+  // 'g'))` (case and runs of whitespace are ignored, nothing fuzzier: no initials, diacritics or
+  // shared company). A group is {name, count, people: [...]}, `name` being the normalised name.
+  //
+  // A match is a CANDIDATE only: names collide between different humans, so nothing is merged and
+  // nothing is written. By default a group is kept only when its rows carry at least two distinct OWN
+  // `people.network` values (the same human filed from two channels); --include-same-network keeps
+  // same-network groups too (a human filed twice on one channel).
+  //
+  // Person row keys, in order: id, name, network, channels (people.network UNION the person's
+  // contact_points.channel, sorted, distinct, any status: the expression `soc leads` and `soc people`
+  // print), status, profile, company, role, lead_stage (null when the person has no lead),
+  // interactions (count of interactions.person = id), drafts (count of drafts.target_person = id).
+  // They let the operator pick `--into` and see the leads_person_uniq collision (both rows holding a
+  // lead, which makes merge-person exit 3) before merging with `soc merge-person --from <id> --into <id>`.
+  //
+  // Order: groups by count desc then name; people within a group by id. --limit is the number of
+  // GROUPS, default 50, 1..500, anything else exit 2 (the `soc people` rule); an unknown flag is exit 2.
+  // Console only, like merge-person and `soc contact`: not in CONTRACT_FLAGS, contract_version untouched.
+  async 'same-person'() {
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--limit') { i++; continue; }   // value read below
+      if (rest[i] === '--include-same-network') continue;
+      if (rest[i].startsWith('--')) usage(`unknown flag ${rest[i]}: soc same-person takes --include-same-network and --limit`);
+      usage(`unexpected argument ${rest[i]}: soc same-person takes --include-same-network and --limit`);
+    }
+    const includeSameNetwork = rest.includes('--include-same-network');
+    let limit = 50;
+    if (rest.includes('--limit')) {
+      const v = need(flag('limit'), '--limit <n>');
+      if (!/^\d{1,4}$/.test(v) || Number(v) < 1 || Number(v) > 500) usage(`--limit "${v}": expected a whole number from 1 to 500`);
+      limit = Number(v);
+    }
+    out(await q(
+      `with norm as (
+         select p.*, lower(regexp_replace(btrim(p.name), '\\s+', ' ', 'g')) as nname from people p
+       ), grp as (
+         select nname, count(*)::int as n from norm
+          group by nname
+         having count(*) >= 2 and ($1::boolean or count(distinct network) >= 2)
+          order by count(*) desc, nname
+          limit $2
+       )
+       select g.nname as name, g.n as count,
+              (select json_agg(json_build_object(
+                  'id', p.id, 'name', p.name, 'network', p.network,
+                  'channels', coalesce((select array_agg(distinct u.channel order by u.channel)
+                                          from (select p.network as channel
+                                                union select cp.channel from contact_points cp where cp.person = p.id) u
+                                         where u.channel is not null), '{}'),
+                  'status', p.status, 'profile', p.profile, 'company', p.company, 'role', p.role,
+                  'lead_stage', (select l.stage from leads l where l.person = p.id),
+                  'interactions', (select count(*)::int from interactions i where i.person = p.id),
+                  'drafts', (select count(*)::int from drafts d where d.target_person = p.id)
+                ) order by p.id)
+                 from norm p where p.nname = g.nname) as people
+         from grp g
+        order by g.n desc, g.nname`,
+      [includeSameNetwork, limit]));
+  },
+
   // soc merge-person --from <id> --into <id>
   //
   // MERGE TWO PERSON ROWS INTO ONE: the same human filed twice (say once from LinkedIn and once from
@@ -3134,6 +3198,7 @@ const commands = {
   messages <person-id> [--campaign <id|name>] [--limit <n>]   read-only JSON array of the person's interactions, both directions, oldest first: id, ts, direction, network, kind, campaign_id, in_reply_to, draft_id, post_url, addon, text, note (nulls stay null; campaign_id and draft_id are strings); --limit keeps the NEWEST n (default 50, 1..500, else exit 2) and prints them oldest first; --campaign filters on the message's own campaign_id (a message naming none is excluded; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; an unknown person is exit 3, a person with no messages is []; storage readout only, not part of the add-on contract
   contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>] [--addon <name>]   store where a person can be reached (storage only for sends: nothing reads it to approve or send; soc migrate backfills one per existing person and soc person files one for each person it adds, on the person's network, address = trimmed profile else the person id, never overwriting one already filed); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; --addon <name> (optional) attributes the contact point to a registered add-on, as on person (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract); the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or not a row of the channels table (a new channel is \`soc channel\` first), or a bad status is exit 2
   contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--addon <name>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id: id, person, channel, address, label, status, status_reason, created_at, addon (the add-on that attributed the contact point, null when none; always the last key) (--address: case-insensitive exact match; --addon keeps only that add-on's contact points (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed rows never match); --limit 1..1000, default 100)
+  same-person [--include-same-network] [--limit <n>]   read-only JSON array of GROUPS of people rows whose normalised name (lower case, trimmed, runs of whitespace collapsed) is equal, the finder for soc merge-person (console only, not part of the add-on contract; nothing is merged or sent): each group is {name, count, people: [...]}, a person is id, name, network, channels, status, profile, company, role, lead_stage (null with no lead), interactions, drafts (counts); by default a group is kept only when its rows have at least two distinct people.network values, --include-same-network keeps same-network groups too; a match is a CANDIDATE only (common names collide): check the rows, then soc merge-person --from <id> --into <id> (two people both holding a lead is exit 3 there, visible here as two lead_stage values); groups by count desc then name, people by id; --limit is the number of groups, defaults to 50, max 500 (exit 2 otherwise)
   merge-person --from <id> --into <id>   put a person filed twice back into ONE row (console only, not part of the add-on contract; nothing is sent): in one transaction every contact point, draft (target_person), interaction, question (asker), post and the lead of --from move to --into, --from's attributes are laid under --into's (an --into key wins) and --from's row is deleted; --into's name, profile, status, research columns and addon are kept and --from's other column values are dropped with its row; --from's network contact point is filed on --into first unless that address is already held; both people having a lead is exit 3 naming both leads and nothing is written; a missing flag or --from equal to --into is exit 2; an unknown person is exit 3; not idempotent (a re-run is exit 3 no such person <from>); interaction ids already minted keep their value, and because they are content hashes that include the person, a re-sent identical report naming the old id is refused as an unknown person, not deduped; prints {from, into, moved: {contact_points, drafts, interactions, questions, posts, leads}, attributes_merged}
   channels   read-only JSON array of the channel vocabulary, ordered by name: name, label, created_at (vocabulary only: a channel is a place a record belongs to, never a promise that something can send there; not part of the add-on contract)
   channel --name <n> [--label <text>]   add a channel or relabel one (idempotent upsert on name; vocabulary only: a channel is a place a record belongs to, never a promise that something can send there, and nothing sends on it): --name must be [a-z][a-z0-9_-]*, --label defaults to the name on a new channel; a re-run without --label changes nothing, with --label it relabels, the name never changes; prints name, label, created_at and inserted; a missing --name, a bad name or a trailing --label is exit 2 and writes nothing; once added, the channel is accepted by contact --channel and template --network; not part of the add-on contract
