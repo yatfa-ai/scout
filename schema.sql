@@ -595,7 +595,8 @@ ALTER TABLE contact_points ADD COLUMN IF NOT EXISTS addon text REFERENCES addons
 --     contact_points_channel_address_uniq, and the later row (by created_at, then id) is skipped by
 --     ON CONFLICT DO NOTHING.
 --     That person keeps `people.network`, which this statement never touches -- a later change that
---     drops the column has to resolve such people first.
+--     drops the column has to resolve such people first. `soc people --no-contact-point` lists exactly
+--     them (no contact point on their own network, any status) and must print `[]` before the column is dropped.
 --   * `status` stays `active`, `label` and `addon` NULL, `created_at` is the person's own.
 --   * NO trigger on `people`: it would file a contact point with a fresh id before a restore's
 --     contact_points leg and trip the unique index, rolling the restore back. The live paths are the console
