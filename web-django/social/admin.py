@@ -37,6 +37,10 @@ A third, `contact point` (`NoContactPointFilter`, "own network has none"), is th
 `soc people --no-contact-point`: the people with no contact point on their own network
 (`people.network`), whatever the status of any other contact point, which is where a
 shared-profile collision shows up.
+A fourth, `same name` (`SameNameFilter`), is the twin of `soc same-person`: the people another
+person row shares a normalised name with (on another network, or on any), so "same human,
+different channel" candidates are listed. A match is a candidate only (names collide); nothing is
+merged here and merging stays `soc merge-person`.
 The People changelist also prints that same union per row in a read-only `reached on`
 column beside `network` (`PeopleAdmin.reached_on`), and the Leads changelist carries the
 same union (`LeadsAdmin.reached_on`) from the same function.
@@ -83,6 +87,7 @@ from django.db.models import (
     Exists,
     ExpressionWrapper,
     F,
+    Func,
     IntegerField,
     Max,
     Min,
@@ -897,6 +902,73 @@ class NoContactPointFilter(admin.SimpleListFilter):
         )
 
 
+def _normalised_name(expression):
+    """`lower(regexp_replace(btrim(name), '\\s+', ' ', 'g'))`: `soc same-person`'s grouping key.
+
+    Written as the console writes it (case folded, the ends trimmed, every run of
+    whitespace collapsed to one space) so the admin and the console agree on which
+    names are equal. Nothing fuzzier: no initials, no diacritics, no company.
+    """
+    trimmed = Func(expression, function='btrim', output_field=TextField())
+    collapsed = Func(
+        trimmed, Value(r'\s+'), Value(' '), Value('g'),
+        function='regexp_replace', output_field=TextField(),
+    )
+    return Func(collapsed, function='lower', output_field=TextField())
+
+
+class SameNameFilter(admin.SimpleListFilter):
+    """People another person row shares a name with: the twin of `soc same-person`.
+
+    The People changelist's answer to `soc same-person` (`bin/soc.mjs`), which groups
+    `people` by the normalised name (`_normalised_name`) and lists the groups of two or
+    more rows. A match is a CANDIDATE only: names collide between different humans, so
+    nothing is merged here and the filter writes nothing; merging stays
+    `soc merge-person`.
+
+    Two choices:
+
+      * `other_network` ("on another network"): another person has the same normalised
+        name AND a different `people.network`, the console's default (one human filed from
+        two channels);
+      * `any` ("on any network"): another person has the same normalised name, whatever
+        its network, as `soc same-person --include-same-network` (one human filed twice
+        on one channel).
+
+    Both are an EXISTS over `People` that excludes the row itself, so a person matched by
+    two or three namesakes is still one row and there is no DISTINCT. Every member of a
+    group is listed, not one per group; sort by `name` to see the groups together.
+
+    Any other value — a stale bookmark, `?same_name=`, `?same_name=nonsense` — narrows
+    nothing and the changelist still renders. The parameter is claimed whatever its
+    value, which keeps it out of Django's `DisallowedModelAdminLookup` (a redirect, not
+    a page), the rule `NoContactPointFilter` and `ContactChannelFilter` follow.
+    """
+
+    title = 'same name'
+    parameter_name = 'same_name'
+
+    def lookups(self, request, model_admin):
+        return (
+            ('other_network', 'on another network'),
+            ('any', 'on any network'),
+        )
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value not in ('other_network', 'any'):
+            return queryset
+        namesakes = People.objects.annotate(
+            normalised_name=_normalised_name(F('name'))
+        ).filter(
+            ~Q(pk=OuterRef('pk')),
+            normalised_name=_normalised_name(OuterRef('name')),
+        )
+        if value == 'other_network':
+            namesakes = namesakes.filter(~Q(network=OuterRef('network')))
+        return queryset.filter(Exists(namesakes))
+
+
 class DueBackFilter(admin.SimpleListFilter):
     """Deferred leads by when they are due back: the Leads pane's answer to `soc due-back`.
 
@@ -1097,6 +1169,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         'network',
         ContactChannelFilter,
         NoContactPointFilter,
+        SameNameFilter,
         'status',
         'segment',
         ResearchedFilter,
