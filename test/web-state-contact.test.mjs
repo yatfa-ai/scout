@@ -427,7 +427,7 @@ test('person_channels serves people.network union every contact point (a bounced
 
 // --- the client helpers, DB-free --------------------------------------------
 
-// esc, when, netLabel, KIND, stamp, heldNotice, earlierLine, alsoOpen, needsYou and waiting lifted out of
+// esc, when, netLabel, KIND, stamp, heldNotice, unaddressedNotice, earlierLine, alsoOpen, needsYou and waiting lifted out of
 // web/index.html with the suite's new Function loader. The returned `set` installs the S the
 // helpers and waiting() read — the served vocabulary rides every S (the `channels` leg of
 // GET /api/state, the four seed rows), and a caller passes `extra` to over-ride or drop it.
@@ -446,13 +446,14 @@ function loadContact() {
     indexHtml.match(/^const KIND = .*$/m)?.[0],
     indexHtml.match(/^function stamp\(d\) \{[\s\S]*?^\}$/m)?.[0],
     indexHtml.match(/^function heldNotice\(d\) \{[\s\S]*?^\}$/m)?.[0],
+    indexHtml.match(/^function unaddressedNotice\(d\) \{[\s\S]*?^\}$/m)?.[0],
     indexHtml.match(/^function earlierLine\(d\) \{[\s\S]*?^\}$/m)?.[0],
     indexHtml.match(/^function alsoOpen\(d\) \{[\s\S]*?^\}$/m)?.[0],
     indexHtml.match(/^function needsYou\(rows, on\) \{[^\n]*\}$/m)?.[0],
     indexHtml.match(/^function waiting\(\) \{[\s\S]*?^\}$/m)?.[0],
   ];
   assert.ok(pieces.every(Boolean),
-    'web/index.html must define esc, when, netLabel, KIND, stamp, heldNotice, earlierLine, alsoOpen, needsYou and waiting');
+    'web/index.html must define esc, when, netLabel, KIND, stamp, heldNotice, unaddressedNotice, earlierLine, alsoOpen, needsYou and waiting');
   return new Function('CHANNELS', `${pieces.join('\n')}\nlet S = null, onlyMine = false;\nreturn { set: (rows, extra = {}) => { S = { channels: CHANNELS, ...extra, waiting: rows }; }, earlierLine, alsoOpen, waiting };`)(CHANNELS);
 }
 

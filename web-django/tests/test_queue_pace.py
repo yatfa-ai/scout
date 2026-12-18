@@ -215,7 +215,7 @@ def _seed():
     for key in ('capped', 'single', 'cap_zero', 'gap_short'):
         waiting[key] = database.sql(
             """insert into drafts (network, kind, status, body, campaign_id)
-               values ('linkedin', 'comment', 'waiting', %s, %s) returning id""",
+               values ('linkedin', 'post', 'waiting', %s, %s) returning id""",
             (f'waiting draft {key}', campaign_ids[key]),
         )[0]['id']
 

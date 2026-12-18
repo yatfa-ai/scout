@@ -218,7 +218,7 @@ def _seed():
             stamp = 'now()' if status == 'approved' else 'null'
             draft_ids[(key, status)] = database.sql(
                 f"""insert into drafts (network, kind, status, body, campaign_id, approved_at)
-                    values ('linkedin', 'comment', %s, %s, %s, {stamp}) returning id""",
+                    values ('linkedin', 'post', %s, %s, %s, {stamp}) returning id""",
                 (status, f'{status} draft for the window check, {key}', rows[key]['id'] if key else None),
             )[0]['id']
 

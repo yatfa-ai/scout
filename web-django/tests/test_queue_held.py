@@ -317,8 +317,10 @@ def _seed():
     for index, (key, (campaign_key, status)) in enumerate(DRAFTS.items(), start=1):
         row = database.sql(
             f"""insert into drafts (network, kind, status, body, campaign_id, approved_at)
-                values ('linkedin', 'comment', %s, %s, %s, {APPROVED_AT[status]})
+                values ('linkedin', 'post', %s, %s, %s, {APPROVED_AT[status]})
                 returning id""",
+            # A `post`, not a comment: a person-less comment now carries the «names no person»
+            # notice (tests/test_queue_names_no_person.py), and these examples count a card's notices.
             # A body that names neither a status nor anything the page says
             # about a held draft — see the fixture note at the top.
             (status, f'draft {index} for the queue check', campaign_ids.get(campaign_key)),
