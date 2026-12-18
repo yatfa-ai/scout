@@ -491,6 +491,23 @@ on that channel, whatever its status (as `soc people --network`); the `network` 
 50 (at most 500; exit 2 otherwise), an unknown campaign is exit 3. Storage readout only; not part of the
 add-on contract.
 
+A person answered BY HAND leaves this list once the answer is filed with `soc outbound` (below): an `out`
+interaction dated after their inbound message makes the latest interaction outbound. Nothing else records
+a hand answer, so without it the person stays listed forever.
+
+`soc outbound --network <channel> (--person <id> | --address <a>) --text "..." [--kind <k>] [--ts "YYYY-MM-DD HH:MM"] [--url <u>] [--note <n>] [--campaign <id|name>] [--id <key>]`
+files a message you wrote and sent yourself (a channel with no sender is ordinary): an `out` interaction
+with no draft. It prints `{id, inserted}`, and the same report twice is one row (`inserted: false`; `--id`
+is your own idempotency key). The person is named as in `soc inbound`: `--person` must exist (exit 3) or
+`--address` is resolved through their contact points (exit 3 for none, nothing written); giving both, or
+neither, is exit 2. `--network` must be a row of `channels` (exit 2), `--kind` is a draft kind (default
+`dm`), `--ts` must be a real minute stamp (`T` accepted; default the current UTC minute; an approximate `~`
+stamp is exit 2, because `soc funnel` never counts one: approximate history stays on the importer) and
+`--campaign` is resolved as elsewhere (unknown is exit 3). It only records the message: no lead stage
+changes and no draft, ledger row or add-on attribution is written. It is a console command, not part of the
+add-on contract (`contract_version` is unchanged). It is what makes a hand-sent message count as written-to
+in `soc funnel` and `soc leads --untouched`.
+
 `soc waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]` is the other half of
 that worklist: read-only, a JSON array with one row per person WE wrote to who went quiet (`id`, `name`,
 `network`, `channels` (as in `soc people`; a bounced address is still listed there), `status`, then `last_out_ts`, `last_out_id` and `campaign_id` of our latest message, `last_sent_at`
@@ -639,7 +656,7 @@ after the order; the filters are ANDed. `--untouched` keeps only leads with no o
 `stage_at` (sent draft or hand-sent interaction) and no suppressed contact point, so `soc leads --stage connected --untouched` is "accepted and not
 written to"; a lead with a bounced or opted-out contact point is listed without it (`suppressed: true`) so that
 an opt-out is never offered for a first message. A draft sent before the lead reached its current stage (a connection request, for a `connected`
-lead) is not a touch of this stage. **Limit:** "written to" is `drafts.sent_at` plus `hand_sent_since_stage`. **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary. Storage readout only; not part of the add-on contract.
+lead) is not a touch of this stage. **Limit:** "written to" is `drafts.sent_at` plus `hand_sent_since_stage`. **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by `soc outbound`, or by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary. Storage readout only; not part of the add-on contract.
 
 `soc funnel [--stage <s>] [--blocker <b>] [--limit <n>]` is read-only and answers "where does everyone stand, and what
 is holding each one" in one read, replacing the by-hand join of `people --unresearched`, `queue`, `leads` and
@@ -668,7 +685,7 @@ ONE value per lead, the first match of this table, evaluated in SQL:
 `waiting_on_them` is one value, listed in `counts` where the table first yields it (row 3). `out_without_draft` is the
 all-time number of the person's `out` interactions with no `draft_id` (a message sent by hand): information only.
 `hand_sent_since_stage` is the number of those whose `ts` is a real minute-precision stamp at or after `stage_at`; it
-feeds the blocker, so a hand-sent message counts as written-to (`needs_reply` and `suppressed` still win). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary.
+feeds the blocker, so a hand-sent message counts as written-to (`needs_reply` and `suppressed` still win). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by `soc outbound`, or by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary.
 Storage readout only; not part of the add-on contract, so `contract_version` is untouched.
 
 `soc due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]` is read-only and answers "who is due back in

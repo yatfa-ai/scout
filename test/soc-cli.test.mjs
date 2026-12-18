@@ -25,7 +25,7 @@ const soc = (...args) =>
 
 const COMMAND_NAMES = [
   'migrate', 'queue', 'show', 'add', 'revise', 'approved',
-  'sent', 'failed', 'inbound', 'question', 'person', 'export',
+  'sent', 'failed', 'inbound', 'outbound', 'question', 'person', 'export',
   'addon', 'addons', 'needs-reply', 'waiting-on-them', 'leads', 'funnel', 'due-back', 'progress', 'messages',
 ];
 

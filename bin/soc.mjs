@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { calendarDate, makeFlag, makeGuards } from '../lib/cli.mjs';
-import { inboundId } from '../lib/interaction-id.mjs';
+import { inboundId, interactionId } from '../lib/interaction-id.mjs';
 import { POST_KINDS } from '../lib/posts.mjs';
 import { placeholderProblem, renderTemplate, TEMPLATE_KINDS } from '../lib/template.mjs';
 import { channelNames } from '../lib/channels.mjs';
@@ -649,9 +649,9 @@ async function templateRender() {
 
 // SQL subselect shared by `soc leads` and `soc funnel`: how many of the person's interactions are a
 // message sent BY HAND since the lead's stage began. A hand-sent message is an `out` interaction
-// with no draft_id (only import can write one: `soc sent` always writes draft_id, `soc inbound`
-// writes direction 'in'). It must be recorded as such: an unrecorded hand-sent message is invisible
-// to any database read. Needs `l` (leads) in scope.
+// with no draft_id (written by `soc outbound` or by import: `soc sent` always writes draft_id,
+// `soc inbound` writes direction 'in'). It must be recorded as such: an unrecorded hand-sent message
+// is invisible to any database read. Needs `l` (leads) in scope.
 //   * interactions.ts is free text, so only a STAMP is counted: YYYY-MM-DD, then a space or 'T',
 //     then HH:MM. An approximate stamp such as `~2026-11` fails the regex and is never counted
 //     (it would sort last under collate "C" and always pass the comparison).
@@ -1580,6 +1580,91 @@ const commands = {
     out({ id, inserted: rows.length === 1 });
   },
 
+  // soc outbound --network <channel> (--person <id> | --address <a>) --text "..." [--kind <k>] [--ts "YYYY-MM-DD HH:MM"] [--url <u>] [--note <n>] [--campaign <id|name>] [--id <key>]
+  //
+  // A message the operator wrote and sent THEMSELVES (a channel with no sender is ordinary): the
+  // out-interaction with NO draft, which `soc sent` never writes (it always carries a draft_id) and
+  // `soc inbound` writes the other direction of. Before this door only a hand-built interactions.jsonl
+  // import could create one. Console only: NOT in CONTRACT_FLAGS, so contract_version is untouched (as
+  // `soc contact` and `soc person`). It only RECORDS the message: no lead stage change, no draft, no
+  // ledger row and no add-on attribution (addon stays NULL). What reads it: `soc funnel` and
+  // `soc leads --untouched` count it as written-to (HAND_SENT_SINCE_STAGE) and `soc needs-reply` drops a
+  // person whose latest interaction it now is.
+  //   * The person is named as `soc inbound` names it: --person (must exist in `people`, else exit 3) or
+  //     --address, resolved through contact_points by resolveAddressPersons (no contact point is exit 3,
+  //     nothing written). Both, or neither, is exit 2.
+  //   * --network must be a row of `channels` (channelNames), else exit 2 naming the rows.
+  //   * --ts must be a REAL minute stamp, `YYYY-MM-DD HH:MM` (a `T` accepted and stored as a space, so
+  //     the two spellings are one row), else exit 2: an approximate `~` stamp is never counted by
+  //     HAND_SENT_SINCE_STAGE, so it would be a row the funnel silently ignores. Approximate history
+  //     stays on the importer. Default: currentMinute().
+  //   * --kind is one of the drafts kinds (TEMPLATE_KINDS; default `dm`), else exit 2.
+  //   * The id is interactionId({direction: 'out', ...}) unless --id is given, `on conflict (id) do
+  //     nothing`: the same report twice is ONE row and the second answers inserted:false.
+  //   * --campaign goes through campaignByRef (unknown is exit 3); without it campaign_id is NULL.
+  async outbound() {
+    const network = need(flag('network'), '--network');
+    const text = need(flag('text'), '--text');
+    const address = rest.includes('--address') ? need(flag('address'), '--address <a>') : null;
+    const hasPerson = rest.includes('--person');
+    if (address !== null && address.trim() === '') { console.error('required: --address <a>'); process.exit(2); }
+    if (address !== null && hasPerson) {
+      console.error('--address and --person both name who the message went to: give one');
+      process.exit(2);
+    }
+    if (address === null && !hasPerson) {
+      console.error('required: --person <id> or --address <a>');
+      process.exit(2);
+    }
+    let person = hasPerson ? need(flag('person'), '--person <id>') : null;
+    const kind = rest.includes('--kind') ? need(flag('kind'), '--kind') : 'dm';
+    if (!TEMPLATE_KINDS.includes(kind)) {
+      console.error(`--kind "${kind}": expected ${TEMPLATE_KINDS.join(', ')}`);
+      process.exit(2);
+    }
+    let ts = currentMinute();
+    if (rest.includes('--ts')) {
+      const raw = need(flag('ts'), '--ts "YYYY-MM-DD HH:MM"');
+      const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(raw);
+      const probe = m && new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
+      if (!m || probe.getUTCFullYear() !== +m[1] || probe.getUTCMonth() !== +m[2] - 1
+          || probe.getUTCDate() !== +m[3] || probe.getUTCHours() !== +m[4] || probe.getUTCMinutes() !== +m[5]) {
+        console.error(`--ts ${JSON.stringify(raw)}: expected a real minute stamp "YYYY-MM-DD HH:MM" (an approximate stamp is never counted by soc funnel)`);
+        process.exit(2);
+      }
+      ts = `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+    }
+    const url = flag('url');
+    const note = flag('note');
+    const idFlag = rest.includes('--id') ? need(flag('id'), '--id <key>') : null;
+    const ref = rest.includes('--campaign') ? need(flag('campaign'), '--campaign <id|name>') : null;
+    // Usage refusals above reach no database; the channel vocabulary is the `channels` table, so it is
+    // read next (exit 2), then the state refusals (exit 3).
+    const channels = await channelNames(q);
+    if (!channels.includes(network)) {
+      console.error(`--network "${network}": expected ${channels.join(', ')}`);
+      process.exit(2);
+    }
+    if (address !== null) {
+      person = (await resolveAddressPersons(db.pool, [{ network, address }])).get(addressKey(network, address));
+      if (person == null) {
+        console.error(`no contact point for ${network} address ${JSON.stringify(address)} (nothing was written)`);
+        process.exit(3);
+      }
+    } else if (!await one(`select 1 from people where id = $1`, [person])) {
+      console.error(`no such person ${person}`);
+      process.exit(3);
+    }
+    const campaign = ref === null ? null : await campaignByRef(ref);
+    const id = idFlag ?? interactionId({ direction: 'out', network, ts, kind, person, url, text });
+    const rows = await q(
+      `insert into interactions (id, ts, network, direction, kind, person, post_url, text, note, campaign_id)
+       values ($1,$2,$3,'out',$4,$5,$6,$7,$8,$9)
+       on conflict (id) do nothing returning id`,
+      [id, ts, network, kind, person, url, text, note, campaign === null ? null : campaign.id]);
+    out({ id, inserted: rows.length === 1 });
+  },
+
   // soc question --id q-005 --asker person --question "..." --to-us true --topic "..." [--answer "..."]
   async question() {
     const id = flag('id') ?? 'q-' + String((await one(`select count(*)+1 as n from questions`)).n).padStart(3, '0');
@@ -1932,12 +2017,12 @@ const commands = {
   //     a touch of the connected stage. last_sent_at = max(sent_at) over the person's sent drafts of
   //     any time (null if none), printed as `soc progress` prints it.
   //   * hand_sent_since_stage = the person's `out` interactions with no draft_id (a message sent by
-  //     hand, recorded by import) whose ts is a real minute-precision stamp >= stage_at (see
+  //     hand, recorded by `soc outbound` or import) whose ts is a real minute-precision stamp >= stage_at (see
   //     HAND_SENT_SINCE_STAGE). An approximate `~` stamp is never counted.
   //   * suppressed = true when any contact point of the person is `bounced` or `opted_out`.
   //   * "Written to" is measured by drafts.sent_at / status AND by hand_sent_since_stage. A hand-sent
-  //     message is seen ONLY if it was recorded as an out interaction with no draft (import); an
-  //     unrecorded one is invisible to any database read.
+  //     message is seen ONLY if it was recorded as an out interaction with no draft (`soc outbound`
+  //     or import); an unrecorded one is invisible to any database read.
   // Filters AND together; --limit trims after the order (stage_at asc, id asc):
   //   --stage <s>            one of LEAD_STAGES (schema leads_stage_check), else exit 2 before any query
   //   --stage-before <ISO>   EXCLUSIVE: stage_at < the bound; missing or unparseable is exit 2
@@ -2030,7 +2115,7 @@ const commands = {
   // >= stage_at (HAND_SENT_SINCE_STAGE, shared with `soc leads`; an approximate `~` stamp is never
   // counted). It DOES feed the blocker: a hand-sent message counts as written-to, so the lead is
   // waiting_on_them (needs_reply and suppressed still win). A hand-sent message is seen ONLY if it
-  // was recorded as an out interaction with no draft (import); an unrecorded one is invisible.
+  // was recorded as an out interaction with no draft (`soc outbound` or import); an unrecorded one is invisible.
   // Storage readout only: nothing reads it to approve or send, it is not part of the add-on
   // contract, it is not in CONTRACT_FLAGS and contract_version is untouched. One read-only
   // repeatable-read snapshot, so counts, unaddressed_open_drafts and people describe the same moment.
@@ -2969,13 +3054,14 @@ const commands = {
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered; the identical report repeated (same --url and same --addon) answers exit 0 with already: true and the existing receipt)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered; the identical report repeated (same --reason and same --addon) answers exit 0 with already: true and writes nothing)
   inbound --network --text [--id --person --address --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person address url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
+  outbound --network (--person <id> | --address <a>) --text [--kind --ts --url --note --campaign --id]   a message you sent by hand, filed: the out interaction with no draft (console only, not part of the add-on contract; nothing is sent, no lead stage changes, no draft or ledger row is written). --person must exist (exit 3), --address resolves through the person's contact points (exit 3 for none), giving both or neither is exit 2; --network must be a channel (exit 2); --kind is one of post, comment, reply, thread, connect, dm (default dm); --ts must be a real minute stamp YYYY-MM-DD HH:MM (a T is accepted; default the current UTC minute; an approximate ~ stamp is exit 2 because soc funnel never counts it); --campaign <id|name> (unknown is exit 3); the same report twice stores one row and answers inserted:false (--id is your own idempotency key). A hand answer removes the person from soc needs-reply and counts as written-to in soc funnel and soc leads --untouched
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [--addon <name>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. --addon <name> (optional) attributes the person to a registered add-on, as on post (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract). Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2. It also files the person's contact point on --network in the same statement (see contact)
   people [--network <n>] [--status <s>] [--addon <name>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --network keeps people filed on that network or holding a contact point on that channel; --addon keeps only the people that add-on attributed (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed people never match); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)
-  needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); --network keeps a person filed on that network or holding a contact point on that channel, whatever its status (as people --network; the network key still prints people.network and channels lists every channel the person is reached on); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
+  needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); --network keeps a person filed on that network or holding a contact point on that channel, whatever its status (as people --network; the network key still prints people.network and channels lists every channel the person is reached on); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; a person you answered by hand leaves the list once the answer is filed with soc outbound; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]   read-only JSON array, one row per person WE wrote to who went quiet, longest quiet first: id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, last_out_ts, last_out_id, campaign_id, last_sent_at, days_quiet (the person's latest interaction is outbound, last_out_ts, last_out_id and campaign_id being that message's; last_sent_at is the newest sent_at of their sent drafts of any campaign and days_quiet the whole days since it on the database clock, both null when they have none, never aged from the free-text ts); a person is listed when no waiting or approved draft is addressed to them and none of their contact points is bounced or opted_out (wider than the Django admin's "waiting on them" filter, which ignores both); --quiet-days <n> (1..3650, else exit 2) keeps only people whose last_sent_at is at least n days old, so a person with no sent draft is excluded with it and listed last without it; --campaign and --network as in needs-reply (--network: a person filed on that network or holding a contact point on that channel, whatever its status; a bounced or opted_out contact point still excludes the person, though it still counts in channels; the network key still prints people.network and channels lists every channel the person is reached on; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
-  leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]   read-only JSON array, one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), stage, stage_at, days_in_stage (whole days since stage_at on the database clock), deferred_until (YYYY-MM-DD text, null unless the lead is deferred with a return date), days_until_due (deferred_until minus the database's current date; negative = overdue; null with no date; due-back is the windowed read), open_drafts (drafts addressed to the person in draft, waiting or approved), sent_since_stage (their sent drafts with sent_at >= stage_at), hand_sent_since_stage (their out interactions with no draft and a minute-precision ts >= stage_at; ts read as UTC; an approximate ~ stamp never counts), last_sent_at (newest sent_at of their sent drafts, null if none), suppressed (a contact point is bounced or opted_out); --stage is one of candidate, commented, invited, connected, talking, client, dead, deferred (else exit 2), --stage-before is an exclusive upper bound on stage_at (missing or unparseable is exit 2), --untouched keeps only leads with no open draft, none sent since stage_at (draft or hand-sent) and not suppressed (--stage connected --untouched is "accepted and not written to"); "written to" is drafts.sent_at plus hand_sent_since_stage, and a hand-sent message is seen only if it was recorded as an out interaction with no draft (import); an unrecorded one is invisible to any database read; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
-  funnel [--stage <s>] [--blocker <b>] [--limit <n>]   read-only JSON object {counts, unaddressed_open_drafts, people}: every lead's step and its single blocker in one read. counts = [{stage, blocker, people}] over the whole funnel (flags ignored; stage order then blocker order; zero groups omitted); unaddressed_open_drafts = waiting or approved drafts with no target_person (counted, never a blocker); people = one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, channels (as leads), stage, stage_at, days_in_stage (database clock), blocker, timezone, researched_at, drafts_draft, drafts_waiting, drafts_approved (drafts addressed to the person by status), last_sent_at, out_without_draft (their out interactions with no draft_id, all time: information only), hand_sent_since_stage (those with a minute-precision ts >= stage_at, read as a UTC stamp; feeds the blocker); blocker = first match of: stage dead -> dead_end, client -> none, deferred -> deferred; a bounced or opted_out contact point -> suppressed; stage invited -> waiting_on_them; for candidate/commented/connected/talking: researched_at null -> not_researched, timezone null -> no_timezone, a draft in status draft -> draft_unfinished, else waiting -> waiting_for_approval, else approved -> approved_not_sent, latest interaction inbound -> needs_reply, a sent draft with sent_at >= stage_at or a hand-sent out interaction (no draft, recorded by import) since stage_at -> waiting_on_them, else no_text; --stage is one of the lead stages and --blocker one of the values above (else exit 2); --limit defaults to 50, max 500 (exit 2 otherwise) and trims only people; storage readout only, not part of the add-on contract
+  leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]   read-only JSON array, one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), stage, stage_at, days_in_stage (whole days since stage_at on the database clock), deferred_until (YYYY-MM-DD text, null unless the lead is deferred with a return date), days_until_due (deferred_until minus the database's current date; negative = overdue; null with no date; due-back is the windowed read), open_drafts (drafts addressed to the person in draft, waiting or approved), sent_since_stage (their sent drafts with sent_at >= stage_at), hand_sent_since_stage (their out interactions with no draft and a minute-precision ts >= stage_at; ts read as UTC; an approximate ~ stamp never counts), last_sent_at (newest sent_at of their sent drafts, null if none), suppressed (a contact point is bounced or opted_out); --stage is one of candidate, commented, invited, connected, talking, client, dead, deferred (else exit 2), --stage-before is an exclusive upper bound on stage_at (missing or unparseable is exit 2), --untouched keeps only leads with no open draft, none sent since stage_at (draft or hand-sent) and not suppressed (--stage connected --untouched is "accepted and not written to"); "written to" is drafts.sent_at plus hand_sent_since_stage, and a hand-sent message is seen only if it was recorded as an out interaction with no draft (soc outbound or import); an unrecorded one is invisible to any database read; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
+  funnel [--stage <s>] [--blocker <b>] [--limit <n>]   read-only JSON object {counts, unaddressed_open_drafts, people}: every lead's step and its single blocker in one read. counts = [{stage, blocker, people}] over the whole funnel (flags ignored; stage order then blocker order; zero groups omitted); unaddressed_open_drafts = waiting or approved drafts with no target_person (counted, never a blocker); people = one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, channels (as leads), stage, stage_at, days_in_stage (database clock), blocker, timezone, researched_at, drafts_draft, drafts_waiting, drafts_approved (drafts addressed to the person by status), last_sent_at, out_without_draft (their out interactions with no draft_id, all time: information only), hand_sent_since_stage (those with a minute-precision ts >= stage_at, read as a UTC stamp; feeds the blocker); blocker = first match of: stage dead -> dead_end, client -> none, deferred -> deferred; a bounced or opted_out contact point -> suppressed; stage invited -> waiting_on_them; for candidate/commented/connected/talking: researched_at null -> not_researched, timezone null -> no_timezone, a draft in status draft -> draft_unfinished, else waiting -> waiting_for_approval, else approved -> approved_not_sent, latest interaction inbound -> needs_reply, a sent draft with sent_at >= stage_at or a hand-sent out interaction (no draft, recorded by soc outbound or import) since stage_at -> waiting_on_them, else no_text; --stage is one of the lead stages and --blocker one of the values above (else exit 2); --limit defaults to 50, max 500 (exit 2 otherwise) and trims only people; storage readout only, not part of the add-on contract
   due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]   read-only JSON array, one row per deferred lead that has a return date, earliest first (deferred_until, then id): id (the lead id, a string), person, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), stage_at, deferred_until (YYYY-MM-DD text), days_until_due (deferred_until minus the database's current date; negative = overdue), pain, next_step, suppressed (a contact point is bounced or opted_out; still listed); --from and --until are inclusive real calendar dates (else exit 2; --from after --until is exit 2); with neither flag the window is due today or overdue (<= the database's current date), with one flag the other side is open; a deferred lead with no return date (parked without --until) is NOT listed; --limit defaults to 50, max 500 (exit 2 otherwise); storage readout only, not part of the add-on contract
   progress [--campaign <id|name>]   read-only JSON array, one row per campaign in id order (--campaign keeps one; an unknown campaign is exit 3, any other flag exit 2): id, name, status, drafts, waiting, approved, sent, skipped, sent_24h, last_sent_at, contacted, replied, needs_reply -- lifetime counts of its drafts by status, sent_24h on the database clock, and the people figures of the Django admin's Campaigns pane (contacted: a sent draft of it or an out interaction naming it; replied: contacted people with an inbound message naming it or naming none; needs_reply: contacted people whose latest interaction is inbound and who have no waiting or approved draft, as soc needs-reply --campaign lists them); a campaign with nothing prints zeros and a null last_sent_at; storage readout only, not part of the add-on contract
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
