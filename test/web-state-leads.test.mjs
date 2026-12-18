@@ -34,6 +34,15 @@
 //   * the Leads select sharing peopleChannel                     -> 'the Leads selection is independent …'
 //   * the option label left unescaped                            -> 'option labels are escaped'
 //
+// The «due back» select (scout-448, twin of the Django `DueBackFilter` and `soc due-back`) is pinned by the
+// block after that. NAMED MUTANTS:
+//   * `<= 0` read as `< 0` in the due bucket         -> 'every due-back option keeps exactly its bucket'
+//   * the soon bound `<= 30` read as `< 30`          -> 'the bucket boundaries 0 / 1 / 30 / 31 …'
+//   * the nodate arm dropping the stage test           -> 'every due-back option keeps exactly its bucket'
+//   * the due select replacing the channel select      -> 'the due select ANDs with the channel select'
+//   * an unknown value narrowing instead of reading as all -> 'an unknown due-back value reads as all leads'
+//   * the due-specific empty sentence dropped          -> 'a due-back selection with no leads …'
+//
 // Run: npm test   (or: node --test test/)
 import test, { before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -264,13 +273,17 @@ function loadLeads(src = indexHtml) {
     src.match(/^const netLabel = .*$/m)?.[0],
     src.match(/^const STAGE = .*$/m)?.[0],
     src.match(/^let leadsChannel = .*$/m)?.[0],
+    src.match(/^let leadsDue = .*$/m)?.[0],
+    src.match(/^const DUE_OPTIONS = .*$/m)?.[0],
+    src.match(/^const DUE_EMPTY = .*$/m)?.[0],
+    src.match(/^function byDue\([\s\S]*?^\}$/m)?.[0],
     src.match(/^let peopleChannel = .*$/m)?.[0],
     src.match(/^function byChannel\(.*$/m)?.[0],
     src.match(/^function leads\(\) \{[\s\S]*?^\}$/m)?.[0],
   ];
   assert.ok(pieces.every(Boolean),
-    'web/index.html must define esc, netLabel, STAGE, leadsChannel, peopleChannel, byChannel and leads');
-  return new Function('CHANNELS', `${pieces.join('\n')}\nlet S = null;\nreturn { set: (rows, extra = {}) => { S = { channels: CHANNELS, ...extra, leads: rows }; }, leads, byChannel };`)(CHANNELS);
+    'web/index.html must define esc, netLabel, STAGE, leadsChannel, leadsDue, DUE_OPTIONS, DUE_EMPTY, byDue, peopleChannel, byChannel and leads');
+  return new Function('CHANNELS', `${pieces.join('\n')}\nlet S = null;\nreturn { set: (rows, extra = {}) => { S = { channels: CHANNELS, ...extra, leads: rows }; }, leads, byChannel, byDue };`)(CHANNELS);
 }
 
 // One served lead row — the leads leg's shape (`l.*` joined with the person's name, network,
@@ -453,7 +466,7 @@ test('an empty selection keeps every lead and says N of N', () => {
   assert.deepEqual(leadIds(html), ['L1', 'L2', 'L3']);
   assert.match(html, /<span class="meta">3 of 3<\/span>/);
   assert.match(html, /<select onchange="leadsChannel=this\.value;render\(\)">/);
-  const opts = [...html.matchAll(/<option value="([^"]*)"[^>]*>([\s\S]*?)<\/option>/g)].map(m => [m[1], m[2]]);
+  const opts = [...html.split('<label>due back')[0].matchAll(/<option value="([^"]*)"[^>]*>([\s\S]*?)<\/option>/g)].map(m => [m[1], m[2]]);
   assert.deepEqual(opts, [['', 'all channels'], ['email', 'Email'], ['linkedin', 'LinkedIn'], ['reddit', 'Reddit'], ['x', 'X']]);
 });
 
@@ -511,4 +524,91 @@ test('option labels are escaped', () => {
   const html = leads();
   assert.doesNotMatch(html, /<b>X<\/b>/);
   assert.match(html, /&lt;b&gt;X&lt;\/b&gt; &amp; &quot;co&quot;/);
+});
+
+// --- the «due back» select (scout-448) ----------------------------------------------------
+
+const withDue = (value, base = indexHtml) => base.replace(`let leadsDue = '';`, `let leadsDue = '${value}';`);
+// One lead per bucket; the name L<n> carries identity into the card's meta line. Dates are served
+// text and never read by the predicate, only the served days_until_due is.
+const dueRows = [
+  leadRow({ id: 1, name: 'L1 over3', network: 'linkedin', channels: ['linkedin', 'email'], stage: 'deferred', deferred_until: '2026-12-09', days_until_due: -3 }),
+  leadRow({ id: 2, name: 'L2 today', network: 'x', channels: ['x'], stage: 'deferred', deferred_until: '2026-12-12', days_until_due: 0 }),
+  leadRow({ id: 3, name: 'L3 in5', network: 'linkedin', channels: ['linkedin'], stage: 'deferred', deferred_until: '2026-12-17', days_until_due: 5 }),
+  leadRow({ id: 4, name: 'L4 in30', network: 'x', channels: ['x'], stage: 'deferred', deferred_until: '2026-01-11', days_until_due: 30 }),
+  leadRow({ id: 5, name: 'L5 in31', network: 'linkedin', channels: ['linkedin'], stage: 'deferred', deferred_until: '2026-01-12', days_until_due: 31 }),
+  leadRow({ id: 6, name: 'L6 nodate', network: 'x', channels: ['x'], stage: 'deferred', deferred_until: null, days_until_due: null }),
+  leadRow({ id: 7, name: 'L7 invited', network: 'linkedin', channels: ['linkedin'], stage: 'invited', deferred_until: null, days_until_due: null }),
+];
+const idsOf = rows => rows.map(l => l.id);
+
+test('every due-back option keeps exactly its bucket', () => {
+  const { byDue } = loadLeads();
+  assert.deepEqual(idsOf(byDue(dueRows, 'due')), [1, 2]);
+  assert.deepEqual(idsOf(byDue(dueRows, 'soon')), [3, 4]);
+  assert.deepEqual(idsOf(byDue(dueRows, 'later')), [5]);
+  assert.deepEqual(idsOf(byDue(dueRows, 'nodate')), [6], 'a non-deferred lead with no date is not "deferred, no date"');
+  assert.deepEqual(idsOf(byDue(dueRows, '')), [1, 2, 3, 4, 5, 6, 7]);
+});
+
+test('the bucket boundaries 0 / 1 / 30 / 31 land in the Django DueBackFilter buckets', () => {
+  const { byDue } = loadLeads();
+  const at = n => [leadRow({ stage: 'deferred', deferred_until: '2026-12-31', days_until_due: n })];
+  const bucketOf = n => ['due', 'soon', 'later'].filter(m => byDue(at(n), m).length);
+  assert.deepEqual(bucketOf(-1), ['due']);
+  assert.deepEqual(bucketOf(0), ['due'], 'today is due');
+  assert.deepEqual(bucketOf(1), ['soon'], 'tomorrow is the first day of the 30-day window');
+  assert.deepEqual(bucketOf(30), ['soon'], 'day 30 is still in the window');
+  assert.deepEqual(bucketOf(31), ['later']);
+  assert.deepEqual(byDue([leadRow({ stage: 'deferred', days_until_due: null, deferred_until: '2026-12-31' })], 'due'), [],
+    'an unserved days_until_due is in no dated bucket');
+});
+
+test('the due select ANDs with the channel select', () => {
+  const { set, leads } = loadLeads(withDue('due', withChannel('x')));
+  set(dueRows);
+  const html = leads();
+  assert.deepEqual(html.match(/<span>(L\d)\b/g).map(x => x.slice(6)), ['L2'], 'x AND due: only L2');
+  assert.match(html, /<span class="meta">1 of 7<\/span>/);
+  const only = loadLeads(withDue('due'));
+  only.set(dueRows);
+  assert.match(only.leads(), /<span class="meta">2 of 7<\/span>/, 'due alone is not narrowed by the channel select');
+});
+
+test('the due select renders its options and marks the chosen one', () => {
+  const { set, leads } = loadLeads(withDue('soon'));
+  set(dueRows);
+  const html = leads();
+  assert.match(html, /<label>due back <select onchange="leadsDue=this\.value;render\(\)">/);
+  const opts = [...html.split('<label>due back')[1].matchAll(/<option value="([^"]*)"([^>]*)>([\s\S]*?)<\/option>/g)]
+    .map(m => [m[1], m[3], /selected/.test(m[2])]);
+  assert.deepEqual(opts, [['', 'all leads', false], ['due', 'due today or overdue', false], ['soon', 'due in the next 30 days', true],
+    ['later', 'later', false], ['nodate', 'deferred, no date', false]]);
+  assert.match(html, /<span class="meta">2 of 7<\/span>/);
+});
+
+test('an unknown due-back value reads as all leads', () => {
+  for (const value of ['overdue', 'constructor', '__proto__']) {
+    const { set, leads } = loadLeads(withDue(value));
+    set(dueRows);
+    const html = leads();
+    assert.match(html, /<span class="meta">7 of 7<\/span>/, value);
+    assert.match(html, /<option value="" selected>all leads/);
+  }
+  assert.deepEqual(idsOf(loadLeads().byDue(dueRows, 'toString')), [1, 2, 3, 4, 5, 6, 7]);
+});
+
+test('a due-back selection with no leads renders a due-specific empty line', () => {
+  const { set, leads } = loadLeads(withDue('later'));
+  set(dueRows.filter(l => l.id !== 5));
+  const html = leads();
+  assert.match(html, /<div class="empty">No leads are due back later than 30 days\.<\/div>/);
+  assert.match(html, /0 of 6/);
+  const both = loadLeads(withDue('due', withChannel('reddit')));
+  both.set(dueRows);
+  assert.match(both.leads(), /<div class="empty">No leads are due today or overdue that are reached on Reddit\.<\/div>/);
+});
+
+test('the due select starts at all leads and the page declares it', () => {
+  assert.match(indexHtml, /^let leadsDue = '';/m);
 });
