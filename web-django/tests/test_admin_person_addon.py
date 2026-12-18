@@ -236,6 +236,7 @@ def tearDownModule():
 
 
 def _reseed():
+    database.sql('delete from contact_points')
     database.sql('delete from people')
     database.sql(
         "insert into people (id, name, network, addon) values (%s, 'Anna Petrova', 'linkedin', %s)",

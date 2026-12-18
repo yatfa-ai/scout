@@ -1021,6 +1021,9 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
 
     The search box also finds a person by the address or label of any of their contact
     points (`get_search_results`), so an email held only as a contact point is not a dead end.
+
+    A person added on the add form is filed with their network contact point, like `soc person`
+    and `bin/import.mjs` do (`save_model`); the change form files none.
     """
 
     list_display = (
@@ -1136,7 +1139,20 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         values and the research lost. `update_fields` names every concrete column except
         the six and the primary key (which `update_fields` refuses, and which the change
         form freezes anyway), so those are simply not in the statement. The add path is
-        unchanged: a new row has nothing to lose, and its six columns are born NULL.
+        unchanged for the UPDATE question: a new row has nothing to lose, and its six columns
+        are born NULL.
+
+        A person ADDED here also gets their network contact point, by the rule `soc person` (its
+        CTE), `bin/import.mjs` and the `schema.sql` backfill apply: channel is `people.network`,
+        address is the trimmed `profile`, else the person's `id`, nothing fetched or normalised;
+        `status` stays `active`, `label` and `addon` NULL, `created_at` is the table default. It
+        is one `bulk_create(..., ignore_conflicts=True)` (ON CONFLICT DO NOTHING) because the
+        unique index on (channel, lower(address)) is an expression index the model does not
+        declare: a second person sharing a profile (or differing only in case) saves, keeps only
+        `people.network`, and files nothing, the documented collision rule. A network that does
+        not match the channel shape is skipped, as the CTE does. Only the add path files one:
+        a change-form save never touches `contact_points`, and changing `network` on an existing
+        person files nothing here either.
 
         The list is read off the model, so a column added later is saved by default
         rather than silently dropped; one that must also be kept out joins
@@ -1144,6 +1160,17 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         """
         if not change:
             super().save_model(request, obj, form, change)
+            if re.fullmatch(r'[a-z][a-z0-9_-]*', obj.network or ''):
+                ContactPoints.objects.bulk_create(
+                    [
+                        ContactPoints(
+                            person=obj,
+                            channel=obj.network,
+                            address=(obj.profile or '').strip() or obj.id,
+                        )
+                    ],
+                    ignore_conflicts=True,
+                )
             return
         obj.save(
             update_fields=[

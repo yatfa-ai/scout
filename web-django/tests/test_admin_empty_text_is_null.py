@@ -528,8 +528,9 @@ def _reseed():
     # Referencing tables first; none of the `REFERENCES` in `schema.sql`
     # carries an `ON DELETE`, so the order is the database's requirement —
     # `drafts` before `campaigns`, because `drafts.campaign_id` points at them.
+    # `contact_points` too: an add through the admin files the person's network contact point.
     for table in ('questions', 'leads', 'interactions', 'drafts', 'campaigns', 'ledger',
-                  'people'):
+                  'contact_points', 'people'):
         database.sql(f'delete from {table}')
 
     database.sql(

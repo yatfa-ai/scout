@@ -127,6 +127,7 @@ class PersonAttributesAdminTest(unittest.TestCase):
     def setUp(self):
         if database is None:
             self.skipTest(_db.NO_DATABASE)
+        database.sql('delete from contact_points')
         database.sql('delete from people')
         database.sql(
             "insert into people (id, name, network, attributes) values (%s, 'Anna', 'linkedin', %s::jsonb)",

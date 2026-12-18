@@ -541,7 +541,7 @@ CREATE INDEX IF NOT EXISTS posts_person_published_idx ON posts(person, published
 -- Nothing reads this table to render, approve or send anything, it holds no credentials, and
 -- address collection stays outside Scout: a row exists because an operator (or an importer they
 -- wrote) filed it with `soc contact`, or because `soc migrate` backfills one per person already
--- stored and `soc person` files one for each person it adds, on the person's own network from what
+-- stored and `soc person`, `bin/import.mjs` and the Django admin's People add form file one for each person they add, on the person's own network from what
 -- the person row already holds (the backfill below), never because Scout looked anything up.
 --
 -- `channel` takes its vocabulary from the `channels` table, like the `network` columns of people,
@@ -583,8 +583,10 @@ ALTER TABLE contact_points ADD COLUMN IF NOT EXISTS addon text REFERENCES addons
 -- BACKFILL: every person already stored has a contact point on their own network. One idempotent
 -- statement, re-run on every `soc migrate` like the `channels` seed: once a person has a contact point
 -- on their `people.network` it matches nothing, so a re-run adds no row. A person filed AFTER the
--- migrate gets theirs from `soc person` (same statement) or from `bin/import.mjs` (for each person the
--- import inserts, after its contact_points leg), by this same rule.
+-- migrate gets theirs from `soc person` (same statement), from `bin/import.mjs` (for each person the
+-- import inserts, after its contact_points leg) or from the Django admin's People add form
+-- (`PeopleAdmin.save_model`, ON CONFLICT DO NOTHING through `bulk_create(ignore_conflicts=True)`),
+-- by this same rule.
 --   * ADDRESS is the trimmed `people.profile` when there is one, else the person's `id`. Nothing is
 --     fetched or normalised.
 --   * ONE contact point per (person, network), guarded by NOT EXISTS: a contact point an operator
@@ -597,7 +599,7 @@ ALTER TABLE contact_points ADD COLUMN IF NOT EXISTS addon text REFERENCES addons
 --   * `status` stays `active`, `label` and `addon` NULL, `created_at` is the person's own.
 --   * NO trigger on `people`: it would file a contact point with a fresh id before a restore's
 --     contact_points leg and trip the unique index, rolling the restore back. The live paths are the console
---     command (`soc person`) and the importer's post-contact_points step instead. No new table or column either, so `soc export` and the importer's
+--     command (`soc person`), the importer's post-contact_points step and the admin's add form instead. No new table or column either, so `soc export` and the importer's
 --     contact_points leg need no change.
 --   * The regex guard is the `channel` CHECK's own shape (`channels.name` carries the same CHECK, so
 --     today it always holds); a network that could not satisfy it is skipped, never aborts a migrate.
