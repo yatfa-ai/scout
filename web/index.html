@@ -54,6 +54,7 @@ let S = null, tab = 'waiting', onlyUs = false, onlyMine = false;
 let peopleChannel = ''; // People pane «reached on» select; '' = all channels
 let peopleSame = ''; // People pane «same name» select; '' = all people, 'other_network' | 'any'
 let leadsChannel = ''; // Leads pane «reached on» select (separate from peopleChannel); '' = all channels
+let leadsDue = ''; // Leads pane «due back» select; '' = all leads
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const when = s => s ? new Date(s).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
 // `CampaignsAdmin.send_window()` wording (days via `_send_days_text`): `Europe/Berlin 09-17 mon-fri`;
@@ -259,6 +260,15 @@ function questions() {
 }
 
 const STAGE = {candidate:'candidate',commented:'commented (waiting for their move)',invited:'invited (connection request sent)',connected:'connection accepted',talking:'they wrote first',client:'client',dead:'closed',deferred:'deferred (comes back on a date)'};
+const DUE_OPTIONS = [['', 'all leads'], ['due', 'due today or overdue'], ['soon', 'due in the next 30 days'], ['later', 'later'], ['nodate', 'deferred, no date']];
+const DUE_EMPTY = { due: 'are due today or overdue', soon: 'are due back in the next 30 days', later: 'are due back later than 30 days', nodate: 'are deferred without a date' };
+// «Due back» buckets, the Django `DueBackFilter` ones: due = days_until_due <= 0, soon = 1..30, later = > 30, nodate = a
+// deferred lead with no date. Only served fields are read. An empty or unknown mode returns the rows unchanged.
+function byDue(rows, mode) {
+  const n = l => l.days_until_due == null ? null : Number(l.days_until_due);
+  const keep = { due: l => n(l) != null && n(l) <= 0, soon: l => n(l) != null && n(l) > 0 && n(l) <= 30, later: l => n(l) != null && n(l) > 30, nodate: l => l.stage === 'deferred' && l.deferred_until == null }[mode];
+  return keep ? rows.filter(keep) : rows;
+}
 function leads() {
   // "Due back" line of a deferred lead, worded from the served days_until_due (database clock; the browser never computes dates).
   const dueBack = l => { if (!l.deferred_until) return ''; const n = l.days_until_due; return '<div class="facts"><b>Due back:</b> ' + esc(String(l.deferred_until).slice(0,10)) + (n == null ? '' : ' (' + (n > 0 ? 'in ' + n + ' d' : n === 0 ? 'today' : (-n) + ' d overdue') + ')') + '</div>'; };
@@ -269,13 +279,20 @@ function leads() {
   // when its served `channels` names the channel. An unserved or unknown value reads as all channels.
   const chans = S.channels || [];
   const pick = chans.some(c => c.name === leadsChannel) ? leadsChannel : '';
-  const rows = byChannel(S.leads, pick);
+  // «Due back» select — the twin of the Django Leads `DueBackFilter` and `soc due-back`: buckets read off the served
+  // `days_until_due` / `stage` / `deferred_until` (database clock; no date arithmetic here), ANDed with the channel select.
+  // An unknown value reads as all leads.
+  const due = DUE_OPTIONS.some(o => o[0] === leadsDue) ? leadsDue : '';
+  const rows = byDue(byChannel(S.leads, pick), due);
   const filter = `<div class="filter"><label>reached on <select onchange="leadsChannel=this.value;render()">
     <option value="" ${pick?'':'selected'}>all channels</option>` +
     chans.map(c => `<option value="${esc(c.name)}" ${c.name===pick?'selected':''}>${esc(netLabel(c.name))}</option>`).join('') +
+    `</select></label> <label>due back <select onchange="leadsDue=this.value;render()">` +
+    DUE_OPTIONS.map(([v, l]) => `<option value="${v}" ${v===due?'selected':''}>${l}</option>`).join('') +
     `</select></label> <span class="meta">${rows.length} of ${S.leads.length}</span></div>`;
+  const noneWhere = due ? 'No leads ' + DUE_EMPTY[due] + (pick ? ' that are reached on ' + esc(netLabel(pick)) : '') + '.' : 'No leads reached on ' + esc(netLabel(pick)) + '.';
   return filter + '<p class="help">The goal is for them to write first: we comment on their posts and wait for a reply; if the thread fades, a connection request with a note; a DM only after the connection is accepted. No mass DMs.</p>' +
-    (rows.length ? '' : '<div class="empty">No leads reached on ' + esc(netLabel(pick)) + '.</div>') +
+    (rows.length ? '' : '<div class="empty">' + noneWhere + '</div>') +
     rows.map(l => '<div class="card"><div class="meta"><span class="tag">' + (STAGE[l.stage]||l.stage) + '</span><span>' + esc(String(l.stage_at).slice(0,10)) + ', ' + l.days_in_stage + ' d</span><span>' + esc(l.name) + ' · ' + esc(netLabel(l.network)) + '</span>' +
       (l.profile ? '<a href="' + esc(l.profile) + '" target="_blank" rel="noopener">profile</a>' : '') + '</div>' +
       '<div class="note">' + esc(l.headline) + '</div>' + reachedOn(l) + dueBack(l) +
