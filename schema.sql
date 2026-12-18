@@ -583,7 +583,8 @@ ALTER TABLE contact_points ADD COLUMN IF NOT EXISTS addon text REFERENCES addons
 -- BACKFILL: every person already stored has a contact point on their own network. One idempotent
 -- statement, re-run on every `soc migrate` like the `channels` seed: once a person has a contact point
 -- on their `people.network` it matches nothing, so a re-run adds no row. A person filed AFTER the
--- migrate gets theirs from `soc person`, which files it in the same statement by this same rule.
+-- migrate gets theirs from `soc person` (same statement) or from `bin/import.mjs` (for each person the
+-- import inserts, after its contact_points leg), by this same rule.
 --   * ADDRESS is the trimmed `people.profile` when there is one, else the person's `id`. Nothing is
 --     fetched or normalised.
 --   * ONE contact point per (person, network), guarded by NOT EXISTS: a contact point an operator
@@ -595,9 +596,9 @@ ALTER TABLE contact_points ADD COLUMN IF NOT EXISTS addon text REFERENCES addons
 --     drops the column has to resolve such people first.
 --   * `status` stays `active`, `label` and `addon` NULL, `created_at` is the person's own.
 --   * NO trigger on `people`: it would file a contact point with a fresh id before a restore's
---     contact_points leg and trip the unique index, rolling the restore back. The live path is the console
---     command (`soc person`) instead. No new table either, so `soc export` and bin/import.mjs need
---     no change.
+--     contact_points leg and trip the unique index, rolling the restore back. The live paths are the console
+--     command (`soc person`) and the importer's post-contact_points step instead. No new table or column either, so `soc export` and the importer's
+--     contact_points leg need no change.
 --   * The regex guard is the `channel` CHECK's own shape (`channels.name` carries the same CHECK, so
 --     today it always holds); a network that could not satisfy it is skipped, never aborts a migrate.
 INSERT INTO contact_points (person, channel, address, created_at)

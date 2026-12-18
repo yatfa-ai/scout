@@ -2399,7 +2399,7 @@ const commands = {
   // CONTACT POINTS (`contact_points`, schema.sql): where a person can be reached. STORAGE ONLY for
   // sends -- nothing reads a row to render, approve or send (the one read is `soc suppressed`, below,
   // and it is for suppression only). `soc migrate` backfills ONE contact point per person already stored and
-  // `soc person` files one for each person it adds, on the person's own network (address = trimmed profile, else the person id; schema.sql, the backfill after
+  // `soc person` (and `bin/import.mjs`, for each person it inserts) files one for each person it adds, on the person's own network (address = trimmed profile, else the person id; schema.sql, the backfill after
   // `contact_points.addon`), so `soc contacts` lists those rows too and `soc contact` refuses (exit 3,
   // the duplicate guard below) an address already backfilled for another person. Neither command is in CONTRACT_FLAGS (they are the operator's
   // console, not the add-on contract, so contract_version is untouched).
