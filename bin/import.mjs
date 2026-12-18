@@ -83,11 +83,14 @@ try {
   //
   // `created_at` is the dump's own value, like the other legs (an absent key is now()); a re-run keeps an
   // existing row's, because the insert stays `on conflict (id) do nothing`.
+  // The ids this run actually inserted (rowCount 1): a person already in the database is left alone, and
+  // only a new one gets the network contact point filed after the contact_points leg below.
+  const newPeople = [];
   for (const { line, row: p } of readLines('people')) {
     if (p.addon != null && !(await cli.query(`select 1 from addons where name = $1`, [p.addon])).rows.length) {
       throw new Error(`people.jsonl line ${line}: add-on "${p.addon}" is not in addons.jsonl and not in this database`);
     }
-    await cli.query(
+    const insertedPerson = await cli.query(
       `insert into people (id,name,network,profile,headline,followers,segment,relevance,first_seen,status,attributes,
                            location,timezone,role,company,job_hunting,researched_at,addon,created_at)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16,$17,$18,coalesce($19::timestamptz,now()))
@@ -107,6 +110,7 @@ try {
        // key (an operator-written record) must reach the column as now() through coalesce, not as an
        // explicit NULL, which would roll the whole import back.
        p.created_at ?? null]);
+    if (insertedPerson.rowCount === 1) newPeople.push(p.id);
   }
 
   // posts after people: posts.person points at them. STORAGE ONLY, like the table (schema.sql).
@@ -237,6 +241,27 @@ try {
     if (!inserted.rows.length) skippedContacts++;
   }
   await cli.query(`select setval(pg_get_serial_sequence('contact_points','id'), max(id)) from contact_points having max(id) is not null`);
+
+  // The network contact point of each person THIS run inserted, by the rule `soc migrate`'s backfill
+  // (schema.sql) and `soc person` use: address = the trimmed profile, else the id; one per (person,
+  // network); `active`, no label or add-on; created_at is the person's own. It runs AFTER the
+  // contact_points leg on purpose: a restore's explicit-id row for that channel and address is already
+  // there, NOT EXISTS skips, and the restore stays byte-faithful -- filed before it, this row would
+  // collide with the dump's on contact_points_channel_address_uniq and roll the restore back. A person
+  // whose profile is already another person's address on that channel is stored and gets no contact
+  // point (ON CONFLICT DO NOTHING), exactly as in the backfill. A dump from which an operator had
+  // deliberately removed a person's network contact point gets it back for a person this run inserts.
+  if (newPeople.length) {
+    await cli.query(
+      `insert into contact_points (person, channel, address, created_at)
+       select p.id, p.network, coalesce(nullif(btrim(p.profile), ''), p.id), p.created_at
+       from people p
+       where p.id = any($1::text[])
+         and p.network ~ '^[a-z][a-z0-9_-]*$'
+         and not exists (select 1 from contact_points cp where cp.person = p.id and cp.channel = p.network)
+       order by p.created_at, p.id
+       on conflict do nothing`, [newPeople]);
+  }
 
   // campaigns before drafts: drafts.campaign_id points at them. Ids are kept (so each draft's
   // campaign_id still names the same campaign), the sequence moves past them. `created_at` is

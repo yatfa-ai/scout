@@ -513,6 +513,68 @@ test('people.created_at: a dump keeps each person\'s value through export -> tru
   assert.deepEqual(await sql(`select id, created_at from people order by id`), before, 're-running the import moved a created_at');
 });
 
+// ---- the network contact point of a person the import inserts (scout-412) -------------------------
+//
+// `soc migrate` backfills and `soc person` files each person's network contact point; the importer's
+// people leg files it too, for the people it actually inserted, AFTER the contact_points leg.
+
+const contactsOf = () => sql(`select person, channel, address, status, label, addon, created_at from contact_points order by person, channel`);
+
+test('people.jsonl: a person with a profile gets a contact point at the trimmed profile, one without gets their id, and a re-run adds none', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  writeFiles({ people: [
+    { id: 'with-profile', name: 'A', network: 'linkedin', profile: '  https://example.com/in/a  ', created_at: '2024-03-05T10:00:00Z' },
+    { id: 'blank-profile', name: 'B', network: 'x', profile: '   ' },
+    { id: 'no-profile', name: 'C', network: 'reddit' },
+  ] });
+  const first = await runCli(importPath, []);
+  assert.equal(first.code, 0, `import failed:\n${first.output}`);
+  const rows = await contactsOf();
+  assert.deepEqual(rows.map(r => [r.person, r.channel, r.address, r.status, r.label, r.addon]), [
+    ['blank-profile', 'x', 'blank-profile', 'active', null, null],
+    ['no-profile', 'reddit', 'no-profile', 'active', null, null],
+    ['with-profile', 'linkedin', 'https://example.com/in/a', 'active', null, null],
+  ]);
+  assert.equal(rows.find(r => r.person === 'with-profile').created_at.toISOString(), '2024-03-05T10:00:00.000Z',
+    'the contact point carries the person\'s own created_at');
+
+  const second = await runCli(importPath, []);
+  assert.equal(second.code, 0, `re-run failed:\n${second.output}`);
+  assert.deepEqual(await contactsOf(), rows, 'a re-run must add no contact point');
+});
+
+test('a restore of a dump with people.jsonl and explicit-id contact_points.jsonl restores exactly the dump\'s contact points, no extra row', { timeout: 120_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await sql(`insert into people (id,name,network,profile) values ('a','A','linkedin','https://example.com/in/a'), ('b','B','x','https://x.example/b')`);
+  // the dump's own contact points: one at an address the operator corrected (not the profile), with a label
+  await sql(`insert into contact_points (person,channel,address,label) values ('a','linkedin','https://example.com/in/a-corrected','work'), ('b','x','https://x.example/b',null)`);
+  const exported = await runCli(socPath, ['export', '--dir', seedDir]);
+  assert.equal(exported.code, 0, `soc export failed:\n${exported.output}`);
+  assert.ok(fs.readFileSync(path.join(seedDir, 'contact_points.jsonl'), 'utf8').includes('"id"'), 'the dump carries explicit contact point ids');
+  const dumped = await sql(`select id, person, channel, address, label from contact_points order by id`);
+  await reset();
+
+  const restored = await runCli(importPath, []);
+  assert.equal(restored.code, 0, `restore failed:\n${restored.output}`);
+  assert.deepEqual(await sql(`select id, person, channel, address, label from contact_points order by id`), dumped,
+    'ids and rows are exactly the dump\'s, nothing extra');
+});
+
+test('a person whose profile is already another person\'s address on that channel is stored, with no contact point, and the import exits 0', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  writeFiles({ people: [
+    { id: 'first', name: 'First', network: 'linkedin', profile: 'https://example.com/in/shared' },
+    { id: 'second', name: 'Second', network: 'linkedin', profile: 'HTTPS://example.com/in/shared' },
+  ] });
+  const run = await runCli(importPath, []);
+  assert.equal(run.code, 0, `import failed:\n${run.output}`);
+  assert.equal((await sql(`select count(*)::int n from people`))[0].n, 2, 'both people are stored');
+  assert.deepEqual((await contactsOf()).map(r => r.person), ['first'], 'only the first holds the shared address');
+});
+
 // ---- the network vocabulary is the `channels` table (scout-354) ----------------------------------------
 //
 // The importer's id-less templates and interactions legs read the vocabulary from the channels
