@@ -53,6 +53,7 @@ const TABS = [['waiting','waiting'],['sent','sent'],['leads','leads'],['question
 let S = null, tab = 'waiting', onlyUs = false, onlyMine = false;
 let peopleChannel = ''; // People pane «reached on» select; '' = all channels
 let peopleSame = ''; // People pane «same name» select; '' = all people, 'other_network' | 'any'
+let peopleOwnCp = ''; // People pane «contact point» select; '' = all people, 'missing' = own network has none
 let leadsChannel = ''; // Leads pane «reached on» select (separate from peopleChannel); '' = all channels
 let leadsDue = ''; // Leads pane «due back» select; '' = all leads
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -346,19 +347,28 @@ function sameName(rows, all, mode) {
   for (const p of all) { const k = key(p); (groups.get(k) || groups.set(k, []).get(k)).push(p); }
   return rows.filter(p => groups.get(key(p)).some(o => o.id !== p.id && (mode === 'any' || o.network !== p.network)));
 }
+// «Contact point» — the twin of the Django People `NoContactPointFilter` and `soc people
+// --no-contact-point`: mode 'missing' keeps the people whose served `has_own_contact_point` is
+// strictly false (no contact point of any status on their own network). Any other mode returns the
+// rows unchanged, and a row without the key is never shown as a collision.
+function noOwnContactPoint(rows, mode) { return mode === 'missing' ? rows.filter(p => p.has_own_contact_point === false) : rows; }
+const OWN_CP_OPTIONS = [['', 'all people'], ['missing', 'own network has none']];
 const SAME_NAME_OPTIONS = [['', 'all people'], ['other_network', 'on another network'], ['any', 'on any network']];
 function people() {
   const chans = S.channels || [];
   const pick = chans.some(c => c.name === peopleChannel) ? peopleChannel : '';
   const same = SAME_NAME_OPTIONS.some(o => o[0] === peopleSame) ? peopleSame : '';
-  const rows = sameName(byChannel(S.people, pick), S.people, same);
+  const ownCp = OWN_CP_OPTIONS.some(o => o[0] === peopleOwnCp) ? peopleOwnCp : '';
+  const rows = noOwnContactPoint(sameName(byChannel(S.people, pick), S.people, same), ownCp);
   const filter = `<div class="filter"><label>reached on <select onchange="peopleChannel=this.value;render()">
     <option value="" ${pick?'':'selected'}>all channels</option>` +
     chans.map(c => `<option value="${esc(c.name)}" ${c.name===pick?'selected':''}>${esc(netLabel(c.name))}</option>`).join('') +
     `</select></label> <label>same name <select onchange="peopleSame=this.value;render()">` +
     SAME_NAME_OPTIONS.map(([v, l]) => `<option value="${v}" ${v===same?'selected':''}>${l}</option>`).join('') +
+    `</select></label> <label>contact point <select onchange="peopleOwnCp=this.value;render()">` +
+    OWN_CP_OPTIONS.map(([v, l]) => `<option value="${v}" ${v===ownCp?'selected':''}>${l}</option>`).join('') +
     `</select></label> <span class="meta">${rows.length} of ${S.people.length}</span></div>` +
-    '<p class="help">A same-name match is a candidate only: names collide between different people. Nothing is merged here; merging stays <code>soc merge-person</code>.</p>';
+    '<p class="help">A same-name match is a candidate only: names collide between different people. Nothing is merged here; merging stays <code>soc merge-person</code>. A person listed under <em>own network has none</em> still has only <code>people.network</code>: find who holds their profile with <code>soc contacts --channel &lt;network&gt; --address &lt;profile&gt;</code> and resolve it with <code>soc merge-person</code>.</p>';
   return filter + `<table><tr><th>Name</th><th>Network</th><th>Reached on</th><th>Who</th><th>Status</th><th>Turn</th><th>Last sent</th><th>Messages</th></tr>` +
     rows.map(p => `<tr id="person${p.id}"><td>${p.profile?`<a href="${esc(p.profile)}" target="_blank" rel="noopener">${esc(p.name)}</a>`:esc(p.name)}</td>
       <td>${esc(p.network)}</td><td>${(p.channels || []).length ? esc(p.channels.map(netLabel).join(', ')) : '-'}</td><td>${esc(p.headline)}</td><td>${esc(p.status)}</td><td>${esc(turnOf(p))}</td><td>${p.last_sent_at ? esc(when(p.last_sent_at)) : '-'}</td><td>${p.n}</td></tr>`).join('') + '</table>';

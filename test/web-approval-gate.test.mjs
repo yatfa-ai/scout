@@ -818,3 +818,52 @@ test('GET /api/state carries each person\'s distinct channels (network plus ever
       await sql('delete from people where id = any($1)', [people.map(pid)]);
     }
   });
+
+// The `people` leg's `has_own_contact_point` key (the Node People pane's "contact point" select): false
+// exactly when NO contact point exists on the person's OWN network (`people.network`), any status
+// counting as present — the rule of NoContactPointFilter and `soc people --no-contact-point`.
+// Seeded (all network 'linkedin'):
+//   A — an active own-network point                       -> true
+//   B — a bounced own-network point                       -> true
+//   C — a contact point on ANOTHER channel only (email)   -> false (a mutant dropping `cp.channel = p.network` reads true)
+//   D — none at all                                       -> false
+//   E — own-network point belonging to someone ELSE (A's address on a different person) -> false
+//       (a mutant dropping `cp.person = p.id` reads true)
+// Parity: the ids the leg flags false equal `soc people --no-contact-point --limit 500` on the same rows.
+test('GET /api/state carries has_own_contact_point (own-network point of any status), and its false ids equal soc people --no-contact-point',
+  { timeout: 90_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    const pid = k => `oc-${process.pid}-${k}`;
+    const people = ['A', 'B', 'C', 'D', 'E'];
+    const point = (k, channel, address, status) => sql(
+      `insert into contact_points (person, channel, address, status) values ($1, $2, $3, $4)`,
+      [pid(k), channel, `${address}-${process.pid}`, status]);
+    try {
+      for (const k of people) {
+        await sql(`insert into people (id, name, network) values ($1, $2, 'linkedin')`, [pid(k), `Person ${k}`]);
+      }
+      await point('A', 'linkedin', 'a-profile', 'active');
+      await point('B', 'linkedin', 'b-profile', 'bounced');
+      await point('C', 'email', 'c@example.test', 'active');
+      await point('E', 'email', 'e@example.test', 'active');
+
+      const { people: legPeople } = await getState();
+      const row = k => legPeople.find(p => p.id === pid(k));
+      assert.equal(row('A').has_own_contact_point, true, 'an active own-network contact point counts');
+      assert.equal(row('B').has_own_contact_point, true, 'a bounced own-network contact point still counts');
+      assert.equal(row('C').has_own_contact_point, false, 'a contact point on another channel only is not an own-network one');
+      assert.equal(row('D').has_own_contact_point, false, 'no contact point at all');
+      assert.equal(row('E').has_own_contact_point, false, 'another person\'s own-network contact point is not this person\'s');
+      assert.equal(legPeople.filter(p => people.some(k => p.id === pid(k))).length, 5, 'no fan-out: one row per person');
+
+      const r = await soc(['people', '--no-contact-point', '--limit', '500']);
+      assert.equal(r.code, 0, r.output);
+      const socIds = JSON.parse(r.stdout).map(p => p.id).sort();
+      const legIds = legPeople.filter(p => p.has_own_contact_point === false).map(p => p.id).sort();
+      assert.deepEqual(legIds, socIds, 'the leg and soc people --no-contact-point list the same people');
+      assert.ok(socIds.includes(pid('C')) && socIds.includes(pid('D')) && !socIds.includes(pid('A')), 'fixture sanity');
+    } finally {
+      await sql('delete from contact_points where person = any($1)', [people.map(pid)]);
+      await sql('delete from people where id = any($1)', [people.map(pid)]);
+    }
+  });
