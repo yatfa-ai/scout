@@ -643,7 +643,7 @@ and `people` (one row per lead, oldest stage first by `stage_at`, then `id`, fil
 trimmed by `--limit`, default 50, 1..500, else exit 2; an unknown `--stage` or `--blocker` is exit 2 before any query).
 Row keys, in order: `id` (the lead id, a string), `person`, `name`, `network`, `channels` (as in `soc leads`), `stage`,
 `stage_at`, `days_in_stage` (database clock), `blocker`, `timezone`, `researched_at`, `drafts_draft`, `drafts_waiting`,
-`drafts_approved` (drafts addressed to the person, by status), `last_sent_at`, `out_without_draft` and `hand_sent_since_stage`. The `blocker` is
+`drafts_approved` (drafts addressed to the person, by status), `last_sent_at`, `out_without_draft`, `hand_sent_since_stage`, then `recipient_local_hour` (the hour now in `people.timezone` on the database clock; null when the zone is missing or not a known zone name) and `drafts_approved_held` (approved drafts held for the recipient, see below). The `blocker` is
 ONE value per lead, the first match of this table, evaluated in SQL:
 
 | # | condition | blocker |
@@ -653,12 +653,14 @@ ONE value per lead, the first match of this table, evaluated in SQL:
 | 3 | stage `invited` | `waiting_on_them` |
 | 4 | stage `candidate`, `commented`, `connected` or `talking`, in this order: `people.researched_at` is null | `not_researched` |
 | | `people.timezone` is null | `no_timezone` |
-| | a draft addressed to the person in status `draft`, else `waiting`, else `approved` | `draft_unfinished`, `waiting_for_approval`, `approved_not_sent` |
+| | a draft addressed to the person in status `draft`, else `waiting` | `draft_unfinished`, `waiting_for_approval` |
+| | else approved drafts, EVERY one of them held for the recipient | `waiting_for_recipient_hours` |
+| | else an approved draft | `approved_not_sent` |
 | | the person's latest interaction is inbound (as `soc needs-reply`: `ts collate "C" desc, id desc`) | `needs_reply` |
 | | a sent draft with `sent_at >= stage_at`, or a hand-sent `out` interaction (no draft) since `stage_at` | `waiting_on_them` |
 | | otherwise | `no_text` |
 
-`waiting_on_them` is one value, listed in `counts` where the table first yields it (row 3). `out_without_draft` is the
+`waiting_on_them` is one value, listed in `counts` where the table first yields it (row 3). An approved draft is **held for the recipient** when its campaign (`drafts.campaign_id`) has both `send_from_hour` and `send_until_hour`, `people.timezone` is a zone name the database knows, and the hour now in that zone is outside `[send_from_hour, send_until_hour)` (until exclusive, as the campaign rule; `send_days` is not applied; the clock is the database's). A draft with no campaign, a campaign without hours, or an unknown zone name is never held, and a person with any approved draft that is not held stays `approved_not_sent`. This is a **read**: the hand-out (`soc approved`) still judges the campaign window in the campaign's own zone and is unchanged, and the add-on's runner still decides the send. The recipient's hours are the campaign's hour band read in the recipient's zone; no per-person working hours exist. `out_without_draft` is the
 all-time number of the person's `out` interactions with no `draft_id` (a message sent by hand): information only.
 `hand_sent_since_stage` is the number of those whose `ts` is a real minute-precision stamp at or after `stage_at`; it
 feeds the blocker, so a hand-sent message counts as written-to (`needs_reply` and `suppressed` still win). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by `soc outbound`, or by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary.
