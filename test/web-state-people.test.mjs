@@ -17,6 +17,8 @@
 //   * the '-' marker dropped for a NULL last_sent_at         -> 'a never-sent person shows …'
 //   * a column dropped from the header row                   -> 'the header row names the eight columns …'
 //   * the reached-on cell dropped or filled from `network` alone -> 'a person on two channels …'
+//   * byChannel comparing `p.network` instead of `p.channels`     -> 'byChannel keeps a person filed on linkedin …'
+//   * byChannel's empty-value arm dropped                         -> 'byChannel with an empty value …'
 //   * the reached-on cell left unescaped                          -> 'the reached-on cell words each channel …'
 //
 // ⚠️ The fixture seeds none of the page's own words (turn, sent, reply, waiting, messages) into a
@@ -42,10 +44,12 @@ function lift(S, src = indexHtml) {
     grab(/^const esc = [^\n]*$/m, 'const esc'),
     grab(/^const when = [^\n]*$/m, 'const when'),
     grab(/^const netLabel = [^\n]*$/m, 'const netLabel'),
+    grab(/^let peopleChannel = [^\n]*$/m, 'let peopleChannel'),
+    grab(/^function byChannel\([^\n]*$/m, 'function byChannel(rows, name)'),
     grab(/^function turnOf\(p\) \{[\s\S]*?^\}$/m, 'function turnOf(p)'),
     grab(/^function people\(\) \{[\s\S]*?^\}$/m, 'function people()'),
   ];
-  return new Function('S', `${parts.join('\n')}\nreturn { people, turnOf };`)(S);
+  return new Function('S', `${parts.join('\n')}\nreturn { people, turnOf, byChannel };`)(S);
 }
 
 const render = (rows, src) => lift({ people: rows }, src).people();
@@ -130,4 +134,52 @@ test('a person with an empty channels array shows the empty marker in the reache
   assert.equal(cells(render(rows), 14)[2], '-');
   const { channels, ...noKey } = rows[3];
   assert.equal(cells(render([noKey]), 14)[2], '-', 'a row from a server without the key does not throw');
+});
+
+const served = [{ name: 'email', label: 'E-mail' }, { name: 'linkedin', label: 'LinkedIn' }, { name: 'x', label: 'X' }];
+const ids = list => list.map(p => p.id);
+
+test('byChannel keeps a person filed on linkedin who also holds an email contact point, under both channels', () => {
+  const { byChannel } = lift({ people: [] });
+  assert.deepEqual(ids(byChannel(rows, 'email')), [11]);
+  assert.deepEqual(ids(byChannel(rows, 'linkedin')), [11, 13]);
+  assert.deepEqual(ids(byChannel(rows, 'x')), [12, 15]);
+  const heldOnly = { ...rows[1], network: 'x', channels: ['x', 'email'] };
+  assert.deepEqual(ids(byChannel([heldOnly], 'email')), [12], 'a contact point alone is enough, whatever the filed network');
+  assert.deepEqual(ids(byChannel([{ ...rows[1], channels: undefined }], 'x')), [], 'a row without the key does not throw');
+});
+
+test('byChannel with an empty value keeps every row, in order', () => {
+  const { byChannel } = lift({ people: [] });
+  assert.deepEqual(ids(byChannel(rows, '')), [11, 12, 13, 14, 15]);
+});
+
+test('byChannel with an unknown name gives no rows', () => {
+  assert.deepEqual(lift({ people: [] }).byChannel(rows, 'fax'), []);
+});
+
+test('the pane shows the select with all channels plus one option per served channel and an N of M count', () => {
+  const html = lift({ channels: served, people: rows }).people();
+  const opts = [...html.matchAll(/<option value="([^"]*)"[^>]*>([\s\S]*?)<\/option>/g)].map(m => [m[1], m[2]]);
+  assert.deepEqual(opts, [['', 'all channels'], ['email', 'E-mail'], ['linkedin', 'LinkedIn'], ['x', 'X']]);
+  assert.match(html, /<select onchange="peopleChannel=this\.value;render\(\)">/);
+  assert.match(html, /<span class="meta">5 of 5<\/span>/);
+  assert.equal(cells(html, 15)[0], 'Ed Lane', 'every row still renders under its id');
+});
+
+test('a chosen channel narrows the table and the count, and an unserved value reads as all channels', () => {
+  const src = indexHtml.replace("peopleChannel = '';", "peopleChannel = 'email';");
+  const html = lift({ channels: served, people: rows }, src).people();
+  assert.match(html, /<span class="meta">1 of 5<\/span>/);
+  assert.match(html, /<option value="email" selected>/);
+  assert.ok(html.includes('id="person11"') && !html.includes('id="person12"'));
+  const stale = indexHtml.replace("peopleChannel = '';", "peopleChannel = 'fax';");
+  const all = lift({ channels: served, people: rows }, stale).people();
+  assert.match(all, /<span class="meta">5 of 5<\/span>/);
+});
+
+test('without served channels the pane still renders every person with only the all-channels option', () => {
+  const html = render(rows);
+  assert.equal([...html.matchAll(/<option /g)].length, 1);
+  assert.match(html, /5 of 5/);
 });
