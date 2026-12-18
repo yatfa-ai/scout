@@ -123,6 +123,18 @@ function heldNotice(d) {
   return null;
 }
 
+// The open card's second warning: a comment, reply, connect or dm draft that names no person
+// (`target_person` null) was approved and addressed by URL alone, so it cannot be sorted, timed to
+// the recipient's hours or counted in `soc funnel`. queue.html's sentence word for word, shown on
+// waiting AND approved cards. `post` and `thread` legitimately name nobody and get none. Informational
+// only: approve, edit and skip stay allowed. `soc funnel`'s `unaddressed_open_drafts` counts every kind,
+// so the number of these notices can be smaller than that figure.
+function unaddressedNotice(d) {
+  if (d.target_person) return null;
+  if (!['comment', 'reply', 'connect', 'dm'].includes(d.kind)) return null;
+  return `<b>Names no person</b> — it cannot be sorted, timed to his hours or counted in \`soc funnel\`. Link it with \`soc address ${esc(d.id)} --person &lt;person-id&gt;\`.`;
+}
+
 // WHO the card is for and what happened with that person before — the two halves of queue.html's
 // one `.contact` line, on every open card (waiting AND approved): information for the approver,
 // and nothing more. Nothing here refuses or warns, Approve is the button it was, and whether to
@@ -180,6 +192,8 @@ function waiting() {
       // `person_channels`, falling back to `person_network` when the key is absent or empty; plain
       // text — the Node screen has no person page to link to, unlike queue.html's link),
       // and one line about the person under the note, both halves esc()'d on the way out.
+      // A comment/reply/connect/dm draft with no `target_person` also gets queue.html's «Names no person»
+      // line in the `.ask` block, waiting or approved (`unaddressedNotice`).
       const earlier = earlierLine(d), also = alsoOpen(d);
       const contact = earlier ? (also ? `${earlier}; also open: ${esc(also)}` : earlier)
         : also ? `Also open to this person: ${esc(also)}` : null;
@@ -193,6 +207,7 @@ function waiting() {
       ${contact ? `<div class="contact">${contact}</div>` : ''}
       <pre class="text" id="t${d.id}">${esc(d.body)}</pre>
       ${d.facts ? `<div class="facts"><b>Facts:</b> ${esc(d.facts)}</div>` : ''}
+      ${unaddressedNotice(d) ? `<div class="ask">${unaddressedNotice(d)}</div>` : ''}
       ${d.status==='waiting' && heldNotice(d) ? `<div class="ask">${heldNotice(d)}</div>` : ''}
       ${d.question ? `<div class="ask"><b>Question for you:</b> ${esc(d.question)}</div>` : ''}
       ${d.fail_reason ? `<div class="ask"><b>Last send attempt failed:</b> ${esc(d.fail_reason)}</div>` : ''}

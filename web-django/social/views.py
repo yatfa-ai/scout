@@ -94,6 +94,11 @@ def _draft_id(request):
         return None
 
 
+# The draft kinds written TO a person; one with no `target_person` gets the card's
+# «names no person» notice (web/index.html `unaddressedNotice` lists the same four).
+UNADDRESSED_NOTICE_KINDS = ('comment', 'reply', 'connect', 'dm')
+
+
 def _queue_filter(request):
     """The queue's narrowing, as `(campaign id or None, needs_human)`.
 
@@ -508,6 +513,12 @@ def queue_page(request):
         # draft that names no person. Attached the same way, from rows the
         # page already holds, so they cost no query either.
         draft.recipient, draft.earlier, draft.also_open = _contact_for(draft, contacts)
+        # The card's «names no person» notice: a kind that is written TO somebody
+        # (`UNADDRESSED_NOTICE_KINDS`) whose `target_person` is NULL. A column of the row
+        # already in hand, so it costs no query; `post` and `thread` name nobody by design.
+        draft.names_no_person = (
+            draft.target_person_id is None and draft.kind in UNADDRESSED_NOTICE_KINDS
+        )
     return render(
         request,
         'social/queue.html',
