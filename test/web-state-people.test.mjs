@@ -20,9 +20,20 @@
 //   * byChannel comparing `p.network` instead of `p.channels`     -> 'byChannel keeps a person filed on linkedin …'
 //   * byChannel's empty-value arm dropped                         -> 'byChannel with an empty value …'
 //   * the reached-on cell left unescaped                          -> 'the reached-on cell words each channel …'
+//   * sameName without lower-casing the name                      -> 'sameName keeps … whatever its case …'
+//   * sameName without collapsing runs of whitespace              -> 'sameName keeps … whatever its case …'
+//   * a row counted as its own namesake                           -> 'sameName never counts a row as its own namesake'
+//   * other_network ignoring the network                          -> 'on another network keeps only …'
+//   * the groups built from the channel-narrowed rows             -> 'the two selects AND together …'
+//   * an unknown mode narrowing to nothing                        -> 'an empty or unknown mode returns …'
+//   * a stale select value not falling back to all people         -> 'a stale same-name value reads as all people'
+//   * 'any' or 'other_network' drifting from soc same-person      -> 'parity with soc same-person …'
 //
 // ⚠️ The fixture seeds none of the page's own words (turn, sent, reply, waiting, messages) into a
 // name or headline (the scout-124 rule).
+//
+// KNOWN LIMIT: JS `\s` and `toLowerCase` are not byte-identical to Postgres' `regexp_replace(…, '\s+', …)` and
+// `lower()` outside ASCII (Unicode spaces, locale-dependent case folding); the same-name fixtures pin ASCII.
 //
 // Run: npm test   (or: node --test test/)
 import test from 'node:test';
@@ -45,11 +56,14 @@ function lift(S, src = indexHtml) {
     grab(/^const when = [^\n]*$/m, 'const when'),
     grab(/^const netLabel = [^\n]*$/m, 'const netLabel'),
     grab(/^let peopleChannel = [^\n]*$/m, 'let peopleChannel'),
+    grab(/^let peopleSame = [^\n]*$/m, 'let peopleSame'),
     grab(/^function byChannel\([^\n]*$/m, 'function byChannel(rows, name)'),
+    grab(/^function sameName\(rows, all, mode\) \{[\s\S]*?^\}$/m, 'function sameName(rows, all, mode)'),
+    grab(/^const SAME_NAME_OPTIONS = [^\n]*$/m, 'const SAME_NAME_OPTIONS'),
     grab(/^function turnOf\(p\) \{[\s\S]*?^\}$/m, 'function turnOf(p)'),
     grab(/^function people\(\) \{[\s\S]*?^\}$/m, 'function people()'),
   ];
-  return new Function('S', `${parts.join('\n')}\nreturn { people, turnOf, byChannel };`)(S);
+  return new Function('S', `${parts.join('\n')}\nreturn { people, turnOf, byChannel, sameName };`)(S);
 }
 
 const render = (rows, src) => lift({ people: rows }, src).people();
@@ -160,7 +174,8 @@ test('byChannel with an unknown name gives no rows', () => {
 
 test('the pane shows the select with all channels plus one option per served channel and an N of M count', () => {
   const html = lift({ channels: served, people: rows }).people();
-  const opts = [...html.matchAll(/<option value="([^"]*)"[^>]*>([\s\S]*?)<\/option>/g)].map(m => [m[1], m[2]]);
+  const channelSelect = html.slice(html.indexOf('peopleChannel='), html.indexOf('peopleSame='));
+  const opts = [...channelSelect.matchAll(/<option value="([^"]*)"[^>]*>([\s\S]*?)<\/option>/g)].map(m => [m[1], m[2]]);
   assert.deepEqual(opts, [['', 'all channels'], ['email', 'E-mail'], ['linkedin', 'LinkedIn'], ['x', 'X']]);
   assert.match(html, /<select onchange="peopleChannel=this\.value;render\(\)">/);
   assert.match(html, /<span class="meta">5 of 5<\/span>/);
@@ -180,6 +195,108 @@ test('a chosen channel narrows the table and the count, and an unserved value re
 
 test('without served channels the pane still renders every person with only the all-channels option', () => {
   const html = render(rows);
-  assert.equal([...html.matchAll(/<option /g)].length, 1);
+  const channelSelect = html.slice(html.indexOf('peopleChannel='), html.indexOf('peopleSame='));
+  assert.equal([...channelSelect.matchAll(/<option /g)].length, 1);
   assert.match(html, /5 of 5/);
+});
+
+// --- «same name» select: the twin of Django SameNameFilter and `soc same-person` ---------------------
+// Fixture names seed none of the page's own words. ids 21..28 are the namesake fixtures.
+const mk = (id, name, network, channels = [network]) =>
+  ({ ...rows[0], id, name, network, channels, profile: null, headline: 'Poet' });
+const kim1 = mk(21, 'Kim Vale', 'linkedin', ['linkedin']);
+const kim2 = mk(22, ' kim   VALE', 'email', ['email']);       // same human, other network: case, edge and inner whitespace differ
+const noor1 = mk(24, 'Noor Pike', 'x');
+const noor2 = mk(25, 'noor  pike', 'x');                      // a same-network pair
+const oz = mk(26, 'Oz Reed', 'email');                        // a singleton
+const pia1 = mk(27, 'Pia Hart', 'linkedin');
+const pia2 = mk(28, 'Pia Hart', 'x');                         // her namesake sits outside a linkedin-narrowed view
+const named = [kim1, kim2, noor1, noor2, oz, pia1, pia2];
+const sameNames = (mode, subset = named, all = named) => ids(lift({ people: [] }).sameName(subset, all, mode));
+
+test('sameName keeps a person filed on another network whatever its case, edge spaces and inner whitespace runs', () => {
+  assert.deepEqual(sameNames('other_network').filter(i => i === 21 || i === 22), [21, 22]);
+  assert.deepEqual(sameNames('other_network'), [21, 22, 27, 28]);
+});
+
+test('on another network keeps only people whose namesake has a different network, in served order', () => {
+  assert.ok(!sameNames('other_network').includes(24) && !sameNames('other_network').includes(25),
+    'a same-network pair is not another-network');
+  assert.ok(!sameNames('other_network').includes(26), 'a singleton has no namesake');
+});
+
+test('on any network adds the same-network pair and still leaves the singleton out', () => {
+  assert.deepEqual(sameNames('any'), [21, 22, 24, 25, 27, 28]);
+});
+
+test('sameName never counts a row as its own namesake', () => {
+  assert.deepEqual(sameNames('any', [oz], [oz]), []);
+  assert.deepEqual(sameNames('other_network', [kim1], [kim1]), []);
+});
+
+test('an empty or unknown mode returns the rows unchanged, never narrowing to nothing', () => {
+  assert.deepEqual(sameNames(''), ids(named));
+  assert.deepEqual(sameNames('nonsense'), ids(named));
+  assert.deepEqual(sameNames(undefined), ids(named));
+});
+
+test('sameName builds its groups from all the people, not from the rows it was handed', () => {
+  assert.deepEqual(sameNames('other_network', [pia2], named), [28]);
+  assert.deepEqual(sameNames('other_network', [pia2], [pia2]), []);
+});
+
+const sameCtx = (mode, channel = '', people = named) => {
+  let src = indexHtml.replace("peopleSame = '';", `peopleSame = '${mode}';`);
+  src = src.replace("peopleChannel = '';", `peopleChannel = '${channel}';`);
+  return lift({ channels: served, people }, src).people();
+};
+const shown = html => [...html.matchAll(/id="person(\d+)"/g)].map(m => Number(m[1]));
+
+test('the pane shows a same-name select with all people / on another network / on any network and an N of M count', () => {
+  const html = lift({ channels: served, people: named }).people();
+  const sel = html.slice(html.indexOf('peopleSame='));
+  const opts = [...sel.matchAll(/<option value="([^"]*)"[^>]*>([\s\S]*?)<\/option>/g)].map(m => [m[1], m[2]]);
+  assert.deepEqual(opts, [['', 'all people'], ['other_network', 'on another network'], ['any', 'on any network']]);
+  assert.match(html, /<select onchange="peopleSame=this\.value;render\(\)">/);
+  assert.match(html, /<span class="meta">7 of 7<\/span>/);
+  assert.match(html, /candidate only[\s\S]*soc merge-person/);
+});
+
+test('a chosen same-name mode narrows the table and the N of M count and marks its option selected', () => {
+  const html = sameCtx('other_network');
+  assert.deepEqual(shown(html), [21, 22, 27, 28]);
+  assert.match(html, /<span class="meta">4 of 7<\/span>/);
+  assert.match(html, /<option value="other_network" selected>/);
+  assert.deepEqual(shown(sameCtx('any')), [21, 22, 24, 25, 27, 28]);
+});
+
+test('the two selects AND together, and the namesake of a channel-narrowed row still counts', () => {
+  const html = sameCtx('other_network', 'x');
+  assert.deepEqual(shown(html), [28], 'Pia on x keeps her linkedin namesake though that row is narrowed out');
+  assert.match(html, /<span class="meta">1 of 7<\/span>/);
+  assert.deepEqual(shown(sameCtx('any', 'x')), [24, 25, 28]);
+  assert.deepEqual(shown(sameCtx('', 'x')), [24, 25, 28]);
+});
+
+test('a stale same-name value reads as all people', () => {
+  const html = sameCtx('nonsense');
+  assert.deepEqual(shown(html), ids(named));
+  assert.match(html, /<option value="" selected>all people/);
+  assert.match(html, /<span class="meta">7 of 7<\/span>/);
+});
+
+test('parity with soc same-person: any = its --include-same-network group ids, other_network = its default group ids', () => {
+  // The CLI's rule written out from bin/soc.mjs: group by the normalised name, keep groups of two or
+  // more rows; by default only groups with two or more distinct own networks.
+  const norm = n => n.trim().replace(/\s+/g, ' ').toLowerCase();
+  const groups = {};
+  for (const p of named) (groups[norm(p.name)] ||= []).push(p);
+  const socGroups = includeSameNetwork => Object.values(groups)
+    .filter(g => g.length >= 2 && (includeSameNetwork || new Set(g.map(p => p.network)).size >= 2));
+  const socIds = inc => socGroups(inc).flatMap(g => g.map(p => p.id)).sort((a, b) => a - b);
+  assert.deepEqual(sameNames('any'), socIds(true));
+  assert.deepEqual(sameNames('other_network'), socIds(false));
+  // A mixed group (two on one network, one on another): every member stays in the default group.
+  const mixed = [mk(31, 'Lu Marsh', 'x'), mk(32, 'Lu Marsh', 'x'), mk(33, 'lu marsh', 'email')];
+  assert.deepEqual(sameNames('other_network', mixed, mixed), [31, 32, 33]);
 });
