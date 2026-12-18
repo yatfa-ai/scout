@@ -1,4 +1,4 @@
-// Pins `soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]`
+// Pins `soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--network <n>] [--limit <n>]`
 // (bin/soc.mjs#commands.leads): the read-only lead readout joining leads.stage / stage_at to the
 // person's sent and unsent drafts and contact points.
 //
@@ -417,4 +417,70 @@ test('leads: channels is people.network plus every contact point channel (sorted
   assert.deepEqual(by.bare.channels, ['linkedin'], 'no contact point: just people.network');
   assert.deepEqual(by.bnc.channels, ['email', 'linkedin'], 'a bounced contact point is still a channel');
   assert.equal(by.bnc.suppressed, true);
+});
+
+test('leads --network: a person filed on linkedin with an email contact point is listed under both channels; a linkedin-only person is absent under email', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('mixed', 'connected', '2026-11-01T10:00:00Z');
+  await contact('mixed', 'active', 'mixed@example.com');
+  await lead('only', 'connected', '2026-11-02T10:00:00Z');
+  assert.deepEqual(people(await list('--network', 'email')), ['mixed']);
+  assert.deepEqual(people(await list('--network', 'linkedin')), ['mixed', 'only']);
+  const [row] = await list('--network', 'email');
+  assert.deepEqual(Object.keys(row), KEYS, 'row shape and key order unchanged');
+  assert.equal(row.network, 'linkedin', 'network still prints people.network');
+  assert.deepEqual(row.channels, ['email', 'linkedin'], 'channels still lists every channel');
+});
+
+test('leads --network: a bounced or opted_out contact point still matches, and suppressed says so', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('bnc', 'connected', '2026-11-01T10:00:00Z');
+  await contact('bnc', 'bounced');
+  await lead('opt', 'connected', '2026-11-02T10:00:00Z');
+  await contact('opt', 'opted_out');
+  const rows = await list('--network', 'email');
+  assert.deepEqual(people(rows), ['bnc', 'opt']);
+  assert.deepEqual(rows.map(r => r.suppressed), [true, true]);
+});
+
+test('leads --network: two contact points on the channel are still one row', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('dup', 'connected', '2026-11-01T10:00:00Z');
+  await contact('dup', 'active', 'one@example.com');
+  await contact('dup', 'active', 'two@example.com');
+  assert.deepEqual(people(await list('--network', 'email')), ['dup']);
+});
+
+test('leads --network: ANDs with --stage, --stage-before and --untouched, and --limit applies after it', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('c1', 'connected', '2026-11-01T10:00:00Z');
+  await contact('c1', 'active');
+  await lead('t1', 'talking', '2026-11-02T10:00:00Z');
+  await contact('t1', 'active');
+  await lead('c2', 'connected', '2026-11-03T10:00:00Z');
+  await contact('c2', 'active');
+  await draft('c2', 'waiting');
+  await lead('c3', 'connected', '2026-11-04T10:00:00Z');
+  await lead('c4', 'connected', '2026-11-05T10:00:00Z');
+  await contact('c4', 'active');
+  assert.deepEqual(people(await list('--network', 'email', '--stage', 'connected')), ['c1', 'c2', 'c4']);
+  assert.deepEqual(people(await list('--network', 'email', '--stage-before', '2026-11-03T00:00:00Z')), ['c1', 't1']);
+  assert.deepEqual(people(await list('--network', 'email', '--stage', 'connected', '--untouched')), ['c1', 'c4'], 'c2 has an open draft');
+  assert.deepEqual(people(await list('--network', 'email', '--limit', '2')), ['c1', 't1'], 'limit trims after the filter and the order');
+  assert.deepEqual(people(await list('--stage', 'connected', '--untouched')), ['c1', 'c3', 'c4'], 'without the flag nobody is dropped');
+});
+
+test('leads --network: an unused channel is [] and a trailing --network is exit 2', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('ann', 'connected', '2026-11-01T10:00:00Z');
+  assert.deepEqual(await list('--network', 'carrier-pigeon'), []);
+  const r = await soc(['leads', '--network']);
+  assert.equal(r.code, 2, r.output);
+  assert.equal(r.stdout, '');
+  assert.equal(r.stderr.trim().split('\n').length, 1);
 });

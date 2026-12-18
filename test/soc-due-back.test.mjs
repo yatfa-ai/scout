@@ -1,4 +1,4 @@
-// Pins `soc due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]`
+// Pins `soc due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--network <n>] [--limit <n>]`
 // (bin/soc.mjs#commands['due-back']): the read-only list of deferred leads by return date.
 //
 //   - keys in pinned order; NULL-date deferred, talking and dead leads absent
@@ -240,4 +240,54 @@ test('due-back: channels is people.network plus every contact point channel (sor
   assert.deepEqual(by.bare.channels, ['linkedin'], 'no contact point: just people.network');
   assert.deepEqual(by.bnc.channels, ['email', 'linkedin'], 'a bounced contact point is still a channel');
   assert.equal(by.bnc.suppressed, true);
+});
+
+test('due-back --network: a person filed on linkedin with an email contact point is listed under both channels; a linkedin-only person is absent under email', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('mixed', 'deferred', -1);
+  await sql(`insert into contact_points (person, channel, address, status) values ('mixed', 'email', 'm@example.com', 'active')`);
+  await lead('only', 'deferred', -2);
+  assert.deepEqual(people(await ok(['--network', 'email'])), ['mixed']);
+  assert.deepEqual(people(await ok(['--network', 'linkedin'])), ['only', 'mixed']);
+  const [row] = await ok(['--network', 'email']);
+  assert.deepEqual(Object.keys(row), KEYS, 'row shape and key order unchanged');
+  assert.equal(row.network, 'linkedin', 'network still prints people.network');
+  assert.deepEqual(row.channels, ['email', 'linkedin'], 'channels still lists every channel');
+});
+
+test('due-back --network: a bounced contact point still matches, and two contact points on the channel are one row', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('bnc', 'deferred', -1);
+  await sql(`insert into contact_points (person, channel, address, status) values ('bnc', 'email', 'b@example.com', 'bounced')`);
+  await lead('dup', 'deferred', -2);
+  await sql(`insert into contact_points (person, channel, address, status) values ('dup', 'email', 'd1@example.com', 'active')`);
+  await sql(`insert into contact_points (person, channel, address, status) values ('dup', 'email', 'd2@example.com', 'active')`);
+  const rows = await ok(['--network', 'email']);
+  assert.deepEqual(people(rows), ['dup', 'bnc']);
+  assert.deepEqual(rows.map(r => r.suppressed), [false, true]);
+});
+
+test('due-back --network: ANDs with --from / --until, and --limit applies after it', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  for (const [id, off] of [['a', -3], ['b', 0], ['c', 5], ['d', 6]]) {
+    await lead(id, 'deferred', off);
+    if (id !== 'd') await sql(`insert into contact_points (person, channel, address, status) values ($1, 'email', $2, 'active')`, [id, `${id}@example.com`]);
+  }
+  assert.deepEqual(people(await ok(['--network', 'email'])), ['a', 'b'], 'default window kept');
+  assert.deepEqual(people(await ok(['--network', 'email', '--from', await day(0)])), ['b', 'c'], 'd has no email contact point');
+  assert.deepEqual(people(await ok(['--network', 'email', '--from', await day(-5), '--until', await day(0)])), ['a', 'b']);
+  assert.deepEqual(people(await ok(['--network', 'email', '--from', await day(-5), '--limit', '1'])), ['a']);
+  assert.deepEqual(people(await ok(['--from', await day(0)])), ['b', 'c', 'd'], 'without the flag nobody is dropped');
+});
+
+test('due-back --network: an unused channel is [] and a trailing --network is exit 2', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('ann', 'deferred', 0);
+  assert.deepEqual(await ok(['--network', 'carrier-pigeon']), []);
+  await refused(['--network']);
+  await refused(['--network', '--limit', '5']);
 });
