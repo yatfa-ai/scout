@@ -24,6 +24,16 @@
 // render half runs without one. Not hosted in test/web-server.test.mjs, which is DB-free
 // by design.
 //
+// The Leads pane's «reached on» select (scout-444, twin of the People select of scout-442, the
+// Django Leads filter and `soc leads|due-back --network`) is pinned DB-free by the last block.
+// NAMED MUTANTS, each failing one named example there:
+//   * byChannel comparing `l.network` instead of `l.channels` -> 'a lead filed on linkedin that holds an email …'
+//   * byChannel's empty-value arm dropped                        -> 'an empty selection keeps every lead …'
+//   * an unserved value narrowing instead of reading as all      -> 'an unknown selection reads as all channels'
+//   * the zero-match empty line dropped                          -> 'a selection with no leads …'
+//   * the Leads select sharing peopleChannel                     -> 'the Leads selection is independent …'
+//   * the option label left unescaped                            -> 'option labels are escaped'
+//
 // Run: npm test   (or: node --test test/)
 import test, { before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -248,16 +258,19 @@ const CHANNELS = [
   { name: 'x', label: 'X' },
 ];
 
-function loadLeads() {
+function loadLeads(src = indexHtml) {
   const pieces = [
-    indexHtml.match(/^const esc = .*$/m)?.[0],
-    indexHtml.match(/^const netLabel = .*$/m)?.[0],
-    indexHtml.match(/^const STAGE = .*$/m)?.[0],
-    indexHtml.match(/^function leads\(\) \{[\s\S]*?^\}$/m)?.[0],
+    src.match(/^const esc = .*$/m)?.[0],
+    src.match(/^const netLabel = .*$/m)?.[0],
+    src.match(/^const STAGE = .*$/m)?.[0],
+    src.match(/^let leadsChannel = .*$/m)?.[0],
+    src.match(/^let peopleChannel = .*$/m)?.[0],
+    src.match(/^function byChannel\(.*$/m)?.[0],
+    src.match(/^function leads\(\) \{[\s\S]*?^\}$/m)?.[0],
   ];
   assert.ok(pieces.every(Boolean),
-    'web/index.html must define esc, netLabel, STAGE and leads');
-  return new Function('CHANNELS', `${pieces.join('\n')}\nlet S = null;\nreturn { set: (rows, extra = {}) => { S = { channels: CHANNELS, ...extra, leads: rows }; }, leads };`)(CHANNELS);
+    'web/index.html must define esc, netLabel, STAGE, leadsChannel, peopleChannel, byChannel and leads');
+  return new Function('CHANNELS', `${pieces.join('\n')}\nlet S = null;\nreturn { set: (rows, extra = {}) => { S = { channels: CHANNELS, ...extra, leads: rows }; }, leads, byChannel };`)(CHANNELS);
 }
 
 // One served lead row — the leads leg's shape (`l.*` joined with the person's name, network,
@@ -410,4 +423,92 @@ test('leads() renders no Reached on line for a single channel, an empty channels
     assert.doesNotMatch(html, /Reached on/);
     assert.doesNotMatch(html, /undefined/);
   }
+});
+
+// --- the «reached on» select (scout-444) --------------------------------------------------
+
+const withChannel = (value, name = 'leadsChannel') => indexHtml.replace(`let ${name} = '';`, `let ${name} = '${value}';`);
+const leadIds = html => [...html.matchAll(/<span>(L\d)\b/g)].map(m => m[1]);
+// Names L1..L3 carry the lead's identity into the card's meta line.
+const pickRows = [
+  leadRow({ id: 1, name: 'L1 Dana', network: 'linkedin', channels: ['linkedin', 'email'] }),
+  leadRow({ id: 2, name: 'L2 Eli', network: 'x', channels: ['x'] }),
+  leadRow({ id: 3, name: 'L3 Fay', network: 'linkedin', channels: ['linkedin'] }),
+];
+
+test('a lead filed on linkedin that holds an email contact point shows under both email and linkedin', () => {
+  const { byChannel } = loadLeads();
+  assert.deepEqual(byChannel(pickRows, 'email').map(l => l.id), [1]);
+  assert.deepEqual(byChannel(pickRows, 'linkedin').map(l => l.id), [1, 3]);
+  const heldOnly = { ...pickRows[1], channels: ['x', 'email'] };
+  assert.deepEqual(byChannel([heldOnly], 'email').map(l => l.id), [2], 'a contact point alone is enough');
+  assert.deepEqual(byChannel([{ ...pickRows[1], channels: undefined }], 'x'), [], 'a row without the key does not throw');
+});
+
+test('an empty selection keeps every lead and says N of N', () => {
+  const { byChannel, set, leads } = loadLeads();
+  assert.deepEqual(byChannel(pickRows, '').map(l => l.id), [1, 2, 3]);
+  set(pickRows);
+  const html = leads();
+  assert.deepEqual(leadIds(html), ['L1', 'L2', 'L3']);
+  assert.match(html, /<span class="meta">3 of 3<\/span>/);
+  assert.match(html, /<select onchange="leadsChannel=this\.value;render\(\)">/);
+  const opts = [...html.matchAll(/<option value="([^"]*)"[^>]*>([\s\S]*?)<\/option>/g)].map(m => [m[1], m[2]]);
+  assert.deepEqual(opts, [['', 'all channels'], ['email', 'Email'], ['linkedin', 'LinkedIn'], ['reddit', 'Reddit'], ['x', 'X']]);
+});
+
+test('a chosen channel narrows the cards and the count', () => {
+  const { set, leads } = loadLeads(withChannel('email'));
+  set(pickRows);
+  const html = leads();
+  assert.deepEqual(leadIds(html), ['L1']);
+  assert.match(html, /<span class="meta">1 of 3<\/span>/);
+  assert.match(html, /<option value="email" selected>/);
+});
+
+test('an unknown selection reads as all channels', () => {
+  for (const value of ['fax', 'mastodon']) {
+    const { set, leads } = loadLeads(withChannel(value));
+    set(pickRows);
+    const html = leads();
+    assert.deepEqual(leadIds(html), ['L1', 'L2', 'L3']);
+    assert.match(html, /3 of 3/);
+  }
+  const { set, leads } = loadLeads(withChannel('email'));
+  set(pickRows, { channels: undefined });
+  assert.match(leads(), /3 of 3/, 'with no served vocabulary every selection reads as all');
+});
+
+test('a selection with no leads renders a short empty line, not a blank page', () => {
+  const { set, leads } = loadLeads(withChannel('reddit'));
+  set(pickRows);
+  const html = leads();
+  assert.match(html, /<div class="empty">No leads reached on Reddit\.<\/div>/);
+  assert.match(html, /0 of 3/);
+  assert.deepEqual(leadIds(html), []);
+});
+
+test('an empty S.leads keeps the original empty state and no select', () => {
+  const { set, leads } = loadLeads(withChannel('email'));
+  set([]);
+  const html = leads();
+  assert.match(html, /No leads yet\./);
+  assert.doesNotMatch(html, /<select/);
+});
+
+test('the Leads selection is independent of the People selection', () => {
+  const { set, leads } = loadLeads(withChannel('email', 'peopleChannel'));
+  set(pickRows);
+  assert.deepEqual(leadIds(leads()), ['L1', 'L2', 'L3'], 'peopleChannel does not narrow leads');
+  const both = loadLeads(withChannel('x'));
+  both.set(pickRows);
+  assert.deepEqual(leadIds(both.leads()), ['L2'], 'leadsChannel alone narrows');
+});
+
+test('option labels are escaped', () => {
+  const { set, leads } = loadLeads();
+  set(pickRows, { channels: [{ name: 'x', label: '<b>X</b> & "co"' }] });
+  const html = leads();
+  assert.doesNotMatch(html, /<b>X<\/b>/);
+  assert.match(html, /&lt;b&gt;X&lt;\/b&gt; &amp; &quot;co&quot;/);
 });

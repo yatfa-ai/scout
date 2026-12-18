@@ -52,6 +52,7 @@
 const TABS = [['waiting','waiting'],['sent','sent'],['leads','leads'],['questions','questions'],['inbound','inbound'],['people','people'],['templates','templates'],['campaigns','campaigns']];
 let S = null, tab = 'waiting', onlyUs = false, onlyMine = false;
 let peopleChannel = ''; // People pane «reached on» select; '' = all channels
+let leadsChannel = ''; // Leads pane «reached on» select (separate from peopleChannel); '' = all channels
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const when = s => s ? new Date(s).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
 // `CampaignsAdmin.send_window()` wording (days via `_send_days_text`): `Europe/Berlin 09-17 mon-fri`;
@@ -263,8 +264,18 @@ function leads() {
   // "Reached on" line, from the served `channels` (the person's network plus every contact-point channel); shown only for more than one channel.
   const reachedOn = l => { const c = l.channels || []; return c.length > 1 ? '<div class="facts"><b>Reached on:</b> ' + c.map(x => esc(netLabel(x))).join(', ') + '</div>' : ''; };
   if (!S.leads.length) return '<div class="empty">No leads yet. The agent brings candidates; you decide whom to approach.</div>';
-  return '<p class="help">The goal is for them to write first: we comment on their posts and wait for a reply; if the thread fades, a connection request with a note; a DM only after the connection is accepted. No mass DMs.</p>' +
-    S.leads.map(l => '<div class="card"><div class="meta"><span class="tag">' + (STAGE[l.stage]||l.stage) + '</span><span>' + esc(String(l.stage_at).slice(0,10)) + ', ' + l.days_in_stage + ' d</span><span>' + esc(l.name) + ' · ' + esc(netLabel(l.network)) + '</span>' +
+  // «Reached on» select — the twin of the Django Leads filter and `soc leads|due-back --network`: a lead is kept
+  // when its served `channels` names the channel. An unserved or unknown value reads as all channels.
+  const chans = S.channels || [];
+  const pick = chans.some(c => c.name === leadsChannel) ? leadsChannel : '';
+  const rows = byChannel(S.leads, pick);
+  const filter = `<div class="filter"><label>reached on <select onchange="leadsChannel=this.value;render()">
+    <option value="" ${pick?'':'selected'}>all channels</option>` +
+    chans.map(c => `<option value="${esc(c.name)}" ${c.name===pick?'selected':''}>${esc(netLabel(c.name))}</option>`).join('') +
+    `</select></label> <span class="meta">${rows.length} of ${S.leads.length}</span></div>`;
+  return filter + '<p class="help">The goal is for them to write first: we comment on their posts and wait for a reply; if the thread fades, a connection request with a note; a DM only after the connection is accepted. No mass DMs.</p>' +
+    (rows.length ? '' : '<div class="empty">No leads reached on ' + esc(netLabel(pick)) + '.</div>') +
+    rows.map(l => '<div class="card"><div class="meta"><span class="tag">' + (STAGE[l.stage]||l.stage) + '</span><span>' + esc(String(l.stage_at).slice(0,10)) + ', ' + l.days_in_stage + ' d</span><span>' + esc(l.name) + ' · ' + esc(netLabel(l.network)) + '</span>' +
       (l.profile ? '<a href="' + esc(l.profile) + '" target="_blank" rel="noopener">profile</a>' : '') + '</div>' +
       '<div class="note">' + esc(l.headline) + '</div>' + reachedOn(l) + dueBack(l) +
       (l.pain ? '<div class="facts"><b>Their pain:</b> ' + esc(l.pain) + '</div>' : '') +
