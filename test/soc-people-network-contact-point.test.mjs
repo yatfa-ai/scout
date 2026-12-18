@@ -153,3 +153,65 @@ test('--network through a contact point ANDs with --status and --limit', { timeo
   assert.deepEqual(await ids(['--network', 'email', '--status', 'watching']), ['pn-both']);
   assert.equal((await ids(['--network', 'email', '--limit', '1'])).length, 1);
 });
+
+// ---------------------------------------------------------------------------------------------
+// `soc people --no-contact-point` (roadmap scout-95, slice 22): the people whose OWN network has no
+// contact point -- the shared-profile collisions the schema.sql backfill skipped. The read that must be
+// empty before people.network can be dropped.
+
+test('--no-contact-point lists only the later person of a shared-profile collision, not people with an own contact point (any status)',
+  { timeout: 90_000 }, async t => {
+    if (!dbUrl) return t.skip(dbNeeded);
+    // (a) two people share a linkedin profile; (b) one holds a contact point on their own network;
+    // (c) one holds a BOUNCED contact point on their own network. Inserted raw, then `soc migrate` runs the backfill.
+    await sql(`insert into people (id, name, network, profile, created_at) values
+      ('nc-first',  'First',  'linkedin', 'https://linkedin.com/in/shared', '2026-01-01T00:00:00Z'),
+      ('nc-second', 'Second', 'linkedin', 'https://linkedin.com/in/shared', '2026-01-02T00:00:00Z'),
+      ('nc-own',    'Own',    'linkedin', 'https://linkedin.com/in/own',    '2026-01-03T00:00:00Z'),
+      ('nc-bounce', 'Bounce', 'linkedin', 'https://linkedin.com/in/bounce', '2026-01-04T00:00:00Z'),
+      ('nc-x',      'XOnly',  'x',        'https://x.com/shared-x',         '2026-01-05T00:00:00Z'),
+      ('nc-x2',     'XTwo',   'x',        'https://x.com/shared-x',         '2026-01-06T00:00:00Z')`);
+    const migrated = await soc(['migrate']);
+    assert.equal(migrated.code, 0, migrated.output);
+    await sql(`update contact_points set status = 'bounced' where person = 'nc-bounce' and channel = 'linkedin'`);
+
+    assert.deepEqual(await sql(`select person from contact_points where person like 'nc-%' order by person, channel`).then(r => r.map(x => x.person)),
+      ['nc-bounce', 'nc-first', 'nc-own', 'nc-x'], 'fixture: the backfill filed nothing for the later person of each pair');
+
+    const listed = await people(['--no-contact-point']);
+    const mine = listed.filter(p => p.id.startsWith('nc-')).map(p => p.id);
+    assert.deepEqual(mine, ['nc-second', 'nc-x2'], 'only the colliding later people; a bounced contact point still counts as present');
+  });
+
+test('--no-contact-point composes with --network, --status and --limit', { timeout: 90_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const mine = async args => (await ids(['--no-contact-point', ...args])).filter(id => id.startsWith('nc-'));
+  assert.deepEqual(await mine(['--network', 'x']), ['nc-x2']);
+  assert.deepEqual(await mine(['--network', 'linkedin']), ['nc-second']);
+  assert.deepEqual(await mine(['--network', 'reddit']), []);
+  await sql(`update people set status = 'replied' where id = 'nc-second'`);
+  assert.deepEqual(await mine(['--status', 'replied']), ['nc-second']);
+  assert.deepEqual(await mine(['--status', 'watching']), ['nc-x2']);
+  // --limit applies after the filter: with the flag, limit 1 still yields a colliding person, never an unfiltered one.
+  const limited = await people(['--no-contact-point', '--limit', '1']);
+  assert.equal(limited.length, 1);
+  assert.equal((await sql(`select 1 from contact_points where person = $1 and channel = $2`, [limited[0].id, limited[0].network])).length, 0, 'the limited row is one with no own-network contact point');
+  assert.deepEqual(
+    (await sql(`select count(*)::int as n from people p where not exists (select 1 from contact_points cp where cp.person = p.id and cp.channel = p.network)`))[0].n,
+    (await people(['--no-contact-point', '--limit', '500'])).length, 'the flag lists exactly the people with no own-network contact point');
+});
+
+test('without --no-contact-point the output is unchanged: same rows, same keys, collisions included', { timeout: 90_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  const all = await soc(['people', '--limit', '500']);
+  assert.equal(all.code, 0, all.output);
+  const rows = JSON.parse(all.stdout);
+  assert.ok(rows.some(p => p.id === 'nc-second') && rows.some(p => p.id === 'nc-first'), 'default read still lists everybody');
+  assert.deepEqual(Object.keys(rows[0]), ['id', 'name', 'network', 'channels', 'status', 'segment', 'location', 'timezone',
+    'role', 'company', 'job_hunting', 'researched_at', 'last_published_at', 'addon']);
+  const flagged = JSON.parse((await soc(['people', '--no-contact-point', '--limit', '500'])).stdout);
+  assert.ok(flagged.length > 0);
+  assert.deepEqual(Object.keys(flagged[0]), Object.keys(rows[0]), 'the flag adds no key');
+  const byId = new Map(rows.map(r => [r.id, r]));
+  for (const f of flagged) assert.deepEqual(f, byId.get(f.id), 'a flagged row is byte-identical to its default-read row');
+});
