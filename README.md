@@ -659,7 +659,7 @@ node bin/lead.mjs stage <id> --stage deferred --until 2027-03-01   # park until 
 overwrite only when given. `--until` belongs to `--stage deferred` only and must be a real
 calendar date (`2027-02-30` is refused, not rolled into March).
 
-`soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]` is read-only and prints a JSON
+`soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--network <n>] [--limit <n>]` is read-only and prints a JSON
 array, one row per lead, oldest stage first (`stage_at`, then `id`): `id` (the lead id, a string), `person`, `name`,
 `network`, `channels` (every channel the person is reached on: `network` plus their contact points' channels, sorted, distinct, a bounced address included), `stage`, `stage_at`, `days_in_stage` (whole days on the database clock), `deferred_until` (the return date as `YYYY-MM-DD`
 text; `null` unless the lead is deferred with a date), `days_until_due` (that date minus the database's current
@@ -670,7 +670,7 @@ to the person with status `draft`, `waiting` or `approved`, the set `soc dossier
 sent drafts, any time; `null` with none) and `suppressed` (a contact point of the person is `bounced` or
 `opted_out`). `--stage` takes one of the seven stages (else exit 2), `--stage-before` is an exclusive upper bound on
 `stage_at` (missing or unparseable is exit 2), `--limit` defaults to 50 (at most 500; exit 2 otherwise) and trims
-after the order; the filters are ANDed. `--untouched` keeps only leads with no open draft, nothing sent since
+after the order; the filters are ANDed. `--network <n>` keeps a person filed on that network (`people.network`) or holding a contact point on that channel, whatever its status (as `soc needs-reply --network`); the `network` key still prints `people.network` and `channels` lists every channel the person is reached on, an unused channel prints `[]`, and a trailing `--network` is exit 2. `--untouched` keeps only leads with no open draft, nothing sent since
 `stage_at` (sent draft or hand-sent interaction) and no suppressed contact point, so `soc leads --stage connected --untouched` is "accepted and not
 written to"; a lead with a bounced or opted-out contact point is listed without it (`suppressed: true`) so that
 an opt-out is never offered for a first message. A draft sent before the lead reached its current stage (a connection request, for a `connected`
@@ -708,13 +708,14 @@ all-time number of the person's `out` interactions with no `draft_id` (a message
 feeds the blocker, so a hand-sent message counts as written-to (`needs_reply` and `suppressed` still win). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by `soc outbound`, or by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary.
 Storage readout only; not part of the add-on contract, so `contract_version` is untouched.
 
-`soc due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]` is read-only and answers "who is due back in
+`soc due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--network <n>] [--limit <n>]` is read-only and answers "who is due back in
 this window" with one JSON array, earliest first (`deferred_until`, then `id`): `id` (the lead id, a string), `person`,
 `name`, `network`, `channels` (as in `soc leads`), `stage_at`, `deferred_until` (plain `YYYY-MM-DD` text), `days_until_due` (`deferred_until` minus
 the database's current date; negative means overdue), `pain`, `next_step` and `suppressed` (a contact point of the
 person is `bounced` or `opted_out`; the lead is still listed). `--from` and `--until` are inclusive real calendar
 dates (`2027-02-30` is exit 2, as is `--from` after `--until`). With neither flag the window is "due today or
 overdue" (`deferred_until <= current_date` on the database clock); with one flag the other side is open.
+`--network <n>` keeps a person filed on that network (`people.network`) or holding a contact point on that channel, whatever its status (as `soc needs-reply --network`); the `network` key still prints `people.network` and `channels` lists every channel the person is reached on, an unused channel prints `[]`, and a trailing `--network` is exit 2.
 `--limit` defaults to 50 (at most 500) and trims after the order. **A deferred lead with no return date is not
 listed**: it was parked with `--stage deferred` and no `--until`, so nothing says when it is due; that is the rule,
 not a bug (`soc leads --stage deferred` shows them all). Storage readout only; not part of the add-on contract.
