@@ -2534,6 +2534,100 @@ const commands = {
     out(rows.map(r => ({ ...r, id: Number(r.id) })));
   },
 
+  // soc merge-person --from <id> --into <id>
+  //
+  // MERGE TWO PERSON ROWS INTO ONE: the same human filed twice (say once from LinkedIn and once from
+  // a mailbox) becomes one person with every contact point, draft, message, question, post and lead
+  // of both, so one human is one row with their channels and one history. CONSOLE ONLY, like `soc
+  // contact`: not in CONTRACT_FLAGS (contract_version is untouched) and nothing is sent.
+  //
+  // Usage problems (a missing --from / --into, or both naming the same person) are exit 2 before any
+  // query. An unknown person on either side is exit 3 naming it, nothing written. Everything else runs
+  // in ONE transaction on a dedicated connection, with both people rows locked `for update` in id order
+  // (so two merges touching the same people cannot interleave or deadlock), and any refusal is a full rollback.
+  //
+  // Rows pointing at --from are re-pointed to --into, in this order: contact_points.person,
+  // drafts.target_person, interactions.person (plain text, no foreign key), questions.asker,
+  // posts.person, leads.person. A person has at most one lead (leads_person_uniq): when BOTH have one
+  // the merge is exit 3 naming both lead ids and stages with nothing written (which funnel position
+  // wins is the operator's call: remove or edit one lead and re-run); when only --from has one it moves
+  // (an UPDATE of `person` alone, so stage, stage_at and every other lead column are kept).
+  //
+  // --into's row is kept as it is, except `attributes`: --from's attributes are laid UNDER --into's
+  // (an --into key wins on a collision). --into's name, profile, status, research columns and addon are
+  // untouched; --from's other column values are DROPPED with its row (nothing coalesces them).
+  //
+  // Before --from is deleted, its NETWORK contact point (address = trimmed profile, else the person id,
+  // the `soc person` rule) is inserted onto --into with on conflict (channel, lower(address)) do
+  // nothing, so a --from that never had one (the backfill has not run) does not lose which network it
+  // was filed on; a --from that had one moved it above and the insert is a no-op.
+  //
+  // Prints {from, into, moved: {contact_points, drafts, interactions, questions, posts, leads},
+  // attributes_merged} (row counts; attributes_merged is how many keys --from added). NOT IDEMPOTENT by design:
+  // the --from row is gone, so a re-run is exit 3 "no such person <from>". Interaction ids already minted
+  // keep their value (they are content hashes that include the person, see lib/interaction-id.mjs).
+  async 'merge-person'() {
+    const fromId = need(flag('from'), '--from <id>');
+    const intoId = need(flag('into'), '--into <id>');
+    if (fromId === intoId) {
+      console.error(`--from and --into name the same person (${fromId}): nothing to merge`);
+      process.exit(2);
+    }
+    const c = await db.pool.connect();
+    try {
+      await c.query('begin');
+      const locked = (await c.query(
+        `select id, network, profile, created_at, attributes from people where id = any($1::text[]) order by id for update`,
+        [[fromId, intoId]])).rows;
+      const from = locked.find(r => r.id === fromId);
+      const into = locked.find(r => r.id === intoId);
+      for (const [id, row] of [[fromId, from], [intoId, into]]) {
+        if (!row) {
+          await c.query('rollback');
+          console.error(`no such person ${id}`);
+          process.exit(3);
+        }
+      }
+      const leads = (await c.query(
+        `select id, person, stage from leads where person = any($1::text[]) order by person`, [[fromId, intoId]])).rows;
+      if (leads.length === 2) {
+        await c.query('rollback');
+        const [a, b] = [leads.find(l => l.person === fromId), leads.find(l => l.person === intoId)];
+        console.error(`both people have a lead: ${fromId} has lead ${a.id} (stage ${a.stage}), ${intoId} has lead ${b.id} (stage ${b.stage}); remove or change one and re-run (nothing was written)`);
+        process.exit(3);
+      }
+      const move = async (table, column) =>
+        (await c.query(`update ${table} set ${column} = $2 where ${column} = $1`, [fromId, intoId])).rowCount;
+      const moved = {};
+      moved.contact_points = await move('contact_points', 'person');
+      moved.drafts = await move('drafts', 'target_person');
+      moved.interactions = await move('interactions', 'person');
+      moved.questions = await move('questions', 'asker');
+      moved.posts = await move('posts', 'person');
+      moved.leads = await move('leads', 'person');
+      const fromAttrs = from.attributes && typeof from.attributes === 'object' ? from.attributes : {};
+      const intoAttrs = into.attributes && typeof into.attributes === 'object' ? into.attributes : {};
+      const added = Object.keys(fromAttrs).filter(k => !(k in intoAttrs)).length;
+      if (added > 0) {
+        await c.query(`update people set attributes = $2::jsonb || attributes where id = $1`, [intoId, JSON.stringify(fromAttrs)]);
+      }
+      await c.query(
+        `insert into contact_points (person, channel, address, created_at)
+         select $2, network, coalesce(nullif(btrim(profile), ''), id), created_at from people
+          where id = $1 and network ~ '^[a-z][a-z0-9_-]*$'
+         on conflict (channel, lower(address)) do nothing`,
+        [fromId, intoId]);
+      await c.query(`delete from people where id = $1`, [fromId]);
+      await c.query('commit');
+      out({ from: fromId, into: intoId, moved, attributes_merged: added });
+    } catch (e) {
+      await c.query('rollback').catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
+  },
+
   // soc channels
   // soc channel --name <n> [--label <text>]
   //
@@ -2730,6 +2824,7 @@ const commands = {
   messages <person-id> [--campaign <id|name>] [--limit <n>]   read-only JSON array of the person's interactions, both directions, oldest first: id, ts, direction, network, kind, campaign_id, in_reply_to, draft_id, post_url, addon, text, note (nulls stay null; campaign_id and draft_id are strings); --limit keeps the NEWEST n (default 50, 1..500, else exit 2) and prints them oldest first; --campaign filters on the message's own campaign_id (a message naming none is excluded; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; an unknown person is exit 3, a person with no messages is []; storage readout only, not part of the add-on contract
   contact --person <id> --channel <c> --address <a> [--label <text>] [--status active|bounced|opted_out] [--reason <text>] [--addon <name>]   store where a person can be reached (storage only for sends: nothing reads it to approve or send; soc migrate backfills one per existing person and soc person files one for each person it adds, on the person's network, address = trimmed profile else the person id, never overwriting one already filed); upsert on (channel, lower(address)): a re-run refreshes label, status and reason only where the flag is given and prints inserted:false; --addon <name> (optional) attributes the contact point to a registered add-on, as on person (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract); the same address under another person, or an unknown person, is exit 3 and writes nothing; --reason needs --status; a missing flag, a channel that is not [a-z][a-z0-9_-]* or not a row of the channels table (a new channel is \`soc channel\` first), or a bad status is exit 2
   contacts [--person <id>] [--channel <c>] [--status <s>] [--address <a>] [--addon <name>] [--limit <n>]   read-only JSON array of contact points ordered by person, channel, id: id, person, channel, address, label, status, status_reason, created_at, addon (the add-on that attributed the contact point, null when none; always the last key) (--address: case-insensitive exact match; --addon keeps only that add-on's contact points (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed rows never match); --limit 1..1000, default 100)
+  merge-person --from <id> --into <id>   put a person filed twice back into ONE row (console only, not part of the add-on contract; nothing is sent): in one transaction every contact point, draft (target_person), interaction, question (asker), post and the lead of --from move to --into, --from's attributes are laid under --into's (an --into key wins) and --from's row is deleted; --into's name, profile, status, research columns and addon are kept and --from's other column values are dropped with its row; --from's network contact point is filed on --into first unless that address is already held; both people having a lead is exit 3 naming both leads and nothing is written; a missing flag or --from equal to --into is exit 2; an unknown person is exit 3; not idempotent (a re-run is exit 3 no such person <from>); interaction ids already minted keep their value, and because they are content hashes that include the person, a re-sent identical report naming the old id is refused as an unknown person, not deduped; prints {from, into, moved: {contact_points, drafts, interactions, questions, posts, leads}, attributes_merged}
   channels   read-only JSON array of the channel vocabulary, ordered by name: name, label, created_at (vocabulary only: a channel is a place a record belongs to, never a promise that something can send there; not part of the add-on contract)
   channel --name <n> [--label <text>]   add a channel or relabel one (idempotent upsert on name; vocabulary only: a channel is a place a record belongs to, never a promise that something can send there, and nothing sends on it): --name must be [a-z][a-z0-9_-]*, --label defaults to the name on a new channel; a re-run without --label changes nothing, with --label it relabels, the name never changes; prints name, label, created_at and inserted; a missing --name, a bad name or a trailing --label is exit 2 and writes nothing; once added, the channel is accepted by contact --channel and template --network; not part of the add-on contract
   suppressed [--channel <c>]   read-only plain text, not JSON: the bounced and opted_out contact addresses of a channel (default email), lowercase, sorted, one per line, nothing when there are none -- the file for \`scout_mail send --suppress-file\`; an address that file's reader would misread (whitespace, a control character, a leading #) is exit 3 naming the contact point ids, with nothing printed; a bad --channel is exit 2
