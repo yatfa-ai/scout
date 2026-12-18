@@ -636,7 +636,7 @@ untouched.
 is holding each one" in one read, replacing the by-hand join of `people --unresearched`, `queue`, `leads` and
 `waiting-on-them`. It prints one JSON object with three keys in order: `counts` (`[{stage, blocker, people}]` over the
 whole funnel, ignoring every flag, ordered by stage then blocker as listed below, zero groups omitted),
-`unaddressed_open_drafts` (drafts in `waiting` or `approved` with no `target_person`: counted here, never a blocker)
+`unaddressed_open_drafts` (drafts in `waiting` or `approved` with no `target_person`: counted here, never a blocker; `soc queue --unaddressed` lists them and `soc address` attaches one to a person)
 and `people` (one row per lead, oldest stage first by `stage_at`, then `id`, filtered by `--stage` / `--blocker` and
 trimmed by `--limit`, default 50, 1..500, else exit 2; an unknown `--stage` or `--blocker` is exit 2 before any query).
 Row keys, in order: `id` (the lead id, a string), `person`, `name`, `network`, `channels` (as in `soc leads`), `stage`,

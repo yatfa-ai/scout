@@ -45,6 +45,8 @@ node bin/soc.mjs migrate        # apply schema.sql (idempotent; also backfills o
 npm run web                     # http://127.0.0.1:4177
 node bin/soc.mjs help           # CLI reference (incl. `pace`: last send and sends in 24h, for add-ons that pace themselves)
 node bin/soc.mjs queue          # the drafts of one status (`--status waiting|approved|sent|skipped|draft|all`), one row each; the last key, `skip_reason`, is the stored decline reason cut to 200 characters, and `null` means none is stored, never that the draft was not declined
+node bin/soc.mjs queue --unaddressed   # only the drafts with no `target_person` (ANDed with `--status`)
+node bin/soc.mjs address <draft-id> --person <person-id>   # attach an existing draft to a person; see "Addressing a draft"
 node bin/soc.mjs campaigns      # the campaigns: id, name, purpose, status and limits (`soc campaign --name …` creates or changes one)
 node bin/soc.mjs templates      # the stored message templates (`soc template …` stores one; see Templates)
 ```
@@ -433,6 +435,20 @@ inclusive lower bound and leaves out undated posts; `--limit` defaults to 50 (at
 `url` is the join key to `interactions.post_url` (plain text, no foreign key). The posts are in
 `soc export` and `bin/import.mjs` restores them; neither command is part of the add-on contract.
 
+## Addressing a draft
+
+`soc address <draft-id> --person <person-id>` sets `drafts.target_person` on an existing draft, which until now was
+written only when `soc add --person` created the row. `soc queue --unaddressed` lists the drafts that have none (ANDed
+with `--status`; the row shape is unchanged) and `soc funnel` counts the waiting and approved ones as
+`unaddressed_open_drafts`. It is a single UPDATE and prints `{id, status, target_person, previous}` (`previous` is the
+old addressee, `null` for a draft that had none). A missing draft id or `--person` is exit 2; an unknown draft or
+person is exit 3 and nothing is written. Only a draft in `draft`, `waiting` or `approved` can be addressed: a `sent` or
+`skipped` draft is history (the interaction `soc sent` wrote already names the person) and is exit 3. Naming the person
+the draft already has is exit 0 with `already: true` and no write. **An `approved` draft whose addressee changes goes
+back to `waiting` with `approved_at` cleared**, as `soc revise` does for a changed text: the approver approved the card
+without this recipient, so they approve it again knowing who it is for. It is a console command, not part of the add-on
+contract (`contract_version` is unchanged), and it sends nothing.
+
 ## Person research
 
 What we learned about a person, one optional column each on `people`: `location`, `timezone`, `role`,
@@ -662,7 +678,7 @@ lead) is not a touch of this stage. **Limit:** "written to" is `drafts.sent_at` 
 is holding each one" in one read, replacing the by-hand join of `people --unresearched`, `queue`, `leads` and
 `waiting-on-them`. It prints one JSON object with three keys in order: `counts` (`[{stage, blocker, people}]` over the
 whole funnel, ignoring every flag, ordered by stage then blocker as listed below, zero groups omitted),
-`unaddressed_open_drafts` (drafts in `waiting` or `approved` with no `target_person`: counted here, never a blocker)
+`unaddressed_open_drafts` (drafts in `waiting` or `approved` with no `target_person`: counted here, never a blocker; `soc queue --unaddressed` lists them and `soc address` attaches one to a person)
 and `people` (one row per lead, oldest stage first by `stage_at`, then `id`, filtered by `--stage` / `--blocker` and
 trimmed by `--limit`, default 50, 1..500, else exit 2; an unknown `--stage` or `--blocker` is exit 2 before any query).
 Row keys, in order: `id` (the lead id, a string), `person`, `name`, `network`, `channels` (as in `soc leads`), `stage`,

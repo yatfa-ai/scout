@@ -673,7 +673,9 @@ const commands = {
     out('schema applied');
   },
 
-  // soc queue [--status waiting|approved|sent|skipped|draft|all]
+  // soc queue [--status waiting|approved|sent|skipped|draft|all] [--unaddressed]
+  // --unaddressed keeps only the drafts with no target_person, ANDed with --status; `soc address`
+  // fixes one. (soc funnel's unaddressed_open_drafts is the waiting|approved subset of the same rows.)
   // The last key, skip_reason, is the approver's stored decline reason cut to 200 characters. null
   // means NO reason is stored (a blank reason is stored as NULL, and only a skipped draft can have
   // one), never that the draft was not declined.
@@ -682,8 +684,56 @@ const commands = {
     const rows = await q(
       `select id, network, kind, status, target_url, left(body, 90) as body, created_at,
               left(skip_reason, 200) as skip_reason
-         from drafts where ($1 = 'all' or status = $1) order by id`, [st]);
+         from drafts where ($1 = 'all' or status = $1)
+          and (not $2::boolean or target_person is null) order by id`, [st, rest.includes('--unaddressed')]);
     out(rows);
+  },
+
+  // soc address <draft-id> --person <person-id>
+  // Attaches an existing draft to a person: one UPDATE of drafts.target_person, which is otherwise
+  // written only when `soc add --person` creates the row. Only draft | waiting | approved can be
+  // addressed; a sent or skipped draft is history (the interaction `soc sent` wrote already names
+  // the person). An `approved` draft whose addressee actually changes goes back to `waiting` with
+  // approved_at cleared, as `soc revise` does: the approver approved the card without this
+  // recipient. Naming the person it already has is a no-op (`already: true`). Operator console:
+  // not in CONTRACT_FLAGS, contract_version is untouched, nothing is sent.
+  // Exit 2 = a missing or malformed argument; exit 3 = unknown draft or person, or a status that
+  // cannot be addressed, with nothing written.
+  async address() {
+    const id = need(rest[0] && !rest[0].startsWith('--') ? rest[0] : null, '<draft-id>');
+    if (!/^\d+$/.test(id)) {
+      console.error(`draft id "${id}": expected a whole number`);
+      process.exit(2);
+    }
+    const person = need(rest.includes('--person') ? flag('person') : null, '--person <person-id>');
+    const d = await one(`select id, status, target_person from drafts where id = $1`, [id]);
+    if (!d) {
+      console.error(`no such draft ${id}`);
+      process.exit(3);
+    }
+    if (!await one(`select 1 from people where id = $1`, [person])) {
+      console.error(`no such person ${person}`);
+      process.exit(3);
+    }
+    if (!['draft', 'waiting', 'approved'].includes(d.status)) {
+      console.error(`draft ${id} has status "${d.status}": only draft, waiting or approved can be addressed`);
+      process.exit(3);
+    }
+    if (d.target_person === person) {
+      out({ id: d.id, status: d.status, target_person: person, previous: person, already: true });
+      return;
+    }
+    const row = await one(
+      `update drafts set target_person = $2,
+              status = case when status = 'approved' then 'waiting' else status end,
+              approved_at = case when status = 'approved' then null else approved_at end
+        where id = $1 and status in ('draft','waiting','approved')
+        returning id, status, target_person`, [id, person]);
+    if (!row) {
+      console.error(`draft ${id} changed status while it was being addressed: nothing was written`);
+      process.exit(3);
+    }
+    out({ ...row, previous: d.target_person });
   },
 
   // soc show <id>
@@ -3050,8 +3100,9 @@ const commands = {
   async help() {
     out(`soc <command>
   migrate                       apply the schema
-  queue [--status waiting|approved|sent|skipped|draft|all]   (rows: id, network, kind, status, target_url, body (90 chars), created_at, skip_reason (200 chars; null = no reason stored, not "never declined"))
+  queue [--status waiting|approved|sent|skipped|draft|all] [--unaddressed]   (--unaddressed: only drafts with no target_person, ANDed with --status; rows: id, network, kind, status, target_url, body (90 chars), created_at, skip_reason (200 chars; null = no reason stored, not "never declined"))
   show <id>
+  address <draft-id> --person <person-id>   attach an existing draft to a person (draft|waiting|approved only; sent/skipped exit 3; unknown draft or person exit 3, nothing written; already that person: exit 0 with already true, no write; an approved draft whose addressee changes goes back to waiting with approved_at cleared, as revise does, because the approver approved it without this recipient); prints {id, status, target_person, previous}
   add --network --kind --url --note --body-file|--body [--facts --question --person --campaign] [--status draft|waiting]
   revise <id> --body-file|--body   (waiting|approved only; sent/skipped/draft cannot be edited)
   approved [--addon <name>]     what is approved and waiting to be sent, one row per draft: ${HANDOUT_KEYS.join(', ')} (--addon: refused with exit 3 if that add-on is unregistered, paused, at its daily cap or inside its minimum gap)
@@ -3074,7 +3125,7 @@ const commands = {
   needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); --network keeps a person filed on that network or holding a contact point on that channel, whatever its status (as people --network; the network key still prints people.network and channels lists every channel the person is reached on); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; a person you answered by hand leaves the list once the answer is filed with soc outbound; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]   read-only JSON array, one row per person WE wrote to who went quiet, longest quiet first: id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, last_out_ts, last_out_id, campaign_id, last_sent_at, days_quiet (the person's latest interaction is outbound, last_out_ts, last_out_id and campaign_id being that message's; last_sent_at is the newest sent_at of their sent drafts of any campaign and days_quiet the whole days since it on the database clock, both null when they have none, never aged from the free-text ts); a person is listed when no waiting or approved draft is addressed to them and none of their contact points is bounced or opted_out (wider than the Django admin's "waiting on them" filter, which ignores both); --quiet-days <n> (1..3650, else exit 2) keeps only people whose last_sent_at is at least n days old, so a person with no sent draft is excluded with it and listed last without it; --campaign and --network as in needs-reply (--network: a person filed on that network or holding a contact point on that channel, whatever its status; a bounced or opted_out contact point still excludes the person, though it still counts in channels; the network key still prints people.network and channels lists every channel the person is reached on; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]   read-only JSON array, one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), stage, stage_at, days_in_stage (whole days since stage_at on the database clock), deferred_until (YYYY-MM-DD text, null unless the lead is deferred with a return date), days_until_due (deferred_until minus the database's current date; negative = overdue; null with no date; due-back is the windowed read), open_drafts (drafts addressed to the person in draft, waiting or approved), sent_since_stage (their sent drafts with sent_at >= stage_at), hand_sent_since_stage (their out interactions with no draft and a minute-precision ts >= stage_at; ts read as UTC; an approximate ~ stamp never counts), last_sent_at (newest sent_at of their sent drafts, null if none), suppressed (a contact point is bounced or opted_out); --stage is one of candidate, commented, invited, connected, talking, client, dead, deferred (else exit 2), --stage-before is an exclusive upper bound on stage_at (missing or unparseable is exit 2), --untouched keeps only leads with no open draft, none sent since stage_at (draft or hand-sent) and not suppressed (--stage connected --untouched is "accepted and not written to"); "written to" is drafts.sent_at plus hand_sent_since_stage, and a hand-sent message is seen only if it was recorded as an out interaction with no draft (soc outbound or import); an unrecorded one is invisible to any database read; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
-  funnel [--stage <s>] [--blocker <b>] [--limit <n>]   read-only JSON object {counts, unaddressed_open_drafts, people}: every lead's step and its single blocker in one read. counts = [{stage, blocker, people}] over the whole funnel (flags ignored; stage order then blocker order; zero groups omitted); unaddressed_open_drafts = waiting or approved drafts with no target_person (counted, never a blocker); people = one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, channels (as leads), stage, stage_at, days_in_stage (database clock), blocker, timezone, researched_at, drafts_draft, drafts_waiting, drafts_approved (drafts addressed to the person by status), last_sent_at, out_without_draft (their out interactions with no draft_id, all time: information only), hand_sent_since_stage (those with a minute-precision ts >= stage_at, read as a UTC stamp; feeds the blocker); blocker = first match of: stage dead -> dead_end, client -> none, deferred -> deferred; a bounced or opted_out contact point -> suppressed; stage invited -> waiting_on_them; for candidate/commented/connected/talking: researched_at null -> not_researched, timezone null -> no_timezone, a draft in status draft -> draft_unfinished, else waiting -> waiting_for_approval, else approved -> approved_not_sent, latest interaction inbound -> needs_reply, a sent draft with sent_at >= stage_at or a hand-sent out interaction (no draft, recorded by soc outbound or import) since stage_at -> waiting_on_them, else no_text; --stage is one of the lead stages and --blocker one of the values above (else exit 2); --limit defaults to 50, max 500 (exit 2 otherwise) and trims only people; storage readout only, not part of the add-on contract
+  funnel [--stage <s>] [--blocker <b>] [--limit <n>]   read-only JSON object {counts, unaddressed_open_drafts, people}: every lead's step and its single blocker in one read. counts = [{stage, blocker, people}] over the whole funnel (flags ignored; stage order then blocker order; zero groups omitted); unaddressed_open_drafts = waiting or approved drafts with no target_person (counted, never a blocker; soc queue --unaddressed lists them, soc address <draft-id> --person <id> fixes one); people = one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, channels (as leads), stage, stage_at, days_in_stage (database clock), blocker, timezone, researched_at, drafts_draft, drafts_waiting, drafts_approved (drafts addressed to the person by status), last_sent_at, out_without_draft (their out interactions with no draft_id, all time: information only), hand_sent_since_stage (those with a minute-precision ts >= stage_at, read as a UTC stamp; feeds the blocker); blocker = first match of: stage dead -> dead_end, client -> none, deferred -> deferred; a bounced or opted_out contact point -> suppressed; stage invited -> waiting_on_them; for candidate/commented/connected/talking: researched_at null -> not_researched, timezone null -> no_timezone, a draft in status draft -> draft_unfinished, else waiting -> waiting_for_approval, else approved -> approved_not_sent, latest interaction inbound -> needs_reply, a sent draft with sent_at >= stage_at or a hand-sent out interaction (no draft, recorded by soc outbound or import) since stage_at -> waiting_on_them, else no_text; --stage is one of the lead stages and --blocker one of the values above (else exit 2); --limit defaults to 50, max 500 (exit 2 otherwise) and trims only people; storage readout only, not part of the add-on contract
   due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]   read-only JSON array, one row per deferred lead that has a return date, earliest first (deferred_until, then id): id (the lead id, a string), person, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), stage_at, deferred_until (YYYY-MM-DD text), days_until_due (deferred_until minus the database's current date; negative = overdue), pain, next_step, suppressed (a contact point is bounced or opted_out; still listed); --from and --until are inclusive real calendar dates (else exit 2; --from after --until is exit 2); with neither flag the window is due today or overdue (<= the database's current date), with one flag the other side is open; a deferred lead with no return date (parked without --until) is NOT listed; --limit defaults to 50, max 500 (exit 2 otherwise); storage readout only, not part of the add-on contract
   progress [--campaign <id|name>]   read-only JSON array, one row per campaign in id order (--campaign keeps one; an unknown campaign is exit 3, any other flag exit 2): id, name, status, drafts, waiting, approved, sent, skipped, sent_24h, last_sent_at, contacted, replied, needs_reply -- lifetime counts of its drafts by status, sent_24h on the database clock, and the people figures of the Django admin's Campaigns pane (contacted: a sent draft of it or an out interaction naming it; replied: contacted people with an inbound message naming it or naming none; needs_reply: contacted people whose latest interaction is inbound and who have no waiting or approved draft, as soc needs-reply --campaign lists them); a campaign with nothing prints zeros and a null last_sent_at; storage readout only, not part of the add-on contract
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
