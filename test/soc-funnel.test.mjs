@@ -7,6 +7,8 @@
 //   - unaddressed_open_drafts, out_without_draft (all time, information only) and hand_sent_since_stage
 //     (a draft-less out interaction with a real stamp >= stage_at feeds waiting_on_them)
 //   - --stage / --blocker / --limit and their exit-2 refusals
+//   - waiting_for_recipient_hours: approved drafts all held by their campaign's hour band read in the
+//     recipient's people.timezone (far-offset zones, a band built from the zone's current hour)
 //   - the command writes nothing
 //
 // Runner: node:test with a scratch database; skipped honestly with no live Postgres.
@@ -112,12 +114,14 @@ async function reset() {
   await sql('delete from interactions');
   await sql('delete from ledger');
   await sql('delete from drafts');
+  await sql('delete from campaigns');
   await sql('delete from leads');
   await sql('delete from people');
 }
 
 const KEYS = ['id', 'person', 'name', 'network', 'channels', 'stage', 'stage_at', 'days_in_stage', 'blocker',
-  'timezone', 'researched_at', 'drafts_draft', 'drafts_waiting', 'drafts_approved', 'last_sent_at', 'out_without_draft', 'hand_sent_since_stage'];
+  'timezone', 'researched_at', 'drafts_draft', 'drafts_waiting', 'drafts_approved', 'last_sent_at', 'out_without_draft', 'hand_sent_since_stage',
+  'recipient_local_hour', 'drafts_approved_held'];
 
 const OLD = '2026-10-01T10:00:00Z';
 const STAGE_AT = '2026-11-01T10:00:00Z';
@@ -393,5 +397,142 @@ test('funnel: --stage accepts every database stage and the refusal lists them', 
   const bad = await soc(['funnel', '--stage', 'nonsense']);
   assert.match(bad.stderr, /expected candidate, commented, invited, connected, talking, client, dead, deferred/);
   const badB = await soc(['funnel', '--blocker', 'nonsense']);
-  assert.match(badB.stderr, /expected dead_end, none, deferred, suppressed, waiting_on_them, not_researched, no_timezone, draft_unfinished, waiting_for_approval, approved_not_sent, needs_reply, no_text/);
+  assert.match(badB.stderr, /expected dead_end, none, deferred, suppressed, waiting_on_them, not_researched, no_timezone, draft_unfinished, waiting_for_approval, waiting_for_recipient_hours, approved_not_sent, needs_reply, no_text/);
+});
+
+// --- waiting_for_recipient_hours -----------------------------------------------------------------
+// The recipient's hours are the draft's CAMPAIGN band [send_from_hour, send_until_hour) read in
+// people.timezone. The band is built from the zone's CURRENT hour read from the database, so it is
+// open or shut now whatever the wall clock is. Zones are whole-hour offsets far from UTC.
+const FAR_EAST = 'Etc/GMT-14';
+const FAR_WEST = 'Etc/GMT+12';
+
+// Never build a band within the last seconds of an hour: the hour could roll between the fixture
+// and the read.
+async function settleAwayFromHourBoundary() {
+  const [{ s }] = await sql('select extract(second from now())::int + 60 * extract(minute from now())::int as s');
+  if (s >= 3590) await new Promise(r => setTimeout(r, (3600 - s + 2) * 1000));
+}
+const localHour = async zone => (await sql('select extract(hour from now() at time zone $1)::int as h', [zone]))[0].h;
+
+// A campaign whose band is open ([h, h+1)) or shut ([h+1,24) if h < 12 else [0,h)) at hour h.
+async function bandCampaign(name, h, open) {
+  const [from, until] = open ? [h, h + 1] : (h < 12 ? [h + 1, 24] : [0, h]);
+  return (await sql('insert into campaigns (name, send_from_hour, send_until_hour) values ($1, $2, $3) returning id',
+    [name, from, until]))[0].id;
+}
+const draftIn = (personId, status, campaignId) => sql(
+  `insert into drafts (network, kind, status, body, target_person, campaign_id)
+   values ('linkedin', 'dm', $1, 'body', $2, $3) returning id`, [status, personId, campaignId]);
+const rowOf = async personId => (await read()).people.find(p => p.person === personId);
+
+test('funnel: an approved draft held by its campaign hours in the recipient zone is waiting_for_recipient_hours', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await settleAwayFromHourBoundary();
+  const h = await localHour(FAR_EAST);
+  const shut = await bandCampaign('shut', h, false);
+  await lead('night', 'connected', { timezone: FAR_EAST });
+  await draftIn('night', 'approved', shut);
+  const r = await read();
+  const row = r.people.find(p => p.person === 'night');
+  assert.equal(row.blocker, 'waiting_for_recipient_hours');
+  assert.equal(row.recipient_local_hour, h);
+  assert.equal(row.drafts_approved, 1);
+  assert.equal(row.drafts_approved_held, 1);
+  assert.deepEqual(r.counts, [{ stage: 'connected', blocker: 'waiting_for_recipient_hours', people: 1 }]);
+  assert.deepEqual((await read('--blocker', 'waiting_for_recipient_hours')).people.map(p => p.person), ['night']);
+});
+
+test('funnel: an approved draft whose campaign band is open in the recipient zone stays approved_not_sent', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await settleAwayFromHourBoundary();
+  const h = await localHour(FAR_WEST);
+  const open = await bandCampaign('open', h, true);
+  await lead('day', 'connected', { timezone: FAR_WEST });
+  await draftIn('day', 'approved', open);
+  const row = await rowOf('day');
+  assert.equal(row.blocker, 'approved_not_sent');
+  assert.equal(row.drafts_approved_held, 0);
+  assert.equal(row.recipient_local_hour, h);
+});
+
+test('funnel: one open approved draft keeps the person approved_not_sent even when another is held', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await settleAwayFromHourBoundary();
+  const h = await localHour(FAR_EAST);
+  const shut = await bandCampaign('shut', h, false);
+  const open = await bandCampaign('open', h, true);
+  await lead('mixed', 'connected', { timezone: FAR_EAST });
+  await draftIn('mixed', 'approved', shut);
+  await draftIn('mixed', 'approved', open);
+  const row = await rowOf('mixed');
+  assert.equal(row.blocker, 'approved_not_sent');
+  assert.equal(row.drafts_approved, 2);
+  assert.equal(row.drafts_approved_held, 1);
+});
+
+test('funnel: an approved draft with no campaign, or a campaign without both hours, is never held', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await settleAwayFromHourBoundary();
+  const noHours = (await sql("insert into campaigns (name, send_from_hour) values ('half', 3) returning id"))[0].id;
+  await lead('nocamp', 'connected', { timezone: FAR_EAST });
+  await draft('nocamp', 'approved');
+  await lead('half', 'connected', { timezone: FAR_EAST });
+  await draftIn('half', 'approved', noHours);
+  const by = Object.fromEntries((await read()).people.map(p => [p.person, p]));
+  assert.equal(by.nocamp.blocker, 'approved_not_sent');
+  assert.equal(by.nocamp.drafts_approved_held, 0);
+  assert.equal(by.half.blocker, 'approved_not_sent');
+  assert.equal(by.half.drafts_approved_held, 0);
+});
+
+test('funnel: an unknown timezone name does not fail the read, gives a null hour and approved_not_sent', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await settleAwayFromHourBoundary();
+  const any = await bandCampaign('any', 5, false);
+  await lead('bogus', 'connected', { timezone: 'Not/AZone' });
+  await draftIn('bogus', 'approved', any);
+  await lead('fine', 'connected', { timezone: FAR_EAST });
+  await draftIn('fine', 'approved', any);
+  const by = Object.fromEntries((await read()).people.map(p => [p.person, p]));
+  assert.equal(by.bogus.blocker, 'approved_not_sent');
+  assert.equal(by.bogus.recipient_local_hour, null);
+  assert.equal(by.bogus.drafts_approved_held, 0);
+  assert.equal(typeof by.fine.recipient_local_hour, 'number');
+});
+
+test('funnel: a null timezone is still no_timezone, ahead of waiting_for_recipient_hours', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await settleAwayFromHourBoundary();
+  const shut = await bandCampaign('shut', await localHour(FAR_EAST), false);
+  await lead('notz', 'connected', { timezone: null });
+  await draftIn('notz', 'approved', shut);
+  const row = await rowOf('notz');
+  assert.equal(row.blocker, 'no_timezone');
+  assert.equal(row.recipient_local_hour, null);
+  assert.equal(row.drafts_approved_held, 0);
+});
+
+test('funnel: a waiting draft still beats waiting_for_recipient_hours, and the read writes nothing', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await settleAwayFromHourBoundary();
+  const shut = await bandCampaign('shut', await localHour(FAR_EAST), false);
+  await lead('w', 'connected', { timezone: FAR_EAST });
+  await draftIn('w', 'approved', shut);
+  await draftIn('w', 'waiting', shut);
+  await lead('night', 'connected', { timezone: FAR_EAST });
+  await draftIn('night', 'approved', shut);
+  const tables = ['people', 'leads', 'drafts', 'campaigns', 'interactions', 'contact_points', 'ledger'];
+  const counts = async () => JSON.stringify(await Promise.all(tables.map(async n => (await sql(`select count(*)::int as n from ${n}`))[0].n)));
+  const before = await counts();
+  const by = Object.fromEntries((await read()).people.map(p => [p.person, p.blocker]));
+  assert.deepEqual(by, { w: 'waiting_for_approval', night: 'waiting_for_recipient_hours' });
+  assert.equal(await counts(), before, 'funnel must not write');
 });

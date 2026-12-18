@@ -112,6 +112,26 @@ const CAMPAIGN_SEND_WINDOW_SQL = `(c.send_tz is null
                                        and (c.send_days is null
                                             or (array['mon','tue','wed','thu','fri','sat','sun'])[extract(isodow from now() at time zone c.send_tz)::int] = any(c.send_days))))`;
 
+// The RECIPIENT'S local hour, for `soc funnel` only (a READ; the hand-out above is unchanged and
+// still judges a campaign's window in the CAMPAIGN's own zone). `people.timezone` is unvalidated
+// when written by bin/import.mjs, and `at time zone <unknown name>` RAISES, so the zone is tested
+// against pg_timezone_names inside a CASE and the conversion is never evaluated for an unknown
+// name: the hour is then NULL. The clock is the database now(). Expects the alias `p` (people).
+const RECIPIENT_LOCAL_HOUR_SQL = `(case when exists (select 1 from pg_timezone_names z where z.name = p.timezone)
+                                        then extract(hour from now() at time zone p.timezone)::int end)`;
+
+// RECIPIENT_HELD_DRAFT_SQL: the one fragment that decides "an approved draft is HELD for the
+// recipient". True when the draft's campaign (`c`, joined through drafts.campaign_id) has BOTH
+// send_from_hour and send_until_hour and the recipient's local hour (RECIPIENT_LOCAL_HOUR_SQL, so
+// a valid zone is required) is OUTSIDE [send_from_hour, send_until_hour), until EXCLUSIVE as in
+// CAMPAIGN_SEND_WINDOW_SQL. send_days is NOT applied. A draft with no campaign, a campaign without
+// both hours, or an unknown zone is never held (no global default). Expects aliases `p` and `c`.
+// If a per-person working-hours band is ever wanted, only this fragment changes.
+const RECIPIENT_HELD_DRAFT_SQL = `(c.send_from_hour is not null and c.send_until_hour is not null
+                                   and ${RECIPIENT_LOCAL_HOUR_SQL} is not null
+                                   and not (${RECIPIENT_LOCAL_HOUR_SQL} >= c.send_from_hour
+                                            and ${RECIPIENT_LOCAL_HOUR_SQL} < c.send_until_hour))`;
+
 // A limit flag on `soc addon`: `--daily-cap 20`, `--min-gap-min 10`, or the literal `none` to
 // clear one. THREE answers, because the column carries three states:
 //   undefined -> the flag was not given: leave whatever is stored ALONE. This is the scout-41 trap
@@ -298,7 +318,7 @@ const LEAD_STAGES = ['candidate', 'commented', 'invited', 'connected', 'talking'
 // The blockers `soc funnel` can name, in the order its counts are listed (the precedence table in the
 // comment above `funnel`; waiting_on_them is one value, placed where the table first yields it).
 const FUNNEL_BLOCKERS = ['dead_end', 'none', 'deferred', 'suppressed', 'waiting_on_them', 'not_researched', 'no_timezone',
-  'draft_unfinished', 'waiting_for_approval', 'approved_not_sent', 'needs_reply', 'no_text'];
+  'draft_unfinished', 'waiting_for_approval', 'waiting_for_recipient_hours', 'approved_not_sent', 'needs_reply', 'no_text'];
 
 const isoFlag = name => {
   const v = optionalValue(name, '<ISO 8601>');
@@ -2093,6 +2113,9 @@ const commands = {
   //                          and not suppressed
   //   --limit <n>            default 50, 1..500, else exit 2
   // Counts are aggregated per lead (correlated subselects), so several drafts never multiply rows.
+  // waiting_for_recipient_hours is a READ: the hand-out (`soc approved`) still judges a campaign's
+  // window in the CAMPAIGN's own zone and is unchanged, and the add-on's runner still decides the
+  // send. A person with one approved draft that is open (or has no campaign hours) stays approved_not_sent.
   // Storage readout only: nothing reads it to approve or send, it is not part of the add-on
   // contract, it is not in CONTRACT_FLAGS and contract_version is untouched.
   async leads() {
@@ -2154,7 +2177,9 @@ const commands = {
   // stage, stage_at, days_in_stage (floor of days on the DATABASE clock, as `soc leads`), blocker,
   // timezone, researched_at, drafts_draft, drafts_waiting, drafts_approved (drafts addressed to the
   // person, target_person, by status), last_sent_at (newest sent_at of their sent drafts, any time),
-  // out_without_draft, hand_sent_since_stage. Population: every lead (leads_person_uniq: one row per person).
+  // out_without_draft, hand_sent_since_stage, then two trailing keys: recipient_local_hour (int, the hour
+  // now in people.timezone on the database clock; null when the zone is null or not in pg_timezone_names)
+  // and drafts_approved_held (int, approved drafts held for the recipient). Population: every lead (leads_person_uniq: one row per person).
   // BLOCKER = the FIRST match of this table, one value per lead, evaluated in SQL (correlated
   // subselects, so several drafts or contact points never multiply a row):
   //    1. stage dead -> dead_end; stage client -> none; stage deferred -> deferred (the return date
@@ -2166,6 +2191,9 @@ const commands = {
   //         people.timezone IS NULL                                    -> no_timezone
   //         a draft addressed to the person in status draft            -> draft_unfinished
   //         else one in status waiting                                 -> waiting_for_approval
+  //         else approved drafts, EVERY one of them held for the
+  //           recipient (RECIPIENT_HELD_DRAFT_SQL: its campaign's
+  //           send hours, read in people.timezone, are shut now)       -> waiting_for_recipient_hours
   //         else one in status approved                                -> approved_not_sent
   //         the person's latest interaction is inbound (`needs-reply`:
   //           ts collate "C" desc, id desc)                            -> needs_reply
@@ -2206,6 +2234,7 @@ const commands = {
                when x.timezone is null then 'no_timezone'
                when x.drafts_draft > 0 then 'draft_unfinished'
                when x.drafts_waiting > 0 then 'waiting_for_approval'
+               when x.drafts_approved > 0 and x.drafts_approved_held = x.drafts_approved then 'waiting_for_recipient_hours'
                when x.drafts_approved > 0 then 'approved_not_sent'
                when x.latest_inbound then 'needs_reply'
                when x.sent_since_stage > 0 or x.hand_sent_since_stage > 0 then 'waiting_on_them'
@@ -2222,6 +2251,9 @@ const commands = {
                      (select count(*)::int from drafts d where d.target_person = l.person and d.status = 'draft') as drafts_draft,
                      (select count(*)::int from drafts d where d.target_person = l.person and d.status = 'waiting') as drafts_waiting,
                      (select count(*)::int from drafts d where d.target_person = l.person and d.status = 'approved') as drafts_approved,
+                     (select count(*)::int from drafts d join campaigns c on c.id = d.campaign_id
+                       where d.target_person = l.person and d.status = 'approved' and ${RECIPIENT_HELD_DRAFT_SQL}) as drafts_approved_held,
+                     ${RECIPIENT_LOCAL_HOUR_SQL} as recipient_local_hour,
                      (select count(*)::int from drafts d
                        where d.target_person = l.person and d.status = 'sent' and d.sent_at >= l.stage_at) as sent_since_stage,
                      ${HAND_SENT_SINCE_STAGE} as hand_sent_since_stage,
@@ -2249,7 +2281,8 @@ const commands = {
         `select count(*)::int as n from drafts where status in ('waiting', 'approved') and target_person is null`)).rows[0].n;
       people = (await c.query(
         `select id, person, name, network, channels, stage, stage_at, days_in_stage, blocker, timezone, researched_at,
-                drafts_draft, drafts_waiting, drafts_approved, last_sent_at, out_without_draft, hand_sent_since_stage
+                drafts_draft, drafts_waiting, drafts_approved, last_sent_at, out_without_draft, hand_sent_since_stage,
+                recipient_local_hour, drafts_approved_held
            from (${funnelRows}) f
           where ($1::text is null or stage = $1)
             and ($2::text is null or blocker = $2)
@@ -3189,7 +3222,7 @@ const commands = {
   needs-reply [--campaign <id|name>] [--network <n>] [--limit <n>]   read-only JSON array, one row per person who needs a reply, oldest waiting first: id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, last_in_ts, last_in_id, campaign_id, text (the last four are the person's latest interaction, inbound by definition; campaign_id is that message's own campaign, null if none); a person needs a reply when that latest interaction is inbound and no waiting or approved draft is addressed to them (a draft-status row does not count), the same list as the Django admin's "needs a reply" filter; --campaign keeps only people contacted in it (a sent draft of it or an out interaction naming it; an unknown campaign is exit 3); --network keeps a person filed on that network or holding a contact point on that channel, whatever its status (as people --network; the network key still prints people.network and channels lists every channel the person is reached on); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; a person you answered by hand leaves the list once the answer is filed with soc outbound; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]   read-only JSON array, one row per person WE wrote to who went quiet, longest quiet first: id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, last_out_ts, last_out_id, campaign_id, last_sent_at, days_quiet (the person's latest interaction is outbound, last_out_ts, last_out_id and campaign_id being that message's; last_sent_at is the newest sent_at of their sent drafts of any campaign and days_quiet the whole days since it on the database clock, both null when they have none, never aged from the free-text ts); a person is listed when no waiting or approved draft is addressed to them and none of their contact points is bounced or opted_out (wider than the Django admin's "waiting on them" filter, which ignores both); --quiet-days <n> (1..3650, else exit 2) keeps only people whose last_sent_at is at least n days old, so a person with no sent draft is excluded with it and listed last without it; --campaign and --network as in needs-reply (--network: a person filed on that network or holding a contact point on that channel, whatever its status; a bounced or opted_out contact point still excludes the person, though it still counts in channels; the network key still prints people.network and channels lists every channel the person is reached on; an unknown campaign is exit 3); "latest" is a text sort on ts, so an approximate ~ stamp sorts last; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
   leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]   read-only JSON array, one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), stage, stage_at, days_in_stage (whole days since stage_at on the database clock), deferred_until (YYYY-MM-DD text, null unless the lead is deferred with a return date), days_until_due (deferred_until minus the database's current date; negative = overdue; null with no date; due-back is the windowed read), open_drafts (drafts addressed to the person in draft, waiting or approved), sent_since_stage (their sent drafts with sent_at >= stage_at), hand_sent_since_stage (their out interactions with no draft and a minute-precision ts >= stage_at; ts read as UTC; an approximate ~ stamp never counts), last_sent_at (newest sent_at of their sent drafts, null if none), suppressed (a contact point is bounced or opted_out); --stage is one of candidate, commented, invited, connected, talking, client, dead, deferred (else exit 2), --stage-before is an exclusive upper bound on stage_at (missing or unparseable is exit 2), --untouched keeps only leads with no open draft, none sent since stage_at (draft or hand-sent) and not suppressed (--stage connected --untouched is "accepted and not written to"); "written to" is drafts.sent_at plus hand_sent_since_stage, and a hand-sent message is seen only if it was recorded as an out interaction with no draft (soc outbound or import); an unrecorded one is invisible to any database read; storage readout only, not part of the add-on contract; --limit defaults to 50, max 500 (exit 2 otherwise)
-  funnel [--stage <s>] [--blocker <b>] [--limit <n>]   read-only JSON object {counts, unaddressed_open_drafts, people}: every lead's step and its single blocker in one read. counts = [{stage, blocker, people}] over the whole funnel (flags ignored; stage order then blocker order; zero groups omitted); unaddressed_open_drafts = waiting or approved drafts with no target_person (counted, never a blocker; soc queue --unaddressed lists them, soc address <draft-id> --person <id> fixes one); people = one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, channels (as leads), stage, stage_at, days_in_stage (database clock), blocker, timezone, researched_at, drafts_draft, drafts_waiting, drafts_approved (drafts addressed to the person by status), last_sent_at, out_without_draft (their out interactions with no draft_id, all time: information only), hand_sent_since_stage (those with a minute-precision ts >= stage_at, read as a UTC stamp; feeds the blocker); blocker = first match of: stage dead -> dead_end, client -> none, deferred -> deferred; a bounced or opted_out contact point -> suppressed; stage invited -> waiting_on_them; for candidate/commented/connected/talking: researched_at null -> not_researched, timezone null -> no_timezone, a draft in status draft -> draft_unfinished, else waiting -> waiting_for_approval, else approved -> approved_not_sent, latest interaction inbound -> needs_reply, a sent draft with sent_at >= stage_at or a hand-sent out interaction (no draft, recorded by soc outbound or import) since stage_at -> waiting_on_them, else no_text; --stage is one of the lead stages and --blocker one of the values above (else exit 2); --limit defaults to 50, max 500 (exit 2 otherwise) and trims only people; storage readout only, not part of the add-on contract
+  funnel [--stage <s>] [--blocker <b>] [--limit <n>]   read-only JSON object {counts, unaddressed_open_drafts, people}: every lead's step and its single blocker in one read. counts = [{stage, blocker, people}] over the whole funnel (flags ignored; stage order then blocker order; zero groups omitted); unaddressed_open_drafts = waiting or approved drafts with no target_person (counted, never a blocker; soc queue --unaddressed lists them, soc address <draft-id> --person <id> fixes one); people = one row per lead, oldest stage first (stage_at, then id): id (the lead id, a string), person, name, network, channels (as leads), stage, stage_at, days_in_stage (database clock), blocker, timezone, researched_at, drafts_draft, drafts_waiting, drafts_approved (drafts addressed to the person by status), last_sent_at, out_without_draft (their out interactions with no draft_id, all time: information only), hand_sent_since_stage (those with a minute-precision ts >= stage_at, read as a UTC stamp; feeds the blocker), recipient_local_hour (the hour now in people.timezone on the database clock, null when the zone is missing or unknown), drafts_approved_held (approved drafts whose campaign has both send hours and they are shut now in people.timezone, until exclusive, send_days not applied; a draft with no campaign or no hours is never held); waiting_for_recipient_hours is a READ: the hand-out (soc approved) still judges the campaign window in the campaign's own zone and the add-on's runner still decides the send; blocker = first match of: stage dead -> dead_end, client -> none, deferred -> deferred; a bounced or opted_out contact point -> suppressed; stage invited -> waiting_on_them; for candidate/commented/connected/talking: researched_at null -> not_researched, timezone null -> no_timezone, a draft in status draft -> draft_unfinished, else waiting -> waiting_for_approval, else approved drafts that are ALL held for the recipient -> waiting_for_recipient_hours, else approved -> approved_not_sent, latest interaction inbound -> needs_reply, a sent draft with sent_at >= stage_at or a hand-sent out interaction (no draft, recorded by soc outbound or import) since stage_at -> waiting_on_them, else no_text; --stage is one of the lead stages and --blocker one of the values above (else exit 2); --limit defaults to 50, max 500 (exit 2 otherwise) and trims only people; storage readout only, not part of the add-on contract
   due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]   read-only JSON array, one row per deferred lead that has a return date, earliest first (deferred_until, then id): id (the lead id, a string), person, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), stage_at, deferred_until (YYYY-MM-DD text), days_until_due (deferred_until minus the database's current date; negative = overdue), pain, next_step, suppressed (a contact point is bounced or opted_out; still listed); --from and --until are inclusive real calendar dates (else exit 2; --from after --until is exit 2); with neither flag the window is due today or overdue (<= the database's current date), with one flag the other side is open; a deferred lead with no return date (parked without --until) is NOT listed; --limit defaults to 50, max 500 (exit 2 otherwise); storage readout only, not part of the add-on contract
   progress [--campaign <id|name>]   read-only JSON array, one row per campaign in id order (--campaign keeps one; an unknown campaign is exit 3, any other flag exit 2): id, name, status, drafts, waiting, approved, sent, skipped, sent_24h, last_sent_at, contacted, replied, needs_reply -- lifetime counts of its drafts by status, sent_24h on the database clock, and the people figures of the Django admin's Campaigns pane (contacted: a sent draft of it or an out interaction naming it; replied: contacted people with an inbound message naming it or naming none; needs_reply: contacted people whose latest interaction is inbound and who have no waiting or approved draft, as soc needs-reply --campaign lists them); a campaign with nothing prints zeros and a null last_sent_at; storage readout only, not part of the add-on contract
   post --person --url --kind post|comment|repost [--text|--text-file --published-at --reactions --comments --parent-url --addon]   store one thing a person published, by url (storage only; nothing reads it to approve or send): the same url again refreshes text, counts, published_at and parent_url only for a flag you give and prints inserted:false; never changes person or kind (exit 3 naming both for a url stored under another pair, and for an unknown person); --addon <name> (optional) attributes the row to a registered add-on, as on sent (an unregistered name is exit 3 and nothing is written, a paused add-on is still accepted, a re-run naming another add-on re-attributes, a re-run with none keeps the stored name; not part of the add-on contract); a missing flag, bad --kind, a count that is not a non-negative whole number or an unparseable --published-at is exit 2
