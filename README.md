@@ -641,6 +641,35 @@ lead) is not a touch of this stage. **Limit:** "written to" is measured only thr
 `interactions.ts` is free text (approximate `~` stamps) and cannot age anything, so a touch logged only as an
 interaction, with no sent draft, is not seen. Storage readout only; not part of the add-on contract.
 
+`soc funnel [--stage <s>] [--blocker <b>] [--limit <n>]` is read-only and answers "where does everyone stand, and what
+is holding each one" in one read, replacing the by-hand join of `people --unresearched`, `queue`, `leads` and
+`waiting-on-them`. It prints one JSON object with three keys in order: `counts` (`[{stage, blocker, people}]` over the
+whole funnel, ignoring every flag, ordered by stage then blocker as listed below, zero groups omitted),
+`unaddressed_open_drafts` (drafts in `waiting` or `approved` with no `target_person`: counted here, never a blocker)
+and `people` (one row per lead, oldest stage first by `stage_at`, then `id`, filtered by `--stage` / `--blocker` and
+trimmed by `--limit`, default 50, 1..500, else exit 2; an unknown `--stage` or `--blocker` is exit 2 before any query).
+Row keys, in order: `id` (the lead id, a string), `person`, `name`, `network`, `channels` (as in `soc leads`), `stage`,
+`stage_at`, `days_in_stage` (database clock), `blocker`, `timezone`, `researched_at`, `drafts_draft`, `drafts_waiting`,
+`drafts_approved` (drafts addressed to the person, by status), `last_sent_at` and `out_without_draft`. The `blocker` is
+ONE value per lead, the first match of this table, evaluated in SQL:
+
+| # | condition | blocker |
+|---|-----------|---------|
+| 1 | stage `dead` / `client` / `deferred` | `dead_end` / `none` / `deferred` (the return date stays with `soc due-back`) |
+| 2 | any contact point `bounced` or `opted_out` (the `soc leads` predicate) | `suppressed` |
+| 3 | stage `invited` | `waiting_on_them` |
+| 4 | stage `candidate`, `commented`, `connected` or `talking`, in this order: `people.researched_at` is null | `not_researched` |
+| | `people.timezone` is null | `no_timezone` |
+| | a draft addressed to the person in status `draft`, else `waiting`, else `approved` | `draft_unfinished`, `waiting_for_approval`, `approved_not_sent` |
+| | the person's latest interaction is inbound (as `soc needs-reply`: `ts collate "C" desc, id desc`) | `needs_reply` |
+| | a sent draft with `sent_at >= stage_at` | `waiting_on_them` |
+| | otherwise | `no_text` |
+
+`waiting_on_them` is one value, listed in `counts` where the table first yields it (row 3). `out_without_draft` is the
+number of the person's `out` interactions with no `draft_id` (a message sent by hand). It is information only and never
+feeds the blocker, which stays `drafts.sent_at`-based as in `soc leads`; the free-text `interactions.ts` is never parsed
+to age anything. Storage readout only; not part of the add-on contract, so `contract_version` is untouched.
+
 `soc due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--limit <n>]` is read-only and answers "who is due back in
 this window" with one JSON array, earliest first (`deferred_until`, then `id`): `id` (the lead id, a string), `person`,
 `name`, `network`, `channels` (as in `soc leads`), `stage_at`, `deferred_until` (plain `YYYY-MM-DD` text), `days_until_due` (`deferred_until` minus
