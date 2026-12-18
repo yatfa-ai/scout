@@ -492,7 +492,7 @@ class WhoseTurnDeclarationTest(unittest.TestCase):
         # right after it, the per-campaign narrowing follows (the two together are a campaign's reply worklist), and the
         # three descriptive filters stay beside them — the sidebar is how an
         # operator reaches them, `reached on` (contact points) right after the
-        # plain `network` one — the two research filters follow and the
+        # plain `network` one and `contact point` (own network has none) right after it — the two research filters follow and the
         # add-on attribution filter closes the list.
         self.assertEqual(
             [
@@ -501,7 +501,7 @@ class WhoseTurnDeclarationTest(unittest.TestCase):
             ],
             [
                 'WhoseTurnFilter', 'FollowUpDueFilter', 'CampaignFilter', 'network',
-                'ContactChannelFilter', 'status', 'segment', 'ResearchedFilter', 'JobHuntingFilter', 'addon',
+                'ContactChannelFilter', 'NoContactPointFilter', 'status', 'segment', 'ResearchedFilter', 'JobHuntingFilter', 'addon',
             ],
         )
         spec = self.declared['filters'][0]

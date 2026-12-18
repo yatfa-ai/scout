@@ -33,6 +33,10 @@ questions: `network` ("filed on", `people.network` alone) and `reached on`
 (`ContactChannelFilter`: filed on OR holding a contact point on that channel, as
 `soc people --network` answers). `reached on` offers the channels of the `channels`
 table, which every contact point's channel is a row of (`contact_points_channel_fkey`).
+A third, `contact point` (`NoContactPointFilter`, "own network has none"), is the twin of
+`soc people --no-contact-point`: the people with no contact point on their own network
+(`people.network`), whatever the status of any other contact point, which is where a
+shared-profile collision shows up.
 The People changelist also prints that same union per row in a read-only `reached on`
 column beside `network` (`PeopleAdmin.reached_on`), and the Leads changelist carries the
 same union (`LeadsAdmin.reached_on`) from the same function.
@@ -856,6 +860,43 @@ class ContactChannelFilter(admin.SimpleListFilter):
         )
 
 
+class NoContactPointFilter(admin.SimpleListFilter):
+    """People with no contact point on their own network: `soc people --no-contact-point`.
+
+    The People changelist's answer to `soc people --no-contact-point` (`bin/soc.mjs`),
+    which keeps `NOT EXISTS (a contact_points row where cp.person = p.id and cp.channel
+    = p.network)`. These are the people the contact-point backfill could not file for
+    because two people share a profile and the later one collided on the unique
+    address; the collision is found here, where it is fixed.
+
+    Any contact-point status counts as present, `bounced` and `opted_out` included, as
+    the console counts them; a contact point on ANOTHER channel does not. The test is an
+    EXISTS, so there are no duplicates and no DISTINCT.
+
+    One choice, `missing`. Any other value — a stale bookmark, `?own_contact_point=`
+    — narrows nothing and the changelist still renders. The parameter is claimed
+    whatever its value, which keeps it out of Django's `DisallowedModelAdminLookup` (a
+    redirect, not a page), the rule `WhoseTurnFilter` and `ContactChannelFilter` follow.
+    """
+
+    title = 'contact point'
+    parameter_name = 'own_contact_point'
+
+    def lookups(self, request, model_admin):
+        return (('missing', 'own network has none'),)
+
+    def queryset(self, request, queryset):
+        if self.value() != 'missing':
+            return queryset
+        return queryset.filter(
+            ~Exists(
+                ContactPoints.objects.filter(
+                    person=OuterRef('pk'), channel=OuterRef('network')
+                )
+            )
+        )
+
+
 class DueBackFilter(admin.SimpleListFilter):
     """Deferred leads by when they are due back: the Leads pane's answer to `soc due-back`.
 
@@ -1055,6 +1096,7 @@ class PeopleAdmin(EmptyTextIsNullAdmin, FrozenPrimaryKeyAdmin):
         CampaignFilter,
         'network',
         ContactChannelFilter,
+        NoContactPointFilter,
         'status',
         'segment',
         ResearchedFilter,
