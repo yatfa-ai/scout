@@ -621,15 +621,14 @@ draft, and the person drops off it the moment that draft is `waiting`.
 
 `soc leads [--stage <s>] [--stage-before <ISO 8601>] [--untouched] [--limit <n>]` is the read for the lead funnel
 joined to our drafts: a JSON array, one row per lead (`id`, `person`, `name`, `network`, `channels` (`network` plus the person's contact point channels, sorted, distinct), `stage`, `stage_at`,
-`days_in_stage`, `deferred_until`, `days_until_due`, `open_drafts`, `sent_since_stage`, `last_sent_at`, `suppressed`),
+`days_in_stage`, `deferred_until`, `days_until_due`, `open_drafts`, `sent_since_stage`, `hand_sent_since_stage`, `last_sent_at`, `suppressed`),
 oldest stage first. `deferred_until` (`YYYY-MM-DD` text) and `days_until_due` (that date minus the database's current
 date; negative = overdue) are `null` unless the lead is deferred with a return date; `soc due-back` is the windowed
 read, these two only show the date beside the stage.
-`--untouched` keeps the leads with no open draft, no sent draft since `stage_at` and no `bounced` or `opted_out`
+`--untouched` keeps the leads with no open draft, no sent draft or hand-sent interaction since `stage_at` and no `bounced` or `opted_out`
 contact point; `--stage connected --untouched` is "accepted and not written to". An add-on that opens
 conversations reads this list and files each opener as a draft; the lead drops off it the moment that draft
-exists. "Written to" is measured only by `drafts.sent_at`: a touch logged only as a free-text interaction is not
-seen. Like `needs-reply` it is a storage readout and is not part of the contract: `contract_version` is
+exists. "Written to" is `drafts.sent_at` plus `hand_sent_since_stage` (`out` interactions with no draft, minute-precision `ts` at or after `stage_at`). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary. Like `needs-reply` it is a storage readout and is not part of the contract: `contract_version` is
 untouched.
 
 `soc funnel [--stage <s>] [--blocker <b>] [--limit <n>]` is read-only and answers "where does everyone stand, and what
@@ -641,7 +640,7 @@ and `people` (one row per lead, oldest stage first by `stage_at`, then `id`, fil
 trimmed by `--limit`, default 50, 1..500, else exit 2; an unknown `--stage` or `--blocker` is exit 2 before any query).
 Row keys, in order: `id` (the lead id, a string), `person`, `name`, `network`, `channels` (as in `soc leads`), `stage`,
 `stage_at`, `days_in_stage` (database clock), `blocker`, `timezone`, `researched_at`, `drafts_draft`, `drafts_waiting`,
-`drafts_approved` (drafts addressed to the person, by status), `last_sent_at` and `out_without_draft`. The `blocker` is
+`drafts_approved` (drafts addressed to the person, by status), `last_sent_at`, `out_without_draft` and `hand_sent_since_stage`. The `blocker` is
 ONE value per lead, the first match of this table, evaluated in SQL:
 
 | # | condition | blocker |
@@ -653,13 +652,14 @@ ONE value per lead, the first match of this table, evaluated in SQL:
 | | `people.timezone` is null | `no_timezone` |
 | | a draft addressed to the person in status `draft`, else `waiting`, else `approved` | `draft_unfinished`, `waiting_for_approval`, `approved_not_sent` |
 | | the person's latest interaction is inbound (as `soc needs-reply`: `ts collate "C" desc, id desc`) | `needs_reply` |
-| | a sent draft with `sent_at >= stage_at` | `waiting_on_them` |
+| | a sent draft with `sent_at >= stage_at`, or a hand-sent `out` interaction (no draft) since `stage_at` | `waiting_on_them` |
 | | otherwise | `no_text` |
 
 `waiting_on_them` is one value, listed in `counts` where the table first yields it (row 3). `out_without_draft` is the
-number of the person's `out` interactions with no `draft_id` (a message sent by hand). It is information only and never
-feeds the blocker, which stays `drafts.sent_at`-based as in `soc leads`; the free-text `interactions.ts` is never parsed
-to age anything. Storage readout only; not part of the add-on contract, so `contract_version` is untouched.
+all-time number of the person's `out` interactions with no `draft_id` (a message sent by hand): information only.
+`hand_sent_since_stage` is the number of those whose `ts` is a real minute-precision stamp at or after `stage_at`; it
+feeds the blocker, so a hand-sent message counts as written-to (`needs_reply` and `suppressed` still win). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary.
+Storage readout only; not part of the add-on contract, so `contract_version` is untouched.
 
 ## Exit codes and streams
 

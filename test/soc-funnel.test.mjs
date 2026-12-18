@@ -4,7 +4,8 @@
 //   - one lead per blocker value, including the precedence collisions (unresearched beats a waiting
 //     draft, a null timezone beats an approved draft, an inbound latest message, a send before stage_at)
 //   - counts equal the unfiltered row set and ignore every flag; zero groups are omitted
-//   - unaddressed_open_drafts, out_without_draft (with and without draft_id, never a blocker)
+//   - unaddressed_open_drafts, out_without_draft (all time, information only) and hand_sent_since_stage
+//     (a draft-less out interaction with a real stamp >= stage_at feeds waiting_on_them)
 //   - --stage / --blocker / --limit and their exit-2 refusals
 //   - the command writes nothing
 //
@@ -116,7 +117,7 @@ async function reset() {
 }
 
 const KEYS = ['id', 'person', 'name', 'network', 'channels', 'stage', 'stage_at', 'days_in_stage', 'blocker',
-  'timezone', 'researched_at', 'drafts_draft', 'drafts_waiting', 'drafts_approved', 'last_sent_at', 'out_without_draft'];
+  'timezone', 'researched_at', 'drafts_draft', 'drafts_waiting', 'drafts_approved', 'last_sent_at', 'out_without_draft', 'hand_sent_since_stage'];
 
 const OLD = '2026-10-01T10:00:00Z';
 const STAGE_AT = '2026-11-01T10:00:00Z';
@@ -284,23 +285,81 @@ test('funnel: unaddressed_open_drafts counts waiting/approved drafts with no tar
   assert.deepEqual(r.counts, [{ stage: 'connected', blocker: 'waiting_for_approval', people: 1 }]);
 });
 
-test('funnel: out_without_draft counts out interactions with no draft_id, and never feeds the blocker', { timeout: 60_000 }, async t => {
+test('funnel: out_without_draft counts all-time out interactions with no draft_id; a draft-linked one is not counted', { timeout: 60_000 }, async t => {
   if (!dbUrl) return t.skip(dbNeeded);
   await reset();
   await lead('hand', 'connected');
   await lead('drafted', 'connected');
-  await interaction('hand', 'out', '2026-11-02 10:00');
+  await interaction('hand', 'out', '2026-10-02 10:00');   // before stage_at: still counted all-time
   await interaction('hand', 'out', '2026-11-03 10:00');
   await interaction('hand', 'in', '2026-11-01 10:00');
   const [d] = await draft('drafted', 'sent', '2026-10-20T10:00:00Z');
   await interaction('drafted', 'out', '2026-11-02 10:00', d.id);
-  const r = await read();
-  const by = Object.fromEntries(r.people.map(p => [p.person, p]));
+  const by = Object.fromEntries((await read()).people.map(p => [p.person, p]));
   assert.equal(by.hand.out_without_draft, 2);
+  assert.equal(by.hand.hand_sent_since_stage, 1, 'only the stamp at or after stage_at counts since the stage');
   assert.equal(by.drafted.out_without_draft, 0);
-  // hand-sent messages are information only: the blocker stays drafts.sent_at-based.
-  assert.equal(by.hand.blocker, 'no_text');
-  assert.equal(by.drafted.blocker, 'no_text');
+  assert.equal(by.drafted.hand_sent_since_stage, 0);
+  assert.equal(by.drafted.blocker, 'no_text', 'an out interaction that carries a draft_id is the draft path, not a hand-sent one');
+});
+
+test('funnel: a hand-sent out interaction (no draft) at or after stage_at makes a connected lead waiting_on_them', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('after', 'connected');
+  await lead('equal', 'connected');
+  await interaction('after', 'out', '2026-11-02 09:30');
+  await interaction('equal', 'out', '2026-11-01 10:00');   // minute equal to stage_at: inclusive
+  const r = await read();
+  assert.deepEqual(blockers(r.people), { after: 'waiting_on_them', equal: 'waiting_on_them' });
+  assert.deepEqual(r.counts, [{ stage: 'connected', blocker: 'waiting_on_them', people: 2 }]);
+});
+
+test('funnel: a hand-sent out interaction before stage_at stays no_text', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('before', 'connected');
+  await interaction('before', 'out', '2026-11-01 09:59');
+  const [row] = (await read()).people;
+  assert.equal(row.blocker, 'no_text');
+  assert.equal(row.hand_sent_since_stage, 0);
+  assert.equal(row.out_without_draft, 1);
+});
+
+test('funnel: an approximate ~ stamp is never counted as a hand-sent message', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('approx', 'connected');
+  await interaction('approx', 'out', '~2026-11-03');
+  await interaction('approx', 'out', '~2026-11');
+  const [row] = (await read()).people;
+  assert.equal(row.blocker, 'no_text');
+  assert.equal(row.hand_sent_since_stage, 0);
+  assert.equal(row.out_without_draft, 2);
+});
+
+test('funnel: a T-separated ISO stamp counts as a hand-sent message', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('iso', 'connected');
+  await interaction('iso', 'out', '2026-11-03T10:00:00Z');
+  const [row] = (await read()).people;
+  assert.equal(row.blocker, 'waiting_on_them');
+  assert.equal(row.hand_sent_since_stage, 1);
+});
+
+test('funnel: a hand-sent message does not beat a latest-inbound interaction (needs_reply) or suppression', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('reply', 'connected');
+  await interaction('reply', 'out', '2026-11-02 10:00');
+  await interaction('reply', 'in', '2026-11-03 10:00');
+  await lead('supp', 'connected');
+  await contact('supp', 'opted_out');
+  await interaction('supp', 'out', '2026-11-02 10:00');
+  const r = await read();
+  assert.deepEqual(blockers(r.people), { reply: 'needs_reply', supp: 'suppressed' });
+  assert.equal(r.people.find(p => p.person === 'reply').hand_sent_since_stage, 1);
 });
 
 test('funnel: the latest interaction is compared as text with collate "C" (an approximate ~ stamp sorts last)', { timeout: 60_000 }, async t => {

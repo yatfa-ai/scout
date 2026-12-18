@@ -117,7 +117,7 @@ async function reset() {
 }
 
 const KEYS = ['id', 'person', 'name', 'network', 'channels', 'stage', 'stage_at', 'days_in_stage',
-  'deferred_until', 'days_until_due', 'open_drafts', 'sent_since_stage', 'last_sent_at', 'suppressed'];
+  'deferred_until', 'days_until_due', 'open_drafts', 'sent_since_stage', 'hand_sent_since_stage', 'last_sent_at', 'suppressed'];
 
 // A lead whose stage_at is set explicitly (the trigger only rewrites it on UPDATE).
 async function lead(personId, stage, stageAt) {
@@ -283,6 +283,31 @@ test('leads --untouched: a draft sent after stage_at is a touch, one sent before
     'last_sent_at looks at any time, not just since the stage');
   assert.equal(all['sent-equal'].sent_since_stage, 1);
   assert.equal(all['sent-after'].sent_since_stage, 1);
+});
+
+const handSent = (personId, ts, draftId = null) => sql(
+  `insert into interactions (id, ts, network, direction, kind, person, text, draft_id)
+   values ($1, $2, 'linkedin', 'out', 'dm', $3, 'hello', $4)`,
+  [`hs-${process.pid}-${personId}-${ts}`, ts, personId, draftId]);
+
+test('leads --untouched: a hand-sent out interaction (no draft) since stage_at is a touch; one before it, or an approximate ~ stamp, is not', { timeout: 60_000 }, async t => {
+  if (!dbUrl) return t.skip(dbNeeded);
+  await reset();
+  await lead('hand-after', 'connected', '2026-11-10T10:00:00Z');
+  await handSent('hand-after', '2026-11-11 08:00');
+  await lead('hand-equal', 'connected', '2026-11-10T10:00:00Z');
+  await handSent('hand-equal', '2026-11-10T10:00:59Z');   // same minute as stage_at: inclusive
+  await lead('hand-before', 'connected', '2026-11-10T10:00:00Z');
+  await handSent('hand-before', '2026-11-09 23:59');
+  await lead('hand-approx', 'connected', '2026-11-10T10:00:00Z');
+  await handSent('hand-approx', '~2026-11-12');
+  assert.deepEqual(people(await list('--untouched')).sort(), ['hand-approx', 'hand-before']);
+  const all = Object.fromEntries((await list()).map(r => [r.person, r]));
+  assert.equal(all['hand-after'].hand_sent_since_stage, 1);
+  assert.equal(all['hand-equal'].hand_sent_since_stage, 1);
+  assert.equal(all['hand-before'].hand_sent_since_stage, 0);
+  assert.equal(all['hand-approx'].hand_sent_since_stage, 0);
+  assert.equal(all['hand-after'].sent_since_stage, 0, 'a hand-sent message never touches the draft-based key');
 });
 
 test('leads: a bounced or opted_out contact point is listed as suppressed and dropped by --untouched; an active one is not', { timeout: 60_000 }, async t => {
