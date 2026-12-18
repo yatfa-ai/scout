@@ -28,6 +28,10 @@
 //   * an unknown mode narrowing to nothing                        -> 'an empty or unknown mode returns …'
 //   * a stale select value not falling back to all people         -> 'a stale same-name value reads as all people'
 //   * 'any' or 'other_network' drifting from soc same-person      -> 'parity with soc same-person …'
+//   * noOwnContactPoint with the flag inverted                    -> 'noOwnContactPoint keeps only …'
+//   * `=== false` loosened to falsy                               -> 'noOwnContactPoint never keeps a row without the key'
+//   * an unknown contact-point mode narrowing to nothing          -> 'an empty or unknown contact-point mode …'
+//   * the contact-point select dropped from the markup            -> 'the pane shows a contact point select …'
 //
 // ⚠️ The fixture seeds none of the page's own words (turn, sent, reply, waiting, messages) into a
 // name or headline (the scout-124 rule).
@@ -59,11 +63,14 @@ function lift(S, src = indexHtml) {
     grab(/^let peopleSame = [^\n]*$/m, 'let peopleSame'),
     grab(/^function byChannel\([^\n]*$/m, 'function byChannel(rows, name)'),
     grab(/^function sameName\(rows, all, mode\) \{[\s\S]*?^\}$/m, 'function sameName(rows, all, mode)'),
+    grab(/^let peopleOwnCp = [^\n]*$/m, 'let peopleOwnCp'),
+    grab(/^function noOwnContactPoint\([^\n]*$/m, 'function noOwnContactPoint(rows, mode)'),
+    grab(/^const OWN_CP_OPTIONS = [^\n]*$/m, 'const OWN_CP_OPTIONS'),
     grab(/^const SAME_NAME_OPTIONS = [^\n]*$/m, 'const SAME_NAME_OPTIONS'),
     grab(/^function turnOf\(p\) \{[\s\S]*?^\}$/m, 'function turnOf(p)'),
     grab(/^function people\(\) \{[\s\S]*?^\}$/m, 'function people()'),
   ];
-  return new Function('S', `${parts.join('\n')}\nreturn { people, turnOf, byChannel, sameName };`)(S);
+  return new Function('S', `${parts.join('\n')}\nreturn { people, turnOf, byChannel, sameName, noOwnContactPoint };`)(S);
 }
 
 const render = (rows, src) => lift({ people: rows }, src).people();
@@ -254,7 +261,7 @@ const shown = html => [...html.matchAll(/id="person(\d+)"/g)].map(m => Number(m[
 
 test('the pane shows a same-name select with all people / on another network / on any network and an N of M count', () => {
   const html = lift({ channels: served, people: named }).people();
-  const sel = html.slice(html.indexOf('peopleSame='));
+  const sel = html.slice(html.indexOf('peopleSame='), html.indexOf('peopleOwnCp='));
   const opts = [...sel.matchAll(/<option value="([^"]*)"[^>]*>([\s\S]*?)<\/option>/g)].map(m => [m[1], m[2]]);
   assert.deepEqual(opts, [['', 'all people'], ['other_network', 'on another network'], ['any', 'on any network']]);
   assert.match(html, /<select onchange="peopleSame=this\.value;render\(\)">/);
@@ -299,4 +306,66 @@ test('parity with soc same-person: any = its --include-same-network group ids, o
   // A mixed group (two on one network, one on another): every member stays in the default group.
   const mixed = [mk(31, 'Lu Marsh', 'x'), mk(32, 'Lu Marsh', 'x'), mk(33, 'lu marsh', 'email')];
   assert.deepEqual(sameNames('other_network', mixed, mixed), [31, 32, 33]);
+});
+
+// --- «contact point» select: the twin of Django NoContactPointFilter and `soc people --no-contact-point` ----
+// ids 41..44: 41 has no contact point on its own network (served false), 42 has one (true), 43 is true
+// on another channel only (the leg serves false/true, never reads other channels), 44 lacks the key.
+const cp = (id, has, network = 'linkedin', channels = [network]) =>
+  ({ ...mk(id, `Cp Person ${id}`, network, channels), ...(has === undefined ? {} : { has_own_contact_point: has }) });
+const cp41 = cp(41, false), cp42 = cp(42, true), cp43 = cp(43, false, 'x', ['x', 'email']), cp44 = cp(44, undefined);
+const cpRows = [cp41, cp42, cp43, cp44];
+const noCp = (mode, subset = cpRows) => ids(lift({ people: [] }).noOwnContactPoint(subset, mode));
+
+test('noOwnContactPoint keeps only the people whose served has_own_contact_point is false, in served order', () => {
+  assert.deepEqual(noCp('missing'), [41, 43]);
+});
+
+test('noOwnContactPoint never keeps a row without the key, a null or any other falsy value', () => {
+  assert.ok(!noCp('missing').includes(44), 'a row lacking the key is not a collision');
+  assert.deepEqual(noCp('missing', [cp(45, null), cp(46, 0), cp(47, '')]), []);
+});
+
+test('an empty or unknown contact-point mode returns the rows unchanged, never narrowing to nothing', () => {
+  assert.deepEqual(noCp(''), ids(cpRows));
+  assert.deepEqual(noCp('nonsense'), ids(cpRows));
+  assert.deepEqual(noCp(undefined), ids(cpRows));
+});
+
+const cpCtx = (mode, extra = {}) => {
+  let src = indexHtml.replace("peopleOwnCp = '';", `peopleOwnCp = '${mode}';`);
+  if (extra.same) src = src.replace("peopleSame = '';", `peopleSame = '${extra.same}';`);
+  if (extra.channel) src = src.replace("peopleChannel = '';", `peopleChannel = '${extra.channel}';`);
+  return lift({ channels: served, people: extra.people || cpRows }, src).people();
+};
+
+test('the pane shows a contact point select with all people / own network has none and an N of M count', () => {
+  const html = lift({ channels: served, people: cpRows }).people();
+  const sel = html.slice(html.indexOf('peopleOwnCp='));
+  const opts = [...sel.matchAll(/<option value="([^"]*)"[^>]*>([\s\S]*?)<\/option>/g)].map(m => [m[1], m[2]]);
+  assert.deepEqual(opts, [['', 'all people'], ['missing', 'own network has none']]);
+  assert.match(html, /<select onchange="peopleOwnCp=this\.value;render\(\)">/);
+  assert.match(html, /<span class="meta">4 of 4<\/span>/);
+  assert.match(html, /own network has none[\s\S]*people\.network[\s\S]*soc contacts --channel[\s\S]*soc merge-person/);
+});
+
+test('a chosen contact-point mode narrows the table and the count and marks its option selected', () => {
+  const html = cpCtx('missing');
+  assert.deepEqual(shown(html), [41, 43]);
+  assert.match(html, /<span class="meta">2 of 4<\/span>/);
+  assert.match(html, /<option value="missing" selected>/);
+});
+
+test('the contact-point select ANDs with the channel and same-name selects', () => {
+  assert.deepEqual(shown(cpCtx('missing', { channel: 'x' })), [43]);
+  assert.deepEqual(shown(cpCtx('missing', { channel: 'email' })), [43], 'channels serves email for 43');
+  const dup = [cp(51, false), cp(52, false, 'x'), cp(53, true, 'x'), { ...cp(54, false), name: 'cp person 51' }];
+  assert.deepEqual(shown(cpCtx('missing', { people: dup, same: 'other_network' })), [], 'a same-network namesake is not another-network');
+  assert.deepEqual(shown(cpCtx('missing', { people: dup, same: 'any' })), [51, 54]);
+});
+
+test('a stale contact-point value reads as all people', () => {
+  const html = cpCtx('nonsense');
+  assert.deepEqual(shown(html), ids(cpRows));
+  assert.match(html, /<option value="" selected>all people/);
 });
