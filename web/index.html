@@ -51,6 +51,7 @@
 <script>
 const TABS = [['waiting','waiting'],['sent','sent'],['leads','leads'],['questions','questions'],['inbound','inbound'],['people','people'],['templates','templates'],['campaigns','campaigns']];
 let S = null, tab = 'waiting', onlyUs = false, onlyMine = false;
+let peopleChannel = ''; // People pane «reached on» select; '' = all channels
 const esc = s => (s ?? '').toString().replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const when = s => s ? new Date(s).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
 // `CampaignsAdmin.send_window()` wording (days via `_send_days_text`): `Europe/Berlin 09-17 mon-fri`;
@@ -299,9 +300,20 @@ function turnOf(p) {
   if (p.last_direction === 'in') return p.has_open_draft ? 'reply being written' : 'needs a reply';
   return 'waiting on them';
 }
+// «Reached on» — the twin of the Django People `reached on` filter and `soc people --network`: a
+// person is kept when `channels` (people.network plus every contact point's channel, any status)
+// names the channel. An empty value keeps every row; an unknown name narrows to nothing.
+function byChannel(rows, name) { return name ? rows.filter(p => (p.channels || []).includes(name)) : rows; }
 function people() {
-  return `<table><tr><th>Name</th><th>Network</th><th>Reached on</th><th>Who</th><th>Status</th><th>Turn</th><th>Last sent</th><th>Messages</th></tr>` +
-    S.people.map(p => `<tr id="person${p.id}"><td>${p.profile?`<a href="${esc(p.profile)}" target="_blank" rel="noopener">${esc(p.name)}</a>`:esc(p.name)}</td>
+  const chans = S.channels || [];
+  const pick = chans.some(c => c.name === peopleChannel) ? peopleChannel : '';
+  const rows = byChannel(S.people, pick);
+  const filter = `<div class="filter"><label>reached on <select onchange="peopleChannel=this.value;render()">
+    <option value="" ${pick?'':'selected'}>all channels</option>` +
+    chans.map(c => `<option value="${esc(c.name)}" ${c.name===pick?'selected':''}>${esc(netLabel(c.name))}</option>`).join('') +
+    `</select></label> <span class="meta">${rows.length} of ${S.people.length}</span></div>`;
+  return filter + `<table><tr><th>Name</th><th>Network</th><th>Reached on</th><th>Who</th><th>Status</th><th>Turn</th><th>Last sent</th><th>Messages</th></tr>` +
+    rows.map(p => `<tr id="person${p.id}"><td>${p.profile?`<a href="${esc(p.profile)}" target="_blank" rel="noopener">${esc(p.name)}</a>`:esc(p.name)}</td>
       <td>${esc(p.network)}</td><td>${(p.channels || []).length ? esc(p.channels.map(netLabel).join(', ')) : '-'}</td><td>${esc(p.headline)}</td><td>${esc(p.status)}</td><td>${esc(turnOf(p))}</td><td>${p.last_sent_at ? esc(when(p.last_sent_at)) : '-'}</td><td>${p.n}</td></tr>`).join('') + '</table>';
 }
 
