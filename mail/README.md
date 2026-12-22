@@ -618,10 +618,14 @@ soc unrecorded dismiss <id>                   # never ask again
   candidate; no contact point at all is not stored and counted as `no_contact_point`. A stored item (flagged, dismissed or
   filed) is never re-flagged by a replay. The table is `unrecorded_sends` (in `soc export` and the importer).
 - **`confirm`** needs `--person` or the stored candidate (exit 3, nothing written, otherwise or when the id is not
-  `flagged`); it does not carry `in_reply_to`. Today the flow is manual: run `soc unrecorded --file` after `sent-sync`.
+  `flagged`); it does not carry `in_reply_to`. The add-on runs the flagging step unattended (below); `confirm` and
+  `dismiss` stay the owner's.
 
 `examples/mail-sync-addon.mjs` runs this as an optional second pass after the inbound one (`MAIL_SENT_CURSOR` +
-`MAIL_HAND_OUT`), so one cron line keeps the base equal to the mailbox and the Sent folder.
+`MAIL_HAND_OUT`), so one cron line keeps the base equal to the mailbox and the Sent folder. Adding `MAIL_UNRECORDED_OUT`
+(a file of its own, only with that pair) gives the same `sent-sync` call `--unrecorded-out`, then runs
+`soc unrecorded --file` (flag only) and prints the batch counters and how many flagged messages await the owner, with the
+`soc unrecorded` / `confirm` / `dismiss` hint; the add-on never confirms or dismisses.
 
 ## Tests
 
