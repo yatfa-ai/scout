@@ -126,6 +126,8 @@ PYTHONPATH=mail python3 -m scout_mail send batch.json --send --limit 3 --min-gap
     --suppress-file suppressed.txt
 ```
 
+The batch comes from `node bin/soc.mjs mail-batch --from <address> --subject <subject>` (read-only: one item per approved `email` draft the hand-out serves, each with a `ledger` and the person's one active email address; a draft it cannot complete is refused on stderr and left out, exit 3), so `node bin/soc.mjs mail-batch --from a@b.c --subject s | PYTHONPATH=mail python3 -m scout_mail send -` is a dry run of it.
+
 To suppress what the ledger knows, regenerate the file from it before each pass:
 
 ```sh
