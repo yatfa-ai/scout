@@ -715,7 +715,7 @@ class SendCliTest(unittest.TestCase):
         }
         with FakeImapServer(messages={1: reply}) as imap:
             env['SCOUT_IMAP_PORT'] = str(imap.port)
-            code, out, err = self.run_cli(['sync', '--sent', out_path], environ=env)
+            code, out, err = self.run_cli(['sync', '--sent', out_path, '--after-uid', '0'], environ=env)
         self.assertEqual((code, err), (0, ''))
         (message,) = json.loads(out)['messages']
         self.assertEqual((message['kind'], message['thread'], message['how']), ('reply', 'lead-9', 'in_reply_to'))
@@ -1212,7 +1212,7 @@ class SentAtTest(unittest.TestCase):
             open(sync_env['SCOUT_ENV_FILE'], 'w').close()
             with FakeImapServer(messages={}) as imap, mock.patch.dict(os.environ, dict(sync_env, SCOUT_IMAP_PORT=str(imap.port)), clear=True):
                 out, err = io.StringIO(), io.StringIO()
-                code = main(['sync', '--sent', out_path], stdin=io.StringIO(''), stdout=out, stderr=err)
+                code = main(['sync', '--sent', out_path, '--after-uid', '0'], stdin=io.StringIO(''), stdout=out, stderr=err)
             self.assertEqual((code, err.getvalue()), (0, ''))
 
 

@@ -5,7 +5,8 @@ when a token is configured), STARTTLS (refused), LOGIN, AUTHENTICATE XOAUTH2 (th
 continuation form imaplib uses: a bare `+ `, the client's base64 SASL string, and on a mismatch the
 provider flow -- a base64 error continuation, one client line, then `NO [AUTHENTICATIONFAILED]`,
 echoing the client's answer back in the refusal when `echo_token` is set), SELECT/EXAMINE with
-UIDVALIDITY, UID SEARCH, UID FETCH with BODY.PEEK[] / BODY[] answered as
+UIDVALIDITY, UID SEARCH (`UID n:*` and `SINCE d-Mon-yyyy` against the per-message internal
+dates in `server.dates`), UID FETCH with BODY.PEEK[] / BODY[] answered as
 literals, APPEND (the `{n}` literal is read after a `+` continuation; the bytes and flags are
 stored per mailbox in `server.appended`, and a mailbox not in `server.folders` is answered `NO
 [TRYCREATE]`), NOOP and LOGOUT. Anything else, including STORE, EXPUNGE and DELETE, is answered
@@ -14,9 +15,12 @@ stored per mailbox in `server.appended`, and a mailbox not in `server.folders` i
 """
 
 import base64
+import datetime
 import re
 import socketserver
 import threading
+
+MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 
 
 class _Handler(socketserver.StreamRequestHandler):
@@ -107,6 +111,12 @@ class _Handler(socketserver.StreamRequestHandler):
                 if not selected:
                     self.send('%s BAD select first\r\n' % tag)
                     continue
+                since = re.fullmatch(r'SINCE (\d{1,2})-(%s)-(\d{4})' % '|'.join(MONTHS), args)
+                if since:
+                    day = datetime.date(int(since.group(3)), MONTHS.index(since.group(2)) + 1, int(since.group(1)))
+                    hits = [u for u in sorted(server.messages) if server.dates.get(u, datetime.date.min) >= day]
+                    self.send('* SEARCH%s\r\n%s OK done\r\n' % (''.join(' %d' % u for u in hits), tag))
+                    continue
                 match = re.fullmatch(r'UID (\d+):\*', args)
                 if not match:
                     self.send('%s BAD unsupported search\r\n' % tag)
@@ -176,9 +186,12 @@ class FakeImapServer(socketserver.ThreadingTCPServer):
 
     def __init__(self, messages=None, credentials=('scout', 'secret'), uidvalidity=7,
                  mailbox='INBOX', echo_password=False, folders=('Sent',), token=None,
-                 echo_token=False):
+                 echo_token=False, dates=None):
         super().__init__(('127.0.0.1', 0), _Handler)
         self.messages = dict(messages or {})  # uid -> raw bytes
+        # uid -> the message's internal date, a datetime.date; SEARCH SINCE compares against it by whole
+        # days, and a message with no date here never matches.
+        self.dates = dict(dates or {})
         self.credentials = credentials
         self.token = token  # the XOAUTH2 credential; None means AUTHENTICATE is not offered
         self.uidvalidity = uidvalidity

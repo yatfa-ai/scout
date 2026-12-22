@@ -151,12 +151,17 @@ def run_sync_pass(
     *,
     fetch_fn=fetch_new,
     already_suppressed=(),
+    since=None,
 ):
     """Fetch messages above `after_uid`, classify and thread-match each, and return the report.
 
     Raises `UidValidityMismatch` (before anything is fetched) when `uidvalidity` is given and the
     server reports another, `FetchError` (password or token scrubbed) when the fetch fails, and
     `ValueError` for a bad `after_uid`, `limit` or `uidvalidity`.
+
+    `since` (a `datetime.date`, only with `after_uid` 0) lets `fetch_new` resolve the start (see there);
+    the report's `after_uid` is then never below the UID it resolved, so a `since` that matches nothing
+    still moves the cursor to the mailbox's highest UID.
     """
     if uidvalidity is not None and (
         isinstance(uidvalidity, bool) or not isinstance(uidvalidity, int) or uidvalidity < 0
@@ -164,6 +169,10 @@ def run_sync_pass(
         raise ValueError('uidvalidity must be a non-negative integer')
     sent = list(sent)
     kwargs = {} if uidvalidity is None else {'expect_uidvalidity': uidvalidity}
+    if since is not None:
+        if after_uid:
+            raise ValueError('since cannot be combined with an after_uid above 0')
+        kwargs['since'] = since
     try:
         result = fetch_fn(config, after_uid, limit, **kwargs)
     except UidValidityChanged as error:
@@ -178,7 +187,8 @@ def run_sync_pass(
         inbound = classify(raw)
         inbounds.append(inbound)
         messages.append(_entry(uid, inbound, match_thread(inbound, sent), raw))
-    new_cursor = max([after_uid] + [uid for uid, _ in result.messages])
+    start = after_uid if result.start_after_uid is None else result.start_after_uid
+    new_cursor = max([start] + [uid for uid, _ in result.messages])
     newly = suppressed_from(inbounds) - suppressed_from((), already_suppressed)
     return {
         'uidvalidity': result.uidvalidity,

@@ -342,8 +342,9 @@ below covers the sync pass, which never appends. A token without the read scope 
 Sent-copy contract: the item stays `sent`, its result carries the scrubbed `"sent_copy"`
 failure, and the exit is 4 when no item failed (1 wins when one did).
 
-`scout_mail.fetch_new(config, after_uid=0, limit=100)` logs in, opens the mailbox read-only and
-returns a `FetchResult(uidvalidity, messages)`: `messages` is a list of `(uid, raw_bytes)` for
+`scout_mail.fetch_new(config, after_uid=0, limit=100, since=None)` logs in, opens the mailbox read-only and
+returns a `FetchResult(uidvalidity, messages, start_after_uid)`: `start_after_uid` is the UID the fetch started
+above (`after_uid`, or the one `since=<datetime.date>` resolved; see "Sync pass"); `messages` is a list of `(uid, raw_bytes)` for
 the messages with a UID above `after_uid`, oldest first, at most `limit` of them. The raw bytes are
 what `classify` takes. The module neither stores nor interprets the cursor: the caller keeps the pair
 (`uidvalidity`, highest UID processed) and passes the UID back as `after_uid`. If `uidvalidity`
@@ -408,14 +409,28 @@ append failed, the message *was* sent: do not send it again, retry or report the
 ## Sync pass
 
 ```sh
-PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json --cursor-file cursor.json   # unattended: cursor kept in cursor.json
-PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json                     # first pass, from UID 0
+PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json --cursor-file cursor.json --since 2026-01-31   # first run: start at a date
+PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json --cursor-file cursor.json                      # every later run: the file is the start
+PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json --after-uid 0                                  # a deliberate full read of the mailbox
 PYTHONPATH=mail python3 -m scout_mail sync --sent sent.json --after-uid 41 --uidvalidity 7 \
     --limit 50 --suppress-file suppressed.txt --suppress-out suppressed.txt
 ```
 
+A `sync` must be told where to start: `--after-uid N`, `--since YYYY-MM-DD`, or an existing
+`--cursor-file`. With none of them it exits 2 before any connection (no IMAP settings are needed to be
+refused), and the refusal text names both options. There is no default of "from UID 0": reading a whole
+mailbox is `--after-uid 0`, said on purpose.
+
+`--since YYYY-MM-DD` (a strictly parsed UTC date; not combinable with `--after-uid`) is resolved once, on the
+first run, on the same read-only `EXAMINE` connection the pass already uses: `UID SEARCH SINCE d-Mon-yyyy`, and
+the start is the lowest matching UID minus one (so a message with an older date at a higher UID is read too).
+IMAP `SINCE` is **date-granular** and compares the server's `INTERNALDATE` (the day it arrived, in the
+server's time zone), not the `Date` header, so the first run can include messages from up to a day before
+the date you meant. When nothing matches, the start is the mailbox's current **highest** UID (never 0), so the
+cursor written afterwards makes the next run read only what arrives later; an empty mailbox starts at 0.
+
 `scout_mail.run_sync_pass(config, sent, after_uid=0, uidvalidity=None, limit=100, *,
-fetch_fn=fetch_new, already_suppressed=())` runs `fetch_new`, then `classify` and `match_thread` on
+fetch_fn=fetch_new, already_suppressed=(), since=None)` runs `fetch_new`, then `classify` and `match_thread` on
 each message, and returns a plain report dict:
 
     {"uidvalidity": 7, "after_uid": 44,
@@ -423,7 +438,7 @@ each message, and returns a plain report dict:
                    "thread", "how", "candidates", "bounced", "permanent"}],
      "suppress": ["bob@y.example"]}
 
-- `after_uid` is the highest UID actually returned, or the one you passed when nothing new came back.
+- `after_uid` is the highest UID actually returned, or the one you passed (or `since` resolved) when nothing new came back.
   `fetch_new` silently drops a message expunged between its search and fetch, so the cursor is never
   inferred from the range asked for. Store it and pass it to the next call.
 - `thread`, `how` and `candidates` are `match_thread`'s verdict against `sent`, the caller's list of
@@ -481,15 +496,16 @@ for `--sent-out`.
 
 `--cursor-file PATH` keeps the UID cursor between unattended runs. The file is one JSON object,
 `{"uidvalidity": 7, "after_uid": 44}`: non-negative integers, no booleans, exactly those two keys. A
-missing file is a first pass (from UID 0, no UIDVALIDITY check). An existing file must parse and match
+missing file is a first pass: it takes `--since` or `--after-uid` (one of them is required), with no UIDVALIDITY check. An existing file must parse and match
 that shape, and its directory must exist and be writable, else exit 3 before any connection; a bad file
 is refused, never treated as "start over". After a successful pass, and after `--suppress-out` has been
 recorded, the report's pair is written atomically (temp file, `fsync`, `os.replace`) when the file is
 missing or the pair changed, so a first pass over an empty mailbox still pins UIDVALIDITY. A
 `--suppress-out` failure (exit 4) and a `FetchError` (exit 1) leave the cursor as it was. If the server
 reports another UIDVALIDITY the pass exits 3 with the file untouched and nothing fetched; stderr names the
-file, and deleting it restarts from UID 0 (there is no automatic reset). `--cursor-file` cannot be
-combined with `--after-uid` or `--uidvalidity` (exit 2). One mailbox per file, one writer at a time (no locking).
+file; to start again move it aside and give `--since` or `--after-uid` (there is no automatic reset). Once the
+file exists it is the start, so `--since` and `--after-uid` are refused with it (exit 2, file untouched), and
+`--uidvalidity` is never combinable with `--cursor-file` (exit 2). One mailbox per file, one writer at a time (no locking).
 
 Not here: running `soc inbound` from `scout_mail`, persisting messages, threads or suppressions in a database,
 un-suppressing an address, appending a Sent copy, working-hours rules, and any admin action.
