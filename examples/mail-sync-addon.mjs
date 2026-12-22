@@ -16,27 +16,54 @@
 //                 missing one, exit 3), `soc suppressed > file` makes it. It is given to sync as both
 //                 --suppress-file and --suppress-out, so permanent bounces land in the file the next
 //                 send honours; this add-on only prints the `soc bounced --file` hint, it never calls it
+//   MAIL_SENT_CURSOR, MAIL_HAND_OUT   optional, and only together: the second pass, over the SENT folder. MAIL_SENT_CURSOR
+//                 is that folder's own UID cursor file (it must already exist, like MAIL_CURSOR: its UIDs and
+//                 UIDVALIDITY are not the mailbox's), MAIL_HAND_OUT where `scout_mail sent-sync --hand-out` writes the
+//                 messages the owner answered BY HAND and `soc outbound --file` reads them (a file of its own).
+//                 Without both, nothing below changes
 //   MAIL_PYTHON   optional: the interpreter, default python3
 // The mailbox itself is configured the way scout_mail reads it: SCOUT_IMAP_* in the inherited
-// environment (never in this file). DATABASE_URL is not read here either: `soc` takes it from the
+// environment (never in this file; the Sent folder is SCOUT_IMAP_SENT_MAILBOX, which must not be the mailbox). DATABASE_URL is not read here either: `soc` takes it from the
 // inherited environment or from Scout's own .env. One writer at a time: do not overlap two passes.
 //
 // The first pass is NOT this file's to start. Where sync begins reading a mailbox is a decision the
 // operator makes once, by hand, and a cron line must not carry it (scout_mail refuses a run with no
-// start). So a missing MAIL_CURSOR stops this add-on with the one command that creates it.
+// start). So a missing MAIL_CURSOR (or MAIL_SENT_CURSOR) stops this add-on with the one command that creates it.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const { SCOUT_DIR, ADDON_NAME, MAIL_SENT, MAIL_CURSOR, MAIL_REPLIES, MAIL_SUPPRESS } = process.env;
+const { SCOUT_DIR, ADDON_NAME, MAIL_SENT, MAIL_CURSOR, MAIL_REPLIES, MAIL_SUPPRESS, MAIL_SENT_CURSOR, MAIL_HAND_OUT } = process.env;
 const MAIL_PYTHON = process.env.MAIL_PYTHON || 'python3';
 for (const name of ['SCOUT_DIR', 'ADDON_NAME', 'MAIL_SENT', 'MAIL_CURSOR', 'MAIL_REPLIES'])
   if (!process.env[name]) { console.error(`required: ${name}`); process.exit(2); }
+// The second pass (the Sent folder) is optional, but its two variables are one decision.
+const SENT_PASS = Boolean(MAIL_SENT_CURSOR || MAIL_HAND_OUT);
+if (SENT_PASS) {
+  for (const name of ['MAIL_SENT_CURSOR', 'MAIL_HAND_OUT'])
+    if (!process.env[name]) { console.error(`required with ${name === 'MAIL_SENT_CURSOR' ? 'MAIL_HAND_OUT' : 'MAIL_SENT_CURSOR'}: ${name} (the Sent folder pass needs both)`); process.exit(2); }
+  // Two passes must never share a file: a cursor read as another's, or lines written into the journal.
+  const files = { MAIL_SENT, MAIL_CURSOR, MAIL_REPLIES, MAIL_SUPPRESS, MAIL_SENT_CURSOR, MAIL_HAND_OUT };
+  const seen = new Map();
+  for (const [name, file] of Object.entries(files)) {
+    if (!file) continue;
+    const real = path.resolve(file);
+    if (seen.has(real)) { console.error(`${name} and ${seen.get(real)} are the same file (${file}): each needs a file of its own`); process.exit(2); }
+    seen.set(real, name);
+  }
+}
 
 // 0. The cursor, before anything is spawned. A first pass needs a start that only a person can give.
 if (!fs.existsSync(MAIL_CURSOR)) {
   console.error(`no cursor at ${MAIL_CURSOR}: the first pass is a hand-run that says where to start reading, e.g.\n` +
     `  PYTHONPATH=${path.join(SCOUT_DIR, 'mail')} ${MAIL_PYTHON} -m scout_mail sync --sent ${MAIL_SENT} --cursor-file ${MAIL_CURSOR} --since YYYY-MM-DD\n` +
+    'after that file exists, this add-on takes it from there');
+  process.exit(1);
+}
+
+if (SENT_PASS && !fs.existsSync(MAIL_SENT_CURSOR)) {
+  console.error(`no cursor at ${MAIL_SENT_CURSOR}: the first Sent folder pass is a hand-run that says where to start reading, e.g.\n` +
+    `  PYTHONPATH=${path.join(SCOUT_DIR, 'mail')} ${MAIL_PYTHON} -m scout_mail sent-sync --sent ${MAIL_SENT} --sent-cursor-file ${MAIL_SENT_CURSOR} --since YYYY-MM-DD\n` +
     'after that file exists, this add-on takes it from there');
   process.exit(1);
 }
@@ -100,11 +127,45 @@ if (hasReplies) {
   }
 }
 
+// 3b. The Sent folder, only when MAIL_SENT_CURSOR and MAIL_HAND_OUT are set: the same shape, the other
+//     direction. `scout_mail sent-sync` reads SCOUT_IMAP_SENT_MAILBOX read-only, keeps its own cursor,
+//     skips what scout_mail itself sent (those are already recorded by `soc mail-sent`) and writes the
+//     messages the owner answered by hand, matched to a journal thread by In-Reply-To or References, to
+//     MAIL_HAND_OUT; `soc outbound --file` files them. Same rules as the first pass: a non-zero exit is
+//     relayed as it is and `soc outbound` is never reached; the file only grows, so a replay answers
+//     `inserted: 0`; `soc outbound --file` is all or nothing (exit 3 — an address with no contact point,
+//     an unknown person — stores nothing, and the run stops non-zero).
+let handFiled = null;
+let sentReport = null;
+if (SENT_PASS) {
+  const sentSync = spawnSync(MAIL_PYTHON, ['-m', 'scout_mail', 'sent-sync', '--sent', MAIL_SENT,
+    '--sent-cursor-file', MAIL_SENT_CURSOR, '--hand-out', MAIL_HAND_OUT],
+  { encoding: 'utf8', env: { ...process.env, PYTHONPATH: pythonPath }, maxBuffer: 64 * 1024 * 1024 });
+  if (sentSync.error) { console.error(`could not run ${MAIL_PYTHON}: ${sentSync.error.message}`); process.exit(1); }
+  if (sentSync.stderr) process.stderr.write(sentSync.stderr);
+  if (sentSync.status !== 0) {
+    if (sentSync.stdout) process.stdout.write(sentSync.stdout);
+    console.error(`scout_mail sent-sync exited ${sentSync.status}: no hand-sent message was filed`);
+    process.exit(sentSync.status ?? 1);
+  }
+  sentReport = JSON.parse(sentSync.stdout);
+  if (fs.existsSync(MAIL_HAND_OUT) && fs.readFileSync(MAIL_HAND_OUT, 'utf8').trim() !== '') {
+    handFiled = soc(['outbound', '--file', MAIL_HAND_OUT]);
+    if (handFiled === null) {
+      console.error('the hand-sent messages were refused: none of them was stored (see the message above)');
+      process.exit(1);
+    }
+  }
+}
+
 // 4. One summary line, and the one hint this add-on gives instead of acting on it: the bounces sync
 //    appended to MAIL_SUPPRESS are recorded against the contact points by `soc bounced --file`, a
 //    console command and not part of the add-on contract.
 console.log(`mail sync: ${report.messages.length} new message(s), cursor after uid ${report.after_uid}; ` +
   (filed ? `${MAIL_REPLIES} filed — inserted: ${filed.inserted} of ${filed.count}` : 'no replies to file'));
+if (SENT_PASS)
+  console.log(`mail sent-sync: ${sentReport.messages.length} new message(s) in the Sent folder, cursor after uid ${sentReport.after_uid}; ` +
+    (handFiled ? `${MAIL_HAND_OUT} filed — inserted: ${handFiled.inserted} of ${handFiled.count}` : 'no hand-sent messages to file'));
 if (MAIL_SUPPRESS && report.suppress.length)
   console.log(`${report.suppress.length} address(es) bounced for good and added to ${MAIL_SUPPRESS}; ` +
     `to mark their contact points: soc bounced --file ${MAIL_SUPPRESS}`);

@@ -1,6 +1,6 @@
 """scout_mail: build, dry-run render, deliver and send-pass email for Scout (stdlib only).
 
-Slices 1 to 20 of the email channel. This package builds an RFC 5322 message from a
+Slices 1 to 20 of the email channel (and the Sent-folder read, `sent-sync`). This package builds an RFC 5322 message from a
 plain spec (`message.build_message`), renders it without touching the network
 (`render.render`, `python3 -m scout_mail render`) and holds an SMTP transport
 (`transport.load_config`, `transport.deliver`). `inbound.classify` reads raw message bytes and says
@@ -29,6 +29,9 @@ UID cursor in a JSON file between runs, and `sync --suppress-out PATH` appends t
 addresses to the suppress file, and `sync --replies-out PATH` writes the matched replies as `soc inbound --file`
 lines (`replies.reply_lines`, pure; the thread's last `ledger` from the sent list supplies network, person, draft
 and url).
+`sentpass.run_sent_pass` (`python3 -m scout_mail sent-sync`) is the same pass over the Sent folder (`config.sent_mailbox`,
+read-only): it matches what the owner sent by hand to a journal thread by In-Reply-To or References and skips the
+messages `send` sent itself; `sentpass.hand_lines` (pure) turns the report into `soc outbound --file` lines.
 `template.fill_spec` (pure) fills `{{field}}` placeholders in a spec from one target's fields; a send
 item may carry `template` + `fields` instead of a ready `spec`.
 
@@ -41,6 +44,7 @@ from .message import MessageError, build_message
 from .render import render
 from .sendpass import run_send_pass
 from .sent import append_sent
+from .sentpass import SentMailboxRefused, hand_lines, run_sent_pass
 from .suppress import SuppressedRecipient, check_recipients, suppressed_from
 from .syncpass import UidValidityMismatch, parse_sent, run_sync_pass
 from .template import TemplateError, fill, fill_spec, placeholder_problem
@@ -55,6 +59,7 @@ __all__ = [
     'ImapConfig',
     'Inbound',
     'MessageError',
+    'SentMailboxRefused',
     'SentRecord',
     'SmtpConfig',
     'SuppressedRecipient',
@@ -72,6 +77,7 @@ __all__ = [
     'fetch_token',
     'fill',
     'fill_spec',
+    'hand_lines',
     'load_config',
     'load_imap_config',
     'match_thread',
@@ -79,6 +85,7 @@ __all__ = [
     'placeholder_problem',
     'render',
     'run_send_pass',
+    'run_sent_pass',
     'run_sync_pass',
     'suppressed_from',
 ]

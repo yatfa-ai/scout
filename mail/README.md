@@ -540,7 +540,56 @@ file exists it is the start, so `--since` and `--after-uid` are refused with it 
 `--uidvalidity` is never combinable with `--cursor-file` (exit 2). One mailbox per file, one writer at a time (no locking).
 
 Not here: running `soc inbound` from `scout_mail`, persisting messages, threads or suppressions in a database,
-un-suppressing an address, appending a Sent copy, working-hours rules, and any admin action.
+un-suppressing an address, appending a Sent copy (`sent-sync` below reads the Sent folder, it does not write it), working-hours rules, and any admin action.
+
+## Sent-folder pass (`sent-sync`)
+
+`sync` reads the inbound mailbox; the owner's own answers, written by hand in a mail client, live in the
+Sent folder and nowhere in Scout. `python3 -m scout_mail sent-sync` is `sync`'s twin over
+`SCOUT_IMAP_SENT_MAILBOX` (`config.sent_mailbox`): `scout_mail.run_sent_pass(config, sent, after_uid=0,
+uidvalidity=None, limit=100, *, fetch_fn=fetch_new, since=None)` calls the same read-only `fetch_new` on
+`dataclasses.replace(config, mailbox=config.sent_mailbox)` (`EXAMINE`, `BODY.PEEK[]`, nothing else) and
+`hand_lines(report, sent)` (pure) turns the report into `soc outbound --file` lines. `append_sent` stays the only
+writer of the folder.
+
+```sh
+PYTHONPATH=mail python3 -m scout_mail sent-sync --sent sent.json --sent-cursor-file sent-cursor.json --hand-out hand.jsonl --since 2026-01-31   # first run
+PYTHONPATH=mail python3 -m scout_mail sent-sync --sent sent.json --sent-cursor-file sent-cursor.json --hand-out hand.jsonl                      # every later run
+soc outbound --file hand.jsonl
+```
+
+- **`--sent`** is the journal `sync` reads (`send --sent-out`). A Sent message whose Message-ID equals a journal entry's
+  is a message `scout_mail send` sent (copied there by `--append-sent`, or filed by the provider): `soc mail-sent`
+  already recorded it, so it is counted as an own send and never written.
+- **Only header matches are written.** The report entry is `sync`'s without the bounce fields, plus `to_addr` (the
+  first To address, lowercase) and `own_send`. A line is written when the message is a `reply` (it carries In-Reply-To
+  or References) whose header equals a journal Message-ID (`how` is `in_reply_to` or `references`), the thread's LAST
+  `--sent` record carrying a `ledger` exists, the text is non-empty, the Message-ID is present and the Date parses.
+  An address match, an ambiguous match, no match, a brand-new hand thread (no threading header) and everything else
+  is counted on one stderr line by reason, never written: on a SENT message the address fallback would compare the
+  owner's own From address, so matching by recipient address is a later slice's decision, not this one's.
+- **The line** is `network`, `person` or `address`, `text`, `ts`, `id`. `network` and `person` come from that ledger
+  (the ledger is `send`'s: `network` required, `person`, `draft`, `url` optional; `draft` and `url` are not carried: an
+  out interaction filed by hand has no draft). A ledger without a `person` gives `address`, the message's first To
+  address, which `soc outbound --file` resolves through contact points (never an invented person; exit 3 and nothing
+  stored when there is none). `ts` is the Date header in UTC, `YYYY-MM-DD HH:MM`: a message without a parseable Date is
+  counted, never written, because the funnel's stage boundary reads `ts` and a default would misfile the touch. `id` is
+  `mailout-` and the first 16 hex digits of the sha256 of the Message-ID (a prefix of its own, so these ids and the
+  inbound `mail-` ids cannot meet). Lines whose `id` PATH already holds are not added; PATH is replaced atomically and
+  only when something is new.
+- **The start and the cursor are `sync`'s rules.** A first run needs `--since YYYY-MM-DD` or `--after-uid N` (never a
+  UID-0 default); an existing `--sent-cursor-file` (the same `{"uidvalidity": N, "after_uid": N}` file) is the start and
+  refuses both (exit 2); `--uidvalidity` never goes with it (exit 2). Keep it apart from `sync`'s `--cursor-file`: the two
+  folders have UIDs and a UIDVALIDITY of their own. The cursor is written LAST, only after `--hand-out` was.
+- **Refusals.** `SCOUT_IMAP_SENT_MAILBOX` equal to `SCOUT_IMAP_MAILBOX` is exit 3 before any connection (as
+  `append_sent` refuses the same). A UIDVALIDITY change is exit 3 with the cursor file untouched (move it aside and give
+  a start to begin again). `--hand-out` must differ from `--sent` and `--sent-cursor-file` (exit 2), and must be a UTF-8
+  file in a writable directory (else exit 3 before any connection).
+- **Exit** 0 ok, 1 fetch failed, 2 usage, 3 refused, 4 the report was printed but `--hand-out` could not be written (stderr
+  names the ids; the cursor is NOT advanced) or `--sent-cursor-file` could not be written (stderr names the pair).
+
+`examples/mail-sync-addon.mjs` runs this as an optional second pass after the inbound one (`MAIL_SENT_CURSOR` +
+`MAIL_HAND_OUT`), so one cron line keeps the base equal to the mailbox and the Sent folder.
 
 ## Tests
 

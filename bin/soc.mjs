@@ -582,6 +582,144 @@ async function inboundBatch() {
   out({ count: results.length, inserted: results.filter(r => r.inserted).length, results });
 }
 
+// A real minute stamp, `YYYY-MM-DD HH:MM` or with a `T`, as the space form; null for anything else (an
+// approximate `~` stamp, a date that does not exist). Shared by `soc outbound` and its --file batch:
+// HAND_SENT_SINCE_STAGE counts only a stamp that passes this, so a row written with another is a
+// row the funnel silently ignores.
+function realMinuteStamp(raw) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(raw);
+  const probe = m && new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
+  if (!m || probe.getUTCFullYear() !== +m[1] || probe.getUTCMonth() !== +m[2] - 1
+      || probe.getUTCDate() !== +m[3] || probe.getUTCHours() !== +m[4] || probe.getUTCMinutes() !== +m[5]) return null;
+  return `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+}
+
+// soc outbound --file <path|->: the JSONL batch of hand-sent messages, the producer's door
+// (`scout_mail sent-sync --hand-out` writes the file). A line is the flag names without dashes:
+// network and text, exactly one of person|address, and optionally ts, kind, url, note, id. There is
+// no campaign and no draft: an out interaction filed by hand has no draft_id by contract, and which
+// campaign it belongs to stays the operator's call at the console. Nor an add-on: `soc outbound`
+// records addon NULL deliberately, and the producer's `mailout-` id prefix names the source.
+//
+// Validation is in layers, all before the first statement, so a refusal writes nothing:
+//   * the file's shape (JSON objects, known keys, string values, a real minute `ts`, a kind of
+//     TEMPLATE_KINDS, exactly one of person|address) is a usage refusal, exit 2, naming the line;
+//   * the state (a network that is not a `channels` row, a person that does not exist, an address with
+//     no contact point) is exit 3, naming the line -- the all-or-nothing refusal `soc inbound --file`
+//     gives a draft it cannot resolve.
+// Then every line is written in ONE transaction, each `on conflict (id) do nothing`, so a database
+// refusal rolls the whole file back and a retry of a whole file answers `inserted: 0`.
+// Stays out of CONTRACT_FLAGS: contract_version is untouched.
+const OUTBOUND_LINE_KEYS = ['network', 'text', 'person', 'address', 'ts', 'kind', 'url', 'note', 'id'];
+const OUTBOUND_PER_REPORT_FLAGS = ['--network', '--text', '--person', '--address', '--kind', '--ts', '--url', '--note', '--campaign', '--id'];
+
+function parseOutboundFile(raw) {
+  const refuse = (n, msg) => { console.error(`--file line ${n}: ${msg}`); process.exit(2); };
+  const lines = [];
+  raw.replace(/^\uFEFF/, '').split(/\r?\n/).forEach((text, i) => {
+    const n = i + 1;
+    if (!text.trim()) return;
+    let obj;
+    try { obj = JSON.parse(text); } catch (e) { refuse(n, `not valid JSON (${e.message})`); }
+    if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) refuse(n, 'expected a JSON object');
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === 'campaign' || k === 'draft' || k === 'addon') {
+        refuse(n, `"${k}" is not accepted in a batch: a hand-sent message carries no ${k} (file one with a flag-form soc outbound to attribute it)`);
+      }
+      if (!OUTBOUND_LINE_KEYS.includes(k)) refuse(n, `unknown key "${k}"; accepted: ${OUTBOUND_LINE_KEYS.join(' ')}`);
+      if (typeof v !== 'string') refuse(n, `"${k}" must be a string, got ${JSON.stringify(v)}`);
+    }
+    for (const k of ['network', 'text']) {
+      if (!Object.hasOwn(obj, k)) refuse(n, `"${k}" is required`);
+    }
+    for (const k of ['network', 'text', 'id', 'person']) {
+      if (Object.hasOwn(obj, k) && obj[k] === '') refuse(n, `"${k}" must not be empty`);
+    }
+    if (Object.hasOwn(obj, 'address') && obj.address.trim() === '') refuse(n, '"address" must not be empty');
+    if (Object.hasOwn(obj, 'address') && Object.hasOwn(obj, 'person')) {
+      refuse(n, '"person" and "address" both name who the message went to: give one');
+    }
+    if (!Object.hasOwn(obj, 'address') && !Object.hasOwn(obj, 'person')) refuse(n, 'give "person" or "address": who the message went to');
+    const kind = obj.kind ?? 'dm';
+    if (!TEMPLATE_KINDS.includes(kind)) refuse(n, `"kind" ${JSON.stringify(kind)}: expected ${TEMPLATE_KINDS.join(', ')}`);
+    if (Object.hasOwn(obj, 'ts')) {
+      const ts = realMinuteStamp(obj.ts);
+      if (ts === null) refuse(n, `"ts" ${JSON.stringify(obj.ts)}: expected a real minute stamp "YYYY-MM-DD HH:MM" (an approximate stamp is never counted by soc funnel)`);
+      obj.ts = ts;
+    }
+    lines.push({ line: n, ...obj, kind });
+  });
+  return lines;
+}
+
+async function outboundBatch() {
+  const refuse = msg => { console.error(msg); process.exit(2); };
+  const file = flag('file');
+  if (file == null || file === '') refuse('required: --file <path|->');
+  const clash = rest.filter(t => OUTBOUND_PER_REPORT_FLAGS.includes(t));
+  if (clash.length) refuse(`--file cannot be combined with ${clash[0]}: each line of the file carries its own message`);
+  let raw;
+  try { raw = fs.readFileSync(file === '-' ? 0 : file, 'utf8'); }
+  catch (e) { refuse(`--file ${file === '-' ? '(stdin)' : file}: ${e.message}`); }
+  const messages = parseOutboundFile(raw);
+  if (!messages.length) return out({ count: 0, inserted: 0, results: [] });
+
+  const channels = await channelNames(q);
+  const badNetwork = messages.find(m => !channels.includes(m.network));
+  if (badNetwork) {
+    console.error(`--file line ${badNetwork.line}: network "${badNetwork.network}": expected ${channels.join(', ')} (nothing was written)`);
+    process.exit(3);
+  }
+  const personIds = [...new Set(messages.filter(m => m.person !== undefined).map(m => m.person))];
+  if (personIds.length) {
+    const known = new Set((await q(`select id from people where id = any($1::text[])`, [personIds])).map(r => r.id));
+    const bad = messages.find(m => m.person !== undefined && !known.has(m.person));
+    if (bad) {
+      console.error(`--file line ${bad.line}: no such person ${bad.person} (nothing was written)`);
+      process.exit(3);
+    }
+  }
+  const addressPairs = [...new Map(messages.filter(m => m.address !== undefined)
+    .map(m => [addressKey(m.network, m.address), { network: m.network, address: m.address }])).values()];
+  let addressPersons = new Map();
+  if (addressPairs.length) {
+    addressPersons = await resolveAddressPersons(db.pool, addressPairs);
+    const bad = messages.find(m => m.address !== undefined && addressPersons.get(addressKey(m.network, m.address)) == null);
+    if (bad) {
+      console.error(`--file line ${bad.line}: no contact point for ${bad.network} address ${JSON.stringify(bad.address)} (nothing was written)`);
+      process.exit(3);
+    }
+  }
+
+  const defaultTs = currentMinute();               // once per run: every line without a ts shares it
+  const results = [];
+  const cli = await db.pool.connect();
+  let line = null;
+  try {
+    await cli.query('begin');
+    for (const m of messages) {
+      line = m.line;
+      const ts = m.ts ?? defaultTs;
+      const person = m.address !== undefined ? addressPersons.get(addressKey(m.network, m.address)) : m.person;
+      const url = m.url ?? null;
+      const id = m.id ?? interactionId({ direction: 'out', network: m.network, ts, kind: m.kind, person, url, text: m.text });
+      const res = await cli.query(
+        `insert into interactions (id, ts, network, direction, kind, person, post_url, text, note, campaign_id)
+         values ($1,$2,$3,'out',$4,$5,$6,$7,$8,null)
+         on conflict (id) do nothing returning id`,
+        [id, ts, m.network, m.kind, person, url, m.text, m.note ?? null]);
+      results.push({ id, inserted: res.rows.length === 1 });
+    }
+    await cli.query('commit');
+  } catch (e) {
+    await cli.query('rollback').catch(() => {});
+    throw new Error(line === null ? e.message : `--file line ${line}: ${e.message} (nothing was written)`);
+  } finally {
+    cli.release();
+  }
+  out({ count: results.length, inserted: results.filter(r => r.inserted).length, results });
+}
+
 // Every occurrence of a repeatable flag, value included. A flag with no value after it is a usage
 // refusal (exit 2): lib/cli.mjs#makeFlag would hand back undefined and the flag would vanish.
 function repeatedFlag(name) {
@@ -1838,6 +1976,7 @@ const commands = {
   },
 
   // soc outbound --network <channel> (--person <id> | --address <a>) --text "..." [--kind <k>] [--ts "YYYY-MM-DD HH:MM"] [--url <u>] [--note <n>] [--campaign <id|name>] [--id <key>]
+  // soc outbound --file <path|->   a JSONL batch of the same messages, one transaction (see outboundBatch)
   //
   // A message the operator wrote and sent THEMSELVES (a channel with no sender is ordinary): the
   // out-interaction with NO draft, which `soc sent` never writes (it always carries a draft_id) and
@@ -1860,6 +1999,7 @@ const commands = {
   //     nothing`: the same report twice is ONE row and the second answers inserted:false.
   //   * --campaign goes through campaignByRef (unknown is exit 3); without it campaign_id is NULL.
   async outbound() {
+    if (rest.includes('--file')) return outboundBatch();
     const network = need(flag('network'), '--network');
     const text = need(flag('text'), '--text');
     const address = rest.includes('--address') ? need(flag('address'), '--address <a>') : null;
@@ -1882,14 +2022,11 @@ const commands = {
     let ts = currentMinute();
     if (rest.includes('--ts')) {
       const raw = need(flag('ts'), '--ts "YYYY-MM-DD HH:MM"');
-      const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(raw);
-      const probe = m && new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
-      if (!m || probe.getUTCFullYear() !== +m[1] || probe.getUTCMonth() !== +m[2] - 1
-          || probe.getUTCDate() !== +m[3] || probe.getUTCHours() !== +m[4] || probe.getUTCMinutes() !== +m[5]) {
+      ts = realMinuteStamp(raw);
+      if (ts === null) {
         console.error(`--ts ${JSON.stringify(raw)}: expected a real minute stamp "YYYY-MM-DD HH:MM" (an approximate stamp is never counted by soc funnel)`);
         process.exit(2);
       }
-      ts = `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
     }
     const url = flag('url');
     const note = flag('note');
@@ -3417,7 +3554,7 @@ const commands = {
   sent <id> --url <url> [--outcome ...] [--addon <name>]   approved only (--addon: who filed the report, written on the ledger row and the out-interaction; refused with exit 3 if unregistered; the identical report repeated (same --url and same --addon) answers exit 0 with already: true and the existing receipt)
   failed <id> --reason "..." [--addon <name>]    approved only: a send attempt that did NOT go out -- back to waiting with the reason (use sent, not this, if it did go out; --addon: who filed the report, stored on the draft beside the reason, refused with exit 3 if unregistered; the identical report repeated (same --reason and same --addon) answers exit 0 with already: true and writes nothing)
   inbound --network --text [--id --person --address --url --reply-to --draft --kind --ts --note --file --addon]   a reply received: repeatable -- the same report twice stores one row and answers inserted:false (--id is the caller's own idempotency key; --draft <id> names the draft the reply answers, as --reply-to names an interaction -- one or the other, exit 3 for a draft that is unknown or never reported sent; --file <path|->: a JSONL batch of reports (keys network text id person address url reply_to draft kind ts note), validated whole then written in one transaction, any per-report flag with it is exit 2; --addon: who filed it, refused with exit 3 if unregistered)
-  outbound --network (--person <id> | --address <a>) --text [--kind --ts --url --note --campaign --id]   a message you sent by hand, filed: the out interaction with no draft (console only, not part of the add-on contract; nothing is sent, no lead stage changes, no draft or ledger row is written). --person must exist (exit 3), --address resolves through the person's contact points (exit 3 for none), giving both or neither is exit 2; --network must be a channel (exit 2); --kind is one of post, comment, reply, thread, connect, dm (default dm); --ts must be a real minute stamp YYYY-MM-DD HH:MM (a T is accepted; default the current UTC minute; an approximate ~ stamp is exit 2 because soc funnel never counts it); --campaign <id|name> (unknown is exit 3); the same report twice stores one row and answers inserted:false (--id is your own idempotency key). A hand answer removes the person from soc needs-reply and counts as written-to in soc funnel and soc leads --untouched
+  outbound (--file <path|->) | (--network (--person <id> | --address <a>) --text [--kind --ts --url --note --campaign --id])   a message you sent by hand, filed: the out interaction with no draft (console only, not part of the add-on contract; nothing is sent, no lead stage changes, no draft or ledger row is written). --person must exist (exit 3), --address resolves through the person's contact points (exit 3 for none), giving both or neither is exit 2; --network must be a channel (exit 2); --kind is one of post, comment, reply, thread, connect, dm (default dm); --ts must be a real minute stamp YYYY-MM-DD HH:MM (a T is accepted; default the current UTC minute; an approximate ~ stamp is exit 2 because soc funnel never counts it); --campaign <id|name> (unknown is exit 3); the same report twice stores one row and answers inserted:false (--id is your own idempotency key). --file <path|-> files a JSONL batch instead, the file \`scout_mail sent-sync --hand-out\` writes (ids mailout-<hex>): each line is the flag names without dashes (network and text, exactly one of person|address, optional ts, kind, url, note, id; no campaign, no draft, no add-on), the whole file is validated before the first statement and written in ONE transaction (on conflict (id) do nothing, so a re-run answers inserted 0), a malformed line is exit 2, an unknown network, person or an address with no contact point is exit 3 naming the line, and either way nothing is stored; answers {count, inserted, results}; it cannot be combined with the per-message flags (exit 2). A hand answer removes the person from soc needs-reply and counts as written-to in soc funnel and soc leads --untouched
   question --network --question [--asker --role --to-us true --topic --answer --context --source --url]
   person --id --name --network [--attr key=value ... --attrs '{"key":"value"}' --unset key ...] [--location <t> --timezone <IANA name> --role <t> --company <t> --job-hunting true|false --researched-at <ISO 8601>] [--addon <name>] [...]   upsert: an existing person only gets --status and --relevance updated (relevance only if given); --name is unchanged; without --status the status resets to "watching" -- unless attributes or research flags are given, which leave the status alone. Research flags (people.location/timezone/role/company/job_hunting/researched_at, storage only) refresh only the column they name, none clears a column, and a value flag without --researched-at stamps researched_at = now(); an empty value, an unknown or numeric-offset --timezone, a bad --job-hunting or an unparseable --researched-at is exit 2. --addon <name> (optional) attributes the person to a registered add-on, as on post (an unregistered name is exit 3 and nothing is written, a trailing --addon is exit 2, a paused add-on is still accepted, a run naming another add-on re-attributes, a run with none keeps the stored name; not part of the add-on contract). Attributes (people.attributes, storage only) merge over the stored ones: keys [a-z][a-z0-9_]*, string values; --unset key removes one; a bad token is exit 2. It also files the person's contact point on --network in the same statement (see contact)
   people [--network <n>] [--status <s>] [--addon <name>] [--unresearched | --researched-before <ISO 8601>] [--published-since <ISO 8601>] [--no-contact-point] [--limit <n>]   read-only JSON array of people with their research columns, least recently researched first (never-researched first): id, name, network, channels (people.network plus the person's contact point channels, sorted, distinct), status, segment, location, timezone, role, company, job_hunting, researched_at, last_published_at (max published_at over every kind, comments and reposts included; null with no dated post), addon (the add-on that attributed the person, null when none; always the last key); --network keeps people filed on that network or holding a contact point on that channel; --addon keeps only the people that add-on attributed (an unregistered name is exit 3, a trailing flag exit 2, a paused add-on is accepted, ANDed with the other filters before --limit, unattributed people never match); --unresearched is researched_at IS NULL, --researched-before is an exclusive upper bound that drops never-researched rows, giving both is exit 2; --published-since is an inclusive lower bound on last_published_at (people with no dated post never match), ANDed with the other filters, --limit applied after; --no-contact-point keeps only the people whose own network has no contact point of any status (shared-profile collisions the contact_points backfill skipped; the read that must be empty before people.network can be dropped; find who holds the address with soc contacts, resolve with soc merge-person), ANDed with the other filters, no key added; storage readout only, nothing reads it to approve or send; --limit defaults to 50, max 500 (exit 2 otherwise)

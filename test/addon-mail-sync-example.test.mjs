@@ -25,6 +25,14 @@
 //     nothing written; the example exits 1 with Scout's refusal on stderr and no row stored.
 //   * bounces. With MAIL_SUPPRESS the permanent bounce lands in that file and the example prints the
 //     `soc bounced --file` hint without calling it.
+//   * the second pass (MAIL_SENT_CURSOR + MAIL_HAND_OUT, the Sent folder). A message the owner answered
+//     by hand, In-Reply-To a journaled send, is filed as exactly one `out` interaction with no draft,
+//     campaign or add-on; a copy of a journaled Message-ID (a send scout_mail made) is not; a replay
+//     stores nothing. Its `soc` calls add `outbound --file` and nothing else. The Sent cursor is the
+//     operator's too (a missing one stops the run with the hand-run that creates it and spawns nothing),
+//     the two variables go together (else exit 2), a failing `sent-sync` is relayed with `soc outbound`
+//     never called, and a file `soc outbound --file` refuses (an address with no contact point) stores
+//     nothing and ends the run non-zero. Without the two variables the run is the first pass alone.
 //   * it stays an example: Node built-ins only, no network API.
 //   * the guide names it and docs/add-ons.md points at it.
 //
@@ -65,7 +73,7 @@ let adminUrl = null;
 let dbUrl = null;
 let adminClient = null;
 let python = false;     // python3 is on PATH
-let imap = null;        // { port, child } of the fake IMAP server
+let imap = null;        // { port, child } of the fake IMAP server (an INBOX and a Sent folder)
 
 const NAME = 'mail-sync-example';
 const PERSON = 'p-mail-sync';
@@ -73,6 +81,15 @@ const POST = 'https://linkedin.example/posts/mail-sync';
 const SENT_MESSAGE_ID = '<s1@scout.example>';
 
 const crlf = text => text.replace(/\n/g, '\r\n');
+const HAND_TEXT = 'Great, Thursday at ten works for me.';
+// The two messages of the Sent folder: what the owner wrote by hand in a mail client (no Message-ID
+// of ours, In-Reply-To the journaled send), and the Sent copy of a message scout_mail itself sent.
+const HAND_REPLY = crlf(
+  'From: Owner <owner@scout.example>\nTo: Alice <alice@example.net>\nSubject: Re: Hello\nDate: Mon, 14 Dec 2026 11:05:00 +0200\n' +
+  `Message-ID: <h1@mail.example>\nIn-Reply-To: ${'<s1@scout.example>'}\n\n${HAND_TEXT}\n`);
+const OWN_COPY = crlf(
+  'From: scout@scout.example\nTo: alice@example.net\nSubject: Hello\nDate: Sun, 13 Dec 2026 10:00:00 +0200\n' +
+  'Message-ID: <s1@scout.example>\n\nHi Alice.\n');
 const REPLY = crlf(
   'From: Alice <alice@example.net>\nSubject: Re: Hello\nDate: Sun, 13 Dec 2026 12:30:00 +0200\n' +
   `Message-ID: <r1@example.net>\nIn-Reply-To: ${SENT_MESSAGE_ID}\n\nThanks, sounds good.\n`);
@@ -149,7 +166,7 @@ async function sentDraft(note) {
 
 // A fresh folder of the example's files for one scenario. The cursor is the file a person creates
 // with the first, hand-run pass: written here as the cursor-file format documents it.
-function scenario(label, { cursor = true, ledgerDraft } = {}) {
+function scenario(label, { cursor = true, ledgerDraft, sentCursor = false, ledgerPerson = PERSON } = {}) {
   const dir = path.join(workDir, label);
   fs.mkdirSync(dir, { recursive: true });
   const files = {
@@ -160,12 +177,15 @@ function scenario(label, { cursor = true, ledgerDraft } = {}) {
     suppress: path.join(dir, 'suppress.txt'),
     calls: path.join(dir, 'soc-calls.log'),
     pyCalls: path.join(dir, 'python-calls.log'),
+    sentCursor: path.join(dir, 'sent-cursor.json'),
+    hand: path.join(dir, 'hand.jsonl'),
   };
   fs.writeFileSync(files.sent, JSON.stringify([{
     thread: 't1', message_id: SENT_MESSAGE_ID, to: ['alice@example.net'],
-    ledger: { network: 'linkedin', person: PERSON, ...(ledgerDraft === undefined ? {} : { draft: String(ledgerDraft) }), url: POST },
+    ledger: { network: 'linkedin', ...(ledgerPerson === null ? {} : { person: ledgerPerson }), ...(ledgerDraft === undefined ? {} : { draft: String(ledgerDraft) }), url: POST },
   }]));
   if (cursor) fs.writeFileSync(files.cursor, JSON.stringify({ uidvalidity: 7, after_uid: 0 }));
+  if (sentCursor) fs.writeFileSync(files.sentCursor, JSON.stringify({ uidvalidity: 7, after_uid: 0 }));
   return files;
 }
 
@@ -204,7 +224,7 @@ function example(files, extra = {}) {
   });
 }
 
-async function startImap(messages) {
+async function startImap(messages, sentMessages) {
   const portFile = path.join(workDir, 'imap-port');
   const script = path.join(workDir, 'fake-imap.py');
   fs.writeFileSync(script, [
@@ -212,7 +232,8 @@ async function startImap(messages) {
     `sys.path.insert(0, ${JSON.stringify(path.join(repoRoot, 'mail'))})`,
     'from tests.fake_imap import FakeImapServer',
     `messages = {int(k): v.encode('utf-8') for k, v in json.loads(${JSON.stringify(JSON.stringify(messages))}).items()}`,
-    'with FakeImapServer(messages=messages) as server:',
+    `sent = {int(k): v.encode('utf-8') for k, v in json.loads(${JSON.stringify(JSON.stringify(sentMessages))}).items()}`,
+    "with FakeImapServer(messages=messages, other_mailboxes={'Sent': sent}) as server:",
     `    open(${JSON.stringify(portFile)}, 'w').write(str(server.port))`,
     '    while True:',
     '        time.sleep(1)',
@@ -239,7 +260,7 @@ before(async () => {
     const migrated = await soc(['migrate']);
     assert.equal(migrated.code, 0, `soc migrate failed:\n${migrated.output}`);
   }
-  if (python && dbUrl) imap = await startImap({ 1: REPLY, 2: BOUNCE });
+  if (python && dbUrl) imap = await startImap({ 1: REPLY, 2: BOUNCE }, { 1: HAND_REPLY, 2: OWN_COPY });
 });
 
 after(async () => {
@@ -366,6 +387,136 @@ test('MAIL_SUPPRESS: a permanent bounce lands in that file and the add-on prints
     assert.ok(callsOf(files.calls).every(c => !c.startsWith('bounced')), 'but soc bounced is never called');
   });
 
+const handEnv = files => ({ MAIL_SENT_CURSOR: files.sentCursor, MAIL_HAND_OUT: files.hand });
+
+test('Sent folder pass: a hand-sent reply is filed once as an out interaction with no draft, campaign or add-on; an own send is skipped; a replay stores nothing',
+  { timeout: 90_000 }, async t => {
+    if (skipUnlessReady(t)) return;
+    await reset();
+    await socOk(['addon', '--name', NAME, '--note', 'the mail sync example']);
+    const draft = await sentDraft('a draft the owner answers by hand');
+    await sql(`insert into people (id, name, network, first_seen, status) values ($1, 'Alice', 'linkedin', current_date, 'watching')`, [PERSON]);
+    const files = scenario('hand-cycle', { ledgerDraft: draft, sentCursor: true });
+    const checkout = standInCheckout('hand-cycle', files.calls);
+    const env = { ...imapEnv(), SCOUT_DIR: checkout, ...handEnv(files) };
+
+    const first = await example(files, env);
+    assert.equal(first.code, 0, `the first pass must exit 0, got ${first.code}:\n${first.output}`);
+    assert.match(first.stdout, /mail sent-sync: 2 new message\(s\) in the Sent folder, cursor after uid 2; .*hand\.jsonl filed — inserted: 1 of 1/);
+    assert.match(first.stderr, /own send 1/, 'the Sent copy of a journaled Message-ID is counted and not written');
+
+    const rows = await sql(`select id, network, person, direction, kind, ts, text, draft_id, campaign_id, addon, in_reply_to, post_url
+                             from interactions where direction = 'out' and draft_id is null`);
+    assert.equal(rows.length, 1, 'exactly one hand-sent row: the own send is not filed twice');
+    assert.match(rows[0].id, /^mailout-[0-9a-f]{16}$/);
+    assert.deepEqual({ ...rows[0], id: undefined }, {
+      id: undefined, network: 'linkedin', person: PERSON, direction: 'out', kind: 'dm', ts: '2026-12-14 09:05', text: HAND_TEXT,
+      draft_id: null, campaign_id: null, addon: null, in_reply_to: null, post_url: null,
+    });
+    assert.equal((await sql(`select count(*)::int n from interactions where direction = 'out'`))[0].n, 2,
+      'the draft\'s own out-interaction (soc sent) and the hand-sent one');
+    assert.equal(JSON.parse(fs.readFileSync(files.sentCursor, 'utf8')).after_uid, 2);
+
+    const second = await example(files, env);
+    assert.equal(second.code, 0, `the second pass must exit 0, got ${second.code}:\n${second.output}`);
+    assert.match(second.stdout, /mail sent-sync: 0 new message\(s\) in the Sent folder.*inserted: 0 of 1/, 'a replay stores nothing and says so');
+    assert.equal((await sql(`select count(*)::int n from interactions where direction = 'out' and draft_id is null`))[0].n, 1);
+
+    assert.deepEqual(callsOf(files.calls).map(c => c.split(' ').slice(0, 2).join(' ')),
+      ['contract', 'inbound --file', 'outbound --file', 'contract', 'inbound --file', 'outbound --file'],
+      'the second pass adds soc outbound --file and nothing else');
+    assert.ok(callsOf(files.calls).filter(c => c.startsWith('outbound')).every(c => !c.includes('--addon')),
+      'soc outbound records addon NULL: the add-on does not name itself on it');
+  });
+
+test('Sent folder pass: a ledger without a person files by the To address, resolved through contact_points',
+  { timeout: 90_000 }, async t => {
+    if (skipUnlessReady(t)) return;
+    await reset();
+    await socOk(['addon', '--name', NAME, '--note', 'the mail sync example']);
+    const draft = await sentDraft('a draft whose ledger carries no person');
+    await sql(`insert into people (id, name, network, first_seen, status) values ($1, 'Alice', 'linkedin', current_date, 'watching')`, [PERSON]);
+    await sql(`insert into contact_points (person, channel, address) values ($1, 'linkedin', 'Alice@Example.net')`, [PERSON]);
+    const files = scenario('hand-address', { ledgerDraft: draft, sentCursor: true, ledgerPerson: null });
+    const r = await example(files, { ...imapEnv(), ...handEnv(files) });
+    assert.equal(r.code, 0, `got ${r.code}:\n${r.output}`);
+    const written = fs.readFileSync(files.hand, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(written.length, 1);
+    assert.deepEqual([written[0].network, written[0].address, written[0].person], ['linkedin', 'alice@example.net', undefined],
+      'the line carries the exact recipient as an address, never an invented person');
+    assert.deepEqual((await sql(`select person, network, text from interactions where direction = 'out' and draft_id is null`)),
+      [{ person: PERSON, network: 'linkedin', text: HAND_TEXT }]);
+  });
+
+test('Sent folder pass: an address with no contact point makes soc outbound refuse the file whole; the add-on exits 1 and stores nothing',
+  { timeout: 90_000 }, async t => {
+    if (skipUnlessReady(t)) return;
+    await reset();
+    await socOk(['addon', '--name', NAME, '--note', 'the mail sync example']);
+    const draft = await sentDraft('a draft whose recipient is not a contact point');
+    const files = scenario('hand-refused', { ledgerDraft: draft, sentCursor: true, ledgerPerson: null });
+    const r = await example(files, { ...imapEnv(), ...handEnv(files) });
+    assert.equal(r.code, 1, `a refused hand-sent file must not end the run at 0, got ${r.code}:\n${r.output}`);
+    assert.match(r.stderr, /no contact point for linkedin address "alice@example\.net" \(nothing was written\)/);
+    assert.match(r.stderr, /hand-sent messages were refused/);
+    assert.equal((await sql(`select count(*)::int n from interactions where direction = 'out' and draft_id is null`))[0].n, 0, 'nothing stored');
+    assert.equal(fs.readFileSync(files.hand, 'utf8').trim().split('\n').length, 1, 'the line is kept, so the next pass retries it');
+  });
+
+test('Sent folder pass: no Sent cursor file stops the add-on non-zero with the hand-run that creates it, and spawns nothing',
+  { timeout: 60_000 }, async t => {
+    if (skipUnlessReady(t)) return;
+    await reset();
+    const files = scenario('no-sent-cursor');
+    const checkout = standInCheckout('no-sent-cursor', files.calls);
+    const stub = path.join(files.dir, 'python-stub.sh');
+    fs.writeFileSync(stub, `#!/bin/sh\necho "$@" >> ${JSON.stringify(files.pyCalls)}\nexit 0\n`, { mode: 0o755 });
+    const r = await example(files, { ...imapEnv(), SCOUT_DIR: checkout, MAIL_PYTHON: stub, ...handEnv(files) });
+    assert.equal(r.code, 1, `a missing Sent cursor is a refusal, got ${r.code}:\n${r.output}`);
+    assert.match(r.stderr, new RegExp(`no cursor at ${files.sentCursor.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    assert.match(r.stderr, /scout_mail sent-sync --sent .*sent\.json --sent-cursor-file .*sent-cursor\.json --since YYYY-MM-DD/,
+      'the one hand-run that creates the Sent cursor is printed');
+    assert.deepEqual(callsOf(files.calls), [], 'soc was not spawned');
+    assert.deepEqual(callsOf(files.pyCalls), [], 'the interpreter was not spawned: not even the first pass ran');
+    assert.equal(fs.existsSync(files.sentCursor), false);
+    assert.equal(fs.existsSync(files.hand), false);
+  });
+
+test('Sent folder pass: MAIL_SENT_CURSOR and MAIL_HAND_OUT go together, and no file is shared between the two passes',
+  { timeout: 60_000 }, async t => {
+    if (skipUnlessReady(t)) return;
+    const files = scenario('hand-env', { sentCursor: true });
+    const checkout = standInCheckout('hand-env', files.calls);
+    for (const only of [{ MAIL_SENT_CURSOR: files.sentCursor }, { MAIL_HAND_OUT: files.hand }]) {
+      const r = await example(files, { ...imapEnv(), SCOUT_DIR: checkout, ...only });
+      assert.equal(r.code, 2, `half a pair is a usage error, got ${r.code}:\n${r.output}`);
+      assert.match(r.stderr, /required with MAIL_(HAND_OUT|SENT_CURSOR)/);
+    }
+    for (const shared of [{ MAIL_HAND_OUT: files.replies }, { MAIL_SENT_CURSOR: files.cursor }, { MAIL_HAND_OUT: files.sent }]) {
+      const r = await example(files, { ...imapEnv(), SCOUT_DIR: checkout, ...handEnv(files), ...shared });
+      assert.equal(r.code, 2, `a shared file is a usage error, got ${r.code}:\n${r.output}`);
+      assert.match(r.stderr, /are the same file/);
+    }
+    assert.deepEqual(callsOf(files.calls), [], 'soc was never spawned');
+  });
+
+test('Sent folder pass: a failing sent-sync is relayed as it is and soc outbound is never called (SCOUT_IMAP_SENT_MAILBOX is the mailbox)',
+  { timeout: 60_000 }, async t => {
+    if (skipUnlessReady(t)) return;
+    await reset();
+    await socOk(['addon', '--name', NAME, '--note', 'the mail sync example']);
+    const draft = await sentDraft('a draft whose Sent folder is misconfigured');
+    const files = scenario('hand-misconfigured', { ledgerDraft: draft, sentCursor: true });
+    const checkout = standInCheckout('hand-misconfigured', files.calls);
+    const r = await example(files, { ...imapEnv(), SCOUT_DIR: checkout, ...handEnv(files), SCOUT_IMAP_SENT_MAILBOX: 'INBOX' });
+    assert.equal(r.code, 3, `scout_mail's exit 3 is relayed, got ${r.code}:\n${r.output}`);
+    assert.match(r.stderr, /scout_mail sent-sync refused: .*is the mailbox sync reads for inbound mail/);
+    assert.match(r.stderr, /scout_mail sent-sync exited 3: no hand-sent message was filed/);
+    assert.ok(callsOf(files.calls).every(c => !c.startsWith('outbound')), 'soc outbound was never called');
+    assert.equal(fs.existsSync(files.hand), false, 'no hand-out file');
+    assert.equal(JSON.parse(fs.readFileSync(files.sentCursor, 'utf8')).after_uid, 0, 'the Sent cursor was not advanced');
+  });
+
 test('the example imports nothing outside node built-ins, uses no network API and no loop or sleep', () => {
   const src = fs.readFileSync(examplePath, 'utf8');
   const specifiers = [...src.matchAll(/^\s*import\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/gm)].map(m => m[1]);
@@ -384,7 +535,7 @@ test('the add-on contract stays at version 1 and the example names the commands 
   const src = fs.readFileSync(examplePath, 'utf8');
   assert.match(src, /CONTRACT_VERSION = 1;/, 'written against contract version 1');
   const calls = [...src.matchAll(/\bsoc\(\[\s*'([a-z-]+)'/g)].map(m => m[1]);
-  assert.deepEqual([...new Set(calls)].sort(), ['contract', 'inbound'], 'the only soc commands the example calls');
+  assert.deepEqual([...new Set(calls)].sort(), ['contract', 'inbound', 'outbound'], 'the only soc commands the example calls');
 });
 
 test('the guide and the contract reference name the example, and that file exists', () => {

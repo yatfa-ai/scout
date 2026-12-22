@@ -1,4 +1,4 @@
-"""`python3 -m scout_mail render <spec.json|->`, `... send <batch.json|-> [--send] ...` and `... sync`.
+"""`python3 -m scout_mail render <spec.json|->`, `... send <batch.json|-> [--send] ...`, `... sync` and `... sent-sync`.
 
 `render` is the dry run of one message. `send` runs a send pass over a batch of approved items and
 is a dry run too unless `--send` is given (slices 1 to 7); `--append-sent` files a Sent copy of each
@@ -6,8 +6,11 @@ real send by IMAP APPEND (slice 11). `sync` reads the mailbox read-only and prin
 `sync --suppress-out PATH` appends the newly bounced addresses to the file `send --suppress-file` reads
 (slice 12). `sync --cursor-file PATH` keeps the UID cursor (uidvalidity and after_uid) in a small JSON
 file between unattended runs (slice 13), and `sync --replies-out PATH` writes the matched replies as
-`soc inbound --file` lines (slice 20). Those are the only files `sync` writes. `send --quota N` keeps a
-send quota across passes, counted from the `sent_at` of the `--sent-out` records (slice 14), and
+`soc inbound --file` lines (slice 20). Those are the only files `sync` writes. `sent-sync` is its twin over
+the Sent folder (slice 6 of the roadmap): it reads `SCOUT_IMAP_SENT_MAILBOX` read-only, keeps its own
+`--sent-cursor-file`, and `--hand-out PATH` writes the hand-sent replies as `soc outbound --file` lines.
+`send --quota N` keeps a send quota across passes, counted from the `sent_at` of the `--sent-out` records
+(slice 14), and
 `send --gap-across-passes` waits out `--min-gap-seconds` since the newest of them (slice 15).
 """
 
@@ -30,6 +33,8 @@ from .render import render
 from .replies import merge_lines, reply_lines, skipped_summary
 from .sendpass import run_send_pass
 from .sent import _same_mailbox, append_sent
+from .sentpass import hand_lines, run_sent_pass, sent_config
+from .sentpass import skipped_summary as hand_skipped_summary
 from .syncpass import UidValidityMismatch, parse_sent, run_sync_pass
 from .transport import ConfigError, DeliveryError, fetch_token, load_config, token_command_setting
 
@@ -133,6 +138,32 @@ USAGE = (
     '  printed but --suppress-out or --replies-out could not be written (stderr names the addresses not\n'
     '  recorded, or the reply ids; the cursor is NOT advanced, so a rerun finds the messages again) or\n'
     '  --cursor-file could not be written (stderr names the pair to store yourself).\n'
+    '       python3 -m scout_mail sent-sync --sent FILE|- (--since YYYY-MM-DD | --after-uid N | --sent-cursor-file PATH)\n'
+    '                  [--uidvalidity V] [--limit N] [--sent-cursor-file PATH] [--hand-out PATH]\n'
+    '  Reads the SENT folder read-only (SCOUT_IMAP_SENT_MAILBOX, default Sent; the SCOUT_IMAP_* settings; no\n'
+    '  SMTP settings) and prints a JSON report like sync\'s: each new message with its thread, the new cursor\n'
+    '  (after_uid) and no bounce fields. It is how a message the owner wrote BY HAND in a mail client reaches\n'
+    '  the base. --sent is the same journal sync reads. A message whose Message-ID is in --sent is one\n'
+    '  scout_mail sent itself, already recorded by soc mail-sent: counted "own send", never written.\n'
+    '  --hand-out PATH writes the matched messages in the shape `soc outbound --file` reads (JSONL, one object\n'
+    '  per line: network, person or address, text, ts, id). A message is written only when In-Reply-To or\n'
+    '  References equals a --sent Message-ID (an address match, an ambiguous match or no match is counted,\n'
+    '  never written), the thread\'s LAST --sent record carrying a "ledger" supplies network and person (a\n'
+    '  ledger without a person gives "address": the first To address, which soc outbound resolves through\n'
+    '  contact points), the text is non-empty, and the Date header parses. ts is that Date in UTC\n'
+    '  (YYYY-MM-DD HH:MM); id is "mailout-" and the first 16 hex digits of the sha256 of the Message-ID, so a\n'
+    '  message met twice is one row. Lines whose id PATH already holds are not added; the file is replaced\n'
+    '  atomically, and only when there is something new. Messages left out are counted on one stderr line.\n'
+    '  PATH must be a UTF-8 file in a writable directory (else exit 3 before any connection) and must differ\n'
+    '  from --sent and --sent-cursor-file (else exit 2). Then: soc outbound --file PATH. One writer at a time.\n'
+    '  The start rules are sync\'s: a first run needs --since or --after-uid (not both); an existing\n'
+    '  --sent-cursor-file ({"uidvalidity": N, "after_uid": N}) is the start and refuses both (exit 2), and\n'
+    '  --uidvalidity never goes with it. Keep it apart from sync\'s --cursor-file: the two folders have their own\n'
+    '  UIDs and UIDVALIDITY. If SCOUT_IMAP_SENT_MAILBOX is the SCOUT_IMAP_MAILBOX, or the server reports another\n'
+    '  UIDVALIDITY, the pass exits 3 (the first before any connection; the cursor file is left as it is).\n'
+    '  Exit: 0 ok, 1 fetch failed, 2 usage, 3 refused (bad --sent, --hand-out or --sent-cursor-file file, Sent\n'
+    '  folder equal to the mailbox, UIDVALIDITY changed, missing IMAP settings), 4 the report was printed but\n'
+    '  --hand-out or --sent-cursor-file could not be written (the cursor is NOT advanced when --hand-out failed).\n'
 )
 
 
@@ -415,26 +446,176 @@ def _sync(args, stdin, stdout, stderr):
     return 0
 
 
-def _check_cursor_file(path):
+def _parse_sent_sync_args(args):
+    """Return (options, None) or (None, error text)."""
+    options = {'sent': None, 'after_uid': 0, 'since': None, 'uidvalidity': None, 'limit': 100,
+               'sent_cursor_file': None, 'hand_out': None}
+    given = set()
+    names = {
+        '--sent': 'sent',
+        '--after-uid': 'after_uid',
+        '--since': 'since',
+        '--uidvalidity': 'uidvalidity',
+        '--limit': 'limit',
+        '--sent-cursor-file': 'sent_cursor_file',
+        '--hand-out': 'hand_out',
+    }
+    position = 0
+    while position < len(args):
+        arg = args[position]
+        if arg not in names:
+            if arg.startswith('--'):
+                return None, 'unknown option %s' % arg
+            return None, 'unexpected argument %s' % arg
+        position += 1
+        if position >= len(args):
+            return None, '%s needs a value' % arg
+        value = args[position]
+        key = names[arg]
+        given.add(key)
+        if key in ('sent_cursor_file', 'hand_out') and not value:
+            return None, '%s needs a path' % arg
+        if key in ('sent', 'sent_cursor_file', 'hand_out'):
+            options[key] = value
+        elif key == 'since':
+            options[key] = _parse_since(value)
+            if options[key] is None:
+                return None, '--since needs a date written YYYY-MM-DD (UTC), e.g. 2026-01-31'
+        else:
+            try:
+                number = int(value)
+            except ValueError:
+                return None, '%s needs a whole number' % arg
+            if number < (1 if key == 'limit' else 0):
+                return None, '%s must be %s' % (arg, 'at least 1' if key == 'limit' else 'not negative')
+            options[key] = number
+        position += 1
+    if options['sent'] is None:
+        return None, '--sent is required'
+    if given >= {'after_uid', 'since'}:
+        return None, '--since cannot be combined with --after-uid: give one start'
+    if options['sent_cursor_file'] is not None and 'uidvalidity' in given:
+        return None, '--sent-cursor-file cannot be combined with --uidvalidity'
+    cursor_exists = options['sent_cursor_file'] is not None and os.path.exists(options['sent_cursor_file'])
+    if cursor_exists and given & {'after_uid', 'since'}:
+        return None, (
+            '--sent-cursor-file %s exists and is the start: --after-uid and --since are for a first run only '
+            '(drop the option, or move the file aside to start again)' % options['sent_cursor_file']
+        )
+    if not cursor_exists and not given & {'after_uid', 'since'}:
+        return None, (
+            'no start: a first run must say where to start, with --since YYYY-MM-DD (UTC) or --after-uid N '
+            '(--after-uid 0 reads the whole Sent folder, on purpose); an existing --sent-cursor-file is the start '
+            'of every later run. Nothing was read'
+        )
+    if options['hand_out'] is not None:
+        others = [options['sent'], options['sent_cursor_file']]
+        target = os.path.realpath(options['hand_out'])
+        if any(other and other != '-' and os.path.realpath(other) == target for other in others):
+            return None, '--hand-out must differ from --sent and --sent-cursor-file'
+    return options, None
+
+
+def _sent_sync(args, stdin, stdout, stderr):
+    options, problem = _parse_sent_sync_args(args)
+    if problem:
+        stderr.write('scout_mail sent-sync: %s\n' % problem)
+        stderr.write(USAGE)
+        return 2
+    try:
+        if options['sent'] == '-':
+            raw = stdin.read()
+        else:
+            with open(options['sent'], encoding='utf-8') as handle:
+                raw = handle.read()
+        sent = parse_sent(json.loads(raw))
+        if options['hand_out']:
+            _check_suppress_out(options['hand_out'], '--hand-out')
+        cursor = None
+        if options['sent_cursor_file']:
+            cursor = _check_cursor_file(options['sent_cursor_file'], '--sent-cursor-file')
+        config = load_imap_config()
+        sent_config(config)  # refuses a Sent folder equal to the inbound mailbox, before any connection
+    except (OSError, ValueError) as error:
+        # json.JSONDecodeError, SentMailboxRefused and ConfigError are ValueErrors too.
+        stderr.write('scout_mail sent-sync refused: %s\n' % error)
+        return 3
+    after_uid, uidvalidity = options['after_uid'], options['uidvalidity']
+    if cursor is not None:
+        uidvalidity, after_uid = cursor['uidvalidity'], cursor['after_uid']
+    try:
+        report = run_sent_pass(
+            config,
+            sent,
+            after_uid=after_uid,
+            uidvalidity=uidvalidity,
+            limit=options['limit'],
+            since=options['since'],
+        )
+    except UidValidityMismatch as error:
+        stderr.write('scout_mail sent-sync refused: %s\n' % error)
+        if cursor is not None:
+            stderr.write(
+                'scout_mail sent-sync: %s is left as it is; move it aside and give --since or --after-uid to start again\n'
+                % options['sent_cursor_file']
+            )
+        return 3
+    except FetchError as error:
+        stderr.write('scout_mail sent-sync failed: %s\n' % error)
+        return 1
+    stdout.write(json.dumps(report, indent=2) + '\n')
+    lines, skipped = hand_lines(report, sent)
+    note = hand_skipped_summary(skipped)
+    if note:
+        stderr.write('scout_mail sent-sync: messages not written%s: %s\n'
+                     % (' to %s' % options['hand_out'] if options['hand_out'] else '', note))
+    if options['hand_out']:
+        try:
+            _record_replies(options['hand_out'], lines, prefix='.hand-out-')
+        except (OSError, ValueError) as error:
+            stderr.write(
+                'scout_mail sent-sync: the report above was produced but %s was NOT updated (%s); '
+                'not recorded: %s\n'
+                % (options['hand_out'], error, ', '.join(line['id'] for line in lines))
+            )
+            if options['sent_cursor_file']:
+                stderr.write('scout_mail sent-sync: the cursor in %s was NOT advanced\n' % options['sent_cursor_file'])
+            return 4
+    if options['sent_cursor_file']:
+        pair = {'uidvalidity': report['uidvalidity'], 'after_uid': report['after_uid']}
+        if cursor != pair:
+            try:
+                _write_text_atomically(options['sent_cursor_file'], json.dumps(pair, indent=2) + '\n', prefix='.cursor-')
+            except (OSError, ValueError) as error:
+                stderr.write(
+                    'scout_mail sent-sync: the report above was produced but %s was NOT updated (%s); '
+                    'store this cursor yourself: %s\n' % (options['sent_cursor_file'], error, json.dumps(pair))
+                )
+                return 4
+    return 0
+
+
+def _check_cursor_file(path, flag='--cursor-file'):
     """Return the stored cursor of `path` as a dict, or None when the file does not exist yet.
 
     Raises OSError or ValueError for a file that is not exactly {"uidvalidity": N, "after_uid": N}
     (non-negative integers, no bool) and for a directory that is missing or not writable. Nothing is created.
+    `flag` names the option in the messages.
     """
     directory = os.path.dirname(os.path.abspath(path))
     if not os.path.isdir(directory):
-        raise ValueError('--cursor-file directory %s does not exist' % directory)
+        raise ValueError('%s directory %s does not exist' % (flag, directory))
     if not os.access(directory, os.W_OK | os.X_OK):
-        raise ValueError('--cursor-file directory %s is not writable' % directory)
+        raise ValueError('%s directory %s is not writable' % (flag, directory))
     if not os.path.exists(path):
         return None
     with open(path, encoding='utf-8') as handle:
         data = json.loads(handle.read())
     if not isinstance(data, dict) or set(data) != {'uidvalidity', 'after_uid'}:
-        raise ValueError('--cursor-file %s must hold one JSON object with exactly "uidvalidity" and "after_uid"' % path)
+        raise ValueError('%s %s must hold one JSON object with exactly "uidvalidity" and "after_uid"' % (flag, path))
     for key, value in data.items():
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError('--cursor-file %s: "%s" must be a non-negative integer' % (path, key))
+            raise ValueError('%s %s: "%s" must be a non-negative integer' % (flag, path, key))
     return data
 
 
@@ -471,7 +652,7 @@ def _record_suppressed(path, addresses):
     _write_text_atomically(path, text + ''.join('%s\n' % address for address in new))
 
 
-def _record_replies(path, lines):
+def _record_replies(path, lines, prefix='.replies-out-'):
     """Append the reply `lines` whose id `path` does not hold yet and replace it atomically.
 
     The existing text is kept as it is. Nothing is written (a missing file is not created) when no line is new.
@@ -482,7 +663,7 @@ def _record_replies(path, lines):
             text = handle.read()
     merged, new = merge_lines(text, lines)
     if new:
-        _write_text_atomically(path, merged, prefix='.replies-out-')
+        _write_text_atomically(path, merged, prefix=prefix)
 
 
 def _write_json_atomically(path, data):
@@ -718,6 +899,8 @@ def main(argv=None, stdin=None, stdout=None, stderr=None, clock=None, sleep=None
         return _send(argv[1:], stdin, stdout, stderr, clock or _now, sleep or time.sleep)
     if argv and argv[0] == 'sync':
         return _sync(argv[1:], stdin, stdout, stderr)
+    if argv and argv[0] == 'sent-sync':
+        return _sent_sync(argv[1:], stdin, stdout, stderr)
     if len(argv) != 2 or argv[0] != 'render':
         stderr.write(USAGE)
         return 2

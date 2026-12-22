@@ -526,6 +526,17 @@ changes and no draft, ledger row or add-on attribution is written. It is a conso
 add-on contract (`contract_version` is unchanged). It is what makes a hand-sent message count as written-to
 in `soc funnel` and `soc leads --untouched`.
 
+`soc outbound --file <path|->` files a JSONL batch of them in one transaction: each line is the flag names without
+dashes (`network` and `text`, exactly one of `person` or `address`, and optionally `ts`, `kind`, `url`, `note`, `id`;
+no campaign, no draft and no add-on). The whole file is validated before the first statement and written in one
+transaction (`on conflict (id) do nothing`, so a re-run answers `inserted: 0`); it answers `{count, inserted,
+results}`. A malformed line (bad JSON, an unknown key, a bad `kind`, an approximate `ts`, both or neither of
+`person`/`address`) is exit 2; a `network` that is not a channel, a person that does not exist and an `address` with no
+contact point are exit 3; either way the line is named on stderr and NOTHING is stored. It cannot be combined with the
+per-message flags (exit 2). It is the door for the file `scout_mail sent-sync --hand-out` writes (`mail/README.md`,
+"Sent-folder pass"), which reads the owner's Sent folder, so a message answered in a mail client reaches the base
+without being typed again. Still a console command: not part of the add-on contract, `contract_version` is unchanged.
+
 `soc waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]` is the other half of
 that worklist: read-only, a JSON array with one row per person WE wrote to who went quiet (`id`, `name`,
 `network`, `channels` (as in `soc people`; a bounced address is still listed there), `status`, then `last_out_ts`, `last_out_id` and `campaign_id` of our latest message, `last_sent_at`
@@ -674,7 +685,7 @@ after the order; the filters are ANDed. `--network <n>` keeps a person filed on 
 `stage_at` (sent draft or hand-sent interaction) and no suppressed contact point, so `soc leads --stage connected --untouched` is "accepted and not
 written to"; a lead with a bounced or opted-out contact point is listed without it (`suppressed: true`) so that
 an opt-out is never offered for a first message. A draft sent before the lead reached its current stage (a connection request, for a `connected`
-lead) is not a touch of this stage. **Limit:** "written to" is `drafts.sent_at` plus `hand_sent_since_stage`. **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by `soc outbound`, or by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary. Storage readout only; not part of the add-on contract.
+lead) is not a touch of this stage. **Limit:** "written to" is `drafts.sent_at` plus `hand_sent_since_stage`. **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by `soc outbound`, in a batch by `soc outbound --file` from `scout_mail sent-sync`, or by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary. Storage readout only; not part of the add-on contract.
 
 `soc funnel [--stage <s>] [--blocker <b>] [--limit <n>]` is read-only and answers "where does everyone stand, and what
 is holding each one" in one read, replacing the by-hand join of `people --unresearched`, `queue`, `leads` and
@@ -705,7 +716,7 @@ ONE value per lead, the first match of this table, evaluated in SQL:
 `waiting_on_them` is one value, listed in `counts` where the table first yields it (row 3). An approved draft is **held for the recipient** when its campaign (`drafts.campaign_id`) has both `send_from_hour` and `send_until_hour`, `people.timezone` is a zone name the database knows, and the hour now in that zone is outside `[send_from_hour, send_until_hour)` (until exclusive, as the campaign rule; `send_days` is not applied; the clock is the database's). A draft with no campaign, a campaign without hours, or an unknown zone name is never held, and a person with any approved draft that is not held stays `approved_not_sent`. This is a **read**: the hand-out (`soc approved`) still judges the campaign window in the campaign's own zone and is unchanged, and the add-on's runner still decides the send. The recipient's hours are the campaign's hour band read in the recipient's zone; no per-person working hours exist. `out_without_draft` is the
 all-time number of the person's `out` interactions with no `draft_id` (a message sent by hand): information only.
 `hand_sent_since_stage` is the number of those whose `ts` is a real minute-precision stamp at or after `stage_at`; it
-feeds the blocker, so a hand-sent message counts as written-to (`needs_reply` and `suppressed` still win). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by `soc outbound`, or by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary.
+feeds the blocker, so a hand-sent message counts as written-to (`needs_reply` and `suppressed` still win). **Hand-sent messages:** a message sent by hand is seen ONLY if it was recorded as an `out` interaction with no draft (written by `soc outbound`, in a batch by `soc outbound --file` from `scout_mail sent-sync`, or by import); a hand-sent message that was never recorded is invisible to any database read. Only a real stamp counts (`YYYY-MM-DD`, a space or `T`, `HH:MM`): an approximate `~` stamp is never counted. `ts` is read as the UTC stamp the console itself writes, minute precision and inclusive, so an operator who imports local-time stamps shifts the boundary.
 Storage readout only; not part of the add-on contract, so `contract_version` is untouched.
 
 `soc due-back [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--network <n>] [--limit <n>]` is read-only and answers "who is due back in
