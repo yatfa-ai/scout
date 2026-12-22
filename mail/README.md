@@ -128,6 +128,22 @@ PYTHONPATH=mail python3 -m scout_mail send batch.json --send --limit 3 --min-gap
 
 The batch comes from `node bin/soc.mjs mail-batch --from <address> --subject <subject>` (read-only: one item per approved `email` draft the hand-out serves, each with a `ledger` and the person's one active email address; a draft it cannot complete is refused on stderr and left out, exit 3), so `node bin/soc.mjs mail-batch --from a@b.c --subject s | PYTHONPATH=mail python3 -m scout_mail send -` is a dry run of it.
 
+The pass's `--sent-out sent.json` journal is what records the send in the base. After a real pass, run
+`node bin/soc.mjs mail-sent --file sent.json` (`--file -` reads stdin): for each entry it marks the draft
+named by `ledger.draft` as sent through the same write `soc sent` makes, with the journal's `sent_at` as
+the send time and `sent_url` = `mid:` + the Message-ID without its angle brackets, so `soc approved` and
+`soc mail-batch` stop offering it. A draft already recorded with that Message-ID is `already` (re-running
+a file writes nothing). An entry it cannot place (no `ledger.draft`, no such draft, a draft that is no
+longer `approved`, a different `sent_url`, a `ledger.network` or `ledger.person` that disagrees with the
+draft, an unparseable `sent_at`) is listed in `refused` with its Message-ID and recipients and never
+guessed; the others are still recorded, in one transaction. It prints `{count, recorded, already,
+refused}`; exit 0 when every entry is recorded or already, 3 when any is refused, 2 for an unusable file:
+
+```sh
+node bin/soc.mjs mail-batch --from a@b.c --subject s | PYTHONPATH=mail python3 -m scout_mail send - --send --sent-out sent.json
+node bin/soc.mjs mail-sent --file sent.json
+```
+
 To suppress what the ledger knows, regenerate the file from it before each pass:
 
 ```sh

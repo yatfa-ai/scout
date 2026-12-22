@@ -406,6 +406,41 @@ async function resolveDraftReplies(client, ids) {
   };
 }
 
+// The three writes that make a draft `sent`, shared by `soc sent` and `soc mail-sent` so the two cannot
+// drift: the drafts update, the ledger row and the out-interaction (`on conflict (id) do nothing`).
+// `cli` is the caller's transaction connection and `d` the draft row it already locked `for update`;
+// the status guard and the retry check stay with the caller, which knows what a repeat means for it.
+// `sentAt` is the moment the message went out as a Date, and BOTH `drafts.sent_at` and the minute stamp
+// (ledger.at, the interaction's ts and its id date) are taken from it. `null` means "now": `drafts.sent_at`
+// is then the database's now() and the stamp the process clock, exactly what `soc sent` has always
+// written. `id` is the draft id as the caller spelled it (default: the row's own), kept so `soc sent`'s
+// interaction id stays byte-identical. Returns the interaction id.
+async function recordSent(cli, d, { id = d.id, url, sentAt, outcome, addon }) {
+  await cli.query(`update drafts set status = 'sent', sent_at = coalesce($3::timestamptz, now()), sent_url = $2 where id = $1`,
+    [id, url, sentAt === null ? null : sentAt.toISOString()]);
+  const stamp = (sentAt ?? new Date()).toISOString().slice(0, 16).replace('T', ' ');
+  await cli.query(`insert into ledger (at, network, topic, url, outcome, addon) values ($1,$2,$3,$4,$5,$6)`,
+    [stamp, d.network, (d.target_note || d.body).slice(0, 140), url, outcome, addon]);
+  const iid = `${d.network.slice(0, 2)}-${stamp.slice(0, 10).replaceAll('-', '')}-d${id}`;
+  // `campaign_id` is the draft's own (`d` is the locked row), written in this statement so the out row
+  // names its campaign without a join through `draft_id`; NULL for a draft filed before campaigns existed.
+  await cli.query(`insert into interactions (id, ts, network, direction, kind, person, post_url, parent_url, text, draft_id, addon, campaign_id)
+           values ($1,$2,$3,'out',$4,$5,$6,$7,$8,$9,$10,$11) on conflict (id) do nothing`,
+    [iid, stamp, d.network, d.kind, d.target_person, url, d.target_url, d.body, id, addon, d.campaign_id ?? null]);
+  return iid;
+}
+
+// `soc mail-sent`: the sent_url of a message scout_mail sent, `mid:` + its Message-ID with the angle
+// brackets stripped (RFC 2392 message-id URL). A convention chosen here; change it in this one line.
+// The journal's `sent_at` is exactly YYYY-MM-DDTHH:MM:SSZ (scout_mail's format_sent_at); anything else,
+// or a date that does not exist (Feb 30), is null.
+const mailSentUrl = messageId => 'mid:' + messageId.trim().replace(/^<|>$/g, '');
+function parseMailSentAt(v) {
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(v)) return null;
+  const t = new Date(v);
+  return Number.isNaN(t.getTime()) || t.toISOString().slice(0, 19) + 'Z' !== v ? null : t;
+}
+
 // `--address <a>` / a line's `address`: "this reply came from <a> on the report's network". It is only
 // a way to NAME the person `--person` takes: the (network, address) pair is resolved through
 // `contact_points` (one person per (channel, lower(address)), so at most one row), and the resolved
@@ -1518,17 +1553,7 @@ const commands = {
           process.exit(3);
         }
       }
-      await cli.query(`update drafts set status = 'sent', sent_at = now(), sent_url = $2 where id = $1`, [id, url]);
-      const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-      await cli.query(`insert into ledger (at, network, topic, url, outcome, addon) values ($1,$2,$3,$4,$5,$6)`,
-        [stamp, d.network, (d.target_note || d.body).slice(0, 140), url, flag('outcome'), addon]);
-      const iid = `${d.network.slice(0, 2)}-${stamp.slice(0, 10).replaceAll('-', '')}-d${id}`;
-      // `campaign_id` is the draft's own (`d` is the locked row read above), written in this statement
-      // so the out row names its campaign without a join through `draft_id`; NULL for a draft filed
-      // before campaigns existed.
-      await cli.query(`insert into interactions (id, ts, network, direction, kind, person, post_url, parent_url, text, draft_id, addon, campaign_id)
-               values ($1,$2,$3,'out',$4,$5,$6,$7,$8,$9,$10,$11) on conflict (id) do nothing`,
-        [iid, stamp, d.network, d.kind, d.target_person, url, d.target_url, d.body, id, addon, d.campaign_id ?? null]);
+      const iid = await recordSent(cli, d, { id, url, sentAt: null, outcome: flag('outcome'), addon });
       await cli.query('commit');
       out({ id: Number(id), status: 'sent', interaction: iid });
     } catch (e) {
@@ -1537,6 +1562,91 @@ const commands = {
     } finally {
       cli.release();
     }
+  },
+
+  // soc mail-sent --file <path|->
+  //
+  // The way back from `scout_mail send --sent-out <journal>`: records each journal entry
+  // ({thread, message_id, to, ledger?, sent_at}) against its draft, so a message that went out stops
+  // being `approved` (and so stops being offered by `soc approved` / `soc mail-batch`) and `drafts.sent_at`
+  // is when it LEFT, not when someone ran `soc sent`:
+  //   soc mail-batch ... | scout_mail send - --send --sent-out sent.json; soc mail-sent --file sent.json
+  // `--file -` is stdin. Console only: not in CONTRACT_FLAGS, `contract_version` untouched.
+  //
+  // The draft is `ledger.draft`; the entry's `thread` is not trusted. Per entry, through the SAME write
+  // `soc sent` makes (recordSent): drafts.status = 'sent', sent_at = the journal's `sent_at`, sent_url =
+  // `mid:` + the Message-ID without its angle brackets (RFC 2392 -- a convention, one line to change:
+  // mailSentUrl), the ledger row and the out-interaction, whose minute stamp is the journal's UTC time.
+  // A draft already `sent` with that same sent_url is `already` and nothing is written (the scout-244
+  // retry contract), so re-running a file is a no-op.
+  //
+  // Refused, never guessed (the shape of `soc mail-batch`): an entry with no `ledger.draft`, no
+  // message_id or an unparseable `sent_at` (exactly YYYY-MM-DDTHH:MM:SSZ, a real date); a draft that
+  // does not exist; a draft that is not `approved` (revised, skipped or failed since: a human decides,
+  // it is NEVER forced to sent); a `sent` draft with a different sent_url; a `ledger.network` or
+  // `ledger.person` that disagrees with the draft's network / target_person. Refusals are listed and the
+  // rest are applied, in ONE transaction (each draft locked `for update`, the connection the frame of
+  // `soc sent`), so a database failure rolls the whole file back and the re-run is safe.
+  // Prints {count, recorded, already, refused: [{message_id, reason, to, draft?, ...}]}; exit 0 when every
+  // entry is recorded or already, 3 when any is refused (the complete result is still on stdout), 2 for
+  // a missing or unreadable --file or a journal that is not a list of objects (nothing is written).
+  async 'mail-sent'() {
+    const file = need(flag('file'), '--file <path|->');
+    let raw;
+    try { raw = fs.readFileSync(file === '-' ? 0 : file, 'utf8'); }
+    catch (e) { console.error(`--file ${file === '-' ? '(stdin)' : file}: ${e.message}`); process.exit(2); }
+    let entries;
+    try { entries = JSON.parse(raw.replace(/^\uFEFF/, '')); }
+    catch (e) { console.error(`--file: not valid JSON (${e.message})`); process.exit(2); }
+    if (!Array.isArray(entries) || entries.some(e => e === null || typeof e !== 'object' || Array.isArray(e))) {
+      console.error('--file: expected a JSON list of objects (the `scout_mail send --sent-out` journal)');
+      process.exit(2);
+    }
+    const result = { count: entries.length, recorded: 0, already: 0, refused: [] };
+    if (!entries.length) return out(result);
+    const cli = await db.pool.connect();
+    try {
+      await cli.query('begin');
+      for (const e of entries) {
+        const mid = typeof e.message_id === 'string' ? e.message_id : null;
+        const refuse = (reason, more = {}) => result.refused.push({
+          message_id: e.message_id ?? null, reason, to: e.to ?? null, ...more });
+        const l = e.ledger !== null && typeof e.ledger === 'object' && !Array.isArray(e.ledger) ? e.ledger : {};
+        if (typeof l.draft !== 'string' || !DRAFT_ID_SHAPE.test(l.draft)) {
+          refuse(l.draft === undefined ? 'no ledger.draft: the draft this entry belongs to is not named' : 'ledger.draft is not a draft id', { draft: l.draft ?? null });
+          continue;
+        }
+        const draft = normalizeDraftId(l.draft);
+        const url = mid === null ? null : mailSentUrl(mid);
+        if (url === null || url === 'mid:') { refuse('no message_id', { draft }); continue; }
+        const sentAt = parseMailSentAt(e.sent_at);
+        if (sentAt === null) { refuse(`unparseable sent_at ${JSON.stringify(e.sent_at ?? null)}: expected YYYY-MM-DDTHH:MM:SSZ`, { draft }); continue; }
+        const d = (await cli.query(`select * from drafts where id = $1 for update`, [draft])).rows[0] ?? null;
+        if (!d) { refuse('no such draft', { draft }); continue; }
+        if (l.network !== undefined && l.network !== d.network) {
+          refuse(`ledger.network ${JSON.stringify(l.network)} disagrees with the draft's network ${JSON.stringify(d.network)}`, { draft }); continue;
+        }
+        if (l.person !== undefined && l.person !== d.target_person) {
+          refuse(`ledger.person ${JSON.stringify(l.person)} disagrees with the draft's target_person ${JSON.stringify(d.target_person)}`, { draft }); continue;
+        }
+        if (d.status === 'sent') {
+          if (d.sent_url === url) result.already++;
+          else refuse(`draft is already sent with a different sent_url (${JSON.stringify(d.sent_url)})`, { draft });
+          continue;
+        }
+        if (d.status !== 'approved') { refuse(`draft has status "${d.status}", not approved: a human decides, it is not forced to sent`, { draft }); continue; }
+        await recordSent(cli, d, { url, sentAt, outcome: null, addon: null });
+        result.recorded++;
+      }
+      await cli.query('commit');
+    } catch (e) {
+      await cli.query('rollback').catch(() => {});
+      throw e;
+    } finally {
+      cli.release();
+    }
+    out(result);
+    if (result.refused.length) process.exitCode = 3;
   },
 
   // soc failed <id> --reason "..." [--addon <name>]   — an approved draft whose send attempt did NOT go out
@@ -3328,7 +3438,7 @@ const commands = {
   channels   read-only JSON array of the channel vocabulary, ordered by name: name, label, created_at (vocabulary only: a channel is a place a record belongs to, never a promise that something can send there; not part of the add-on contract)
   channel --name <n> [--label <text>]   add a channel or relabel one (idempotent upsert on name; vocabulary only: a channel is a place a record belongs to, never a promise that something can send there, and nothing sends on it): --name must be [a-z][a-z0-9_-]*, --label defaults to the name on a new channel; a re-run without --label changes nothing, with --label it relabels, the name never changes; prints name, label, created_at and inserted; a missing --name, a bad name or a trailing --label is exit 2 and writes nothing; once added, the channel is accepted by contact --channel and template --network; not part of the add-on contract
   mail-batch --from <address> --subject <subject>   read-only: the JSON batch \`scout_mail send -\` reads, one item per approved email draft the hand-out serves ({id, approved, thread, ledger {network, person, draft}, spec {from, to, subject, body_text}}); a draft with no target_person, of kind post or thread, or whose person has not exactly one active email contact point is refused on stderr and left out (exit 3, the complete items still on stdout); --from and --subject are passed through verbatim; sends nothing (console only, not part of the add-on contract)
-  suppressed [--channel <c>]   read-only plain text, not JSON: the bounced and opted_out contact addresses of a channel (default email), lowercase, sorted, one per line, nothing when there are none -- the file for \`scout_mail send --suppress-file\`; an address that file's reader would misread (whitespace, a control character, a leading #) is exit 3 naming the contact point ids, with nothing printed; a bad --channel is exit 2
+  mail-sent --file <path|->   the way back from \`scout_mail send --sent-out\`: read that journal (a JSON list of {thread, message_id, to, ledger, sent_at}) and record each entry against the draft \`ledger.draft\` names, the way \`soc sent\` does (status sent, the ledger row and the out-interaction) but with the journal's sent_at as the send time and sent_url = mid:<Message-ID without angle brackets>; a draft already sent with that url is \`already\` and nothing is written; an entry with no ledger.draft, no message_id or an unparseable sent_at, a missing draft, a draft that is not approved, a sent draft with another url, or a ledger.network / ledger.person that disagrees with the draft is listed in refused and never guessed, the rest applied in one transaction; prints JSON {count, recorded, already, refused: [{message_id, reason, to, draft}]}, exit 0 when every entry is recorded or already, 3 when any is refused (complete result still on stdout), 2 for a missing or unreadable --file or a journal that is not a list of objects; console only, not part of the add-on contract\n  suppressed [--channel <c>]   read-only plain text, not JSON: the bounced and opted_out contact addresses of a channel (default email), lowercase, sorted, one per line, nothing when there are none -- the file for \`scout_mail send --suppress-file\`; an address that file's reader would misread (whitespace, a control character, a leading #) is exit 3 naming the contact point ids, with nothing printed; a bad --channel is exit 2
   bounced --file <path|-> [--channel <c>] [--reason <text>]   the way back from \`scout_mail sync --suppress-out\`: read that file (one address per line, blank and # lines skipped, lowercased) and set every matching \`active\` contact point of the channel (default email) to bounced with the reason (default "permanent bounce recorded by scout_mail sync"); a bounced one is left as it is, an opted_out one is never overwritten, an address with no contact point is listed and nothing is created; prints JSON {channel, count, updated, already, opted_out, unknown}, exit 0 whenever the file was readable, one transaction, a re-run answers updated 0; a missing --file, a bad --channel, an unreadable file or an address with whitespace or a control character is exit 2 before any query
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);
   },
