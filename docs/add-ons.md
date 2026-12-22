@@ -543,7 +543,7 @@ nothing. A line without an `id` gets the same derived id the flag form gives the
 reply reported once with flags and once in a file is one row. That derived id carries the minute, so
 give every line its own `id` when a retry may come more than a minute later.
 
-A mailbox is one source of such a file: `scout_mail sync --replies-out r.jsonl` writes the matched replies as these lines (`id` is `mail-` and a hash of the Message-ID, so a replay stores nothing twice), and `soc inbound --file r.jsonl` files them; the `network`, `person`, `draft` and `url` come from the `ledger` the send item carried, and `soc inbound` is the judge of them (see `mail/README.md`, "Sync pass").
+A mailbox is one source of such a file: `scout_mail sync --replies-out r.jsonl` writes the matched replies as these lines (`id` is `mail-` and a hash of the Message-ID, so a replay stores nothing twice), and `soc inbound --file r.jsonl` files them; the `network`, `person`, `draft` and `url` come from the `ledger` the send item carried, and `soc inbound` is the judge of them (see `mail/README.md`, "Sync pass"). `examples/mail-sync-addon.mjs` runs the pair as one unattended pass a cron line can schedule (docs/writing-an-add-on.md, "A third example: the mailbox loop").
 
 ## Importers and enrichers
 
