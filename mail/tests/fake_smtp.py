@@ -5,7 +5,9 @@ the AUTH handler answers XOAUTH2 in the one-line form smtplib sends -- the base6
 string on the AUTH line itself -- or, on a mismatch, the provider failure flow: a base64 error
 continuation, one more client line (whatever smtplib sends for it -- the fake does not validate
 it), then 535, echoing the client's answer back in the refusal when `echo_token` is set. Token
-mode expects the SASL user in `credentials[0]` (the password slot is unused there).
+mode expects the SASL user in `credentials[0]` (the password slot is unused there). `token` may also be
+a list, tuple or set of tokens, any of which authenticates (a pass that fetches a fresh token per chunk);
+each session's `auth_answers` lists the base64 AUTH answers the client sent.
 """
 
 import base64
@@ -20,7 +22,8 @@ class _Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         server = self.server
-        session = {'commands': [], 'messages': [], 'rcpt': [], 'refused': [], 'sender': None, 'mail_lines': []}
+        session = {'commands': [], 'messages': [], 'rcpt': [], 'refused': [], 'sender': None, 'mail_lines': [],
+                   'auth_answers': []}
         server.sessions.append(session)
         authed = not server.credentials and server.token is None
         self.reply('220 fake.local ESMTP')
@@ -47,12 +50,17 @@ class _Handler(socketserver.StreamRequestHandler):
                     if server.token is None:
                         self.reply('504 5.5.4 mechanism not supported')
                         continue
-                    expected = base64.b64encode(
-                        b'user=%s\x01auth=Bearer %s\x01\x01'
-                        % (server.credentials[0].encode('utf-8'), server.token.encode('utf-8'))
-                    ).decode('ascii')
+                    tokens = [server.token] if isinstance(server.token, str) else list(server.token)
+                    expected = [
+                        base64.b64encode(
+                            b'user=%s\x01auth=Bearer %s\x01\x01'
+                            % (server.credentials[0].encode('utf-8'), token.encode('utf-8'))
+                        ).decode('ascii')
+                        for token in tokens
+                    ]
                     answer = fields[2] if len(fields) > 2 else ''
-                    if answer == expected:
+                    session['auth_answers'].append(answer)
+                    if answer in expected:
                         authed = True
                         self.reply('235 2.7.0 ok')
                     else:
