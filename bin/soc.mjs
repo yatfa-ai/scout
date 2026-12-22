@@ -686,6 +686,30 @@ const HAND_SENT_SINCE_STAGE = `(select count(*)::int from interactions hs
                          and replace(left(hs.ts, 16), 'T', ' ') collate "C"
                              >= to_char(l.stage_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI'))`;
 
+// THE HAND-OUT SELECT, one statement read by BOTH `soc approved` and `soc mail-batch`, so the batch is
+// by construction a subset of the handed-out rows. The comments at commands.approved explain each
+// predicate. `outerWhere` is an extra predicate on the OUTER select, AFTER the windowed balance trim:
+// the trim numbers each campaign's approved drafts of EVERY network, so a filter here (e.g.
+// `r.network = 'email'`) picks from the rows `soc approved` hands out and never changes what the
+// campaign's cap, gap, send window or ramp count. A constant, never operator input.
+function handoutSql(outerWhere = null) {
+  return `select ${HANDOUT_KEYS.map(k => 'r.' + k).join(', ')}
+                   from (select ${HANDOUT_KEYS.map(k => 'd.' + k).join(', ')},
+                                d.approved_at, c.daily_cap, c.min_gap_min, p.sent_24h, p.mins_since_last,
+                                -- THE RAMP: CAMPAIGN_EFFECTIVE_CAP_SQL, shared with soc pace --campaign.
+                                ${CAMPAIGN_EFFECTIVE_CAP_SQL} as effective_cap,
+                                row_number() over (partition by d.campaign_id order by d.approved_at, d.id) as rn
+                           from drafts d left join campaigns c on c.id = d.campaign_id
+                           left join (${CAMPAIGN_PACE_SQL}) p on p.campaign_id = d.campaign_id
+                          where d.status = 'approved' and (c.id is null or c.status = 'active')
+                            -- THE SEND WINDOW: CAMPAIGN_SEND_WINDOW_SQL, shared with soc pace --campaign.
+                            and ${CAMPAIGN_SEND_WINDOW_SQL}) r
+                  where (r.daily_cap is null or r.rn <= r.effective_cap - coalesce(r.sent_24h, 0))
+                    and (r.min_gap_min is null or r.mins_since_last is null or r.mins_since_last >= r.min_gap_min)
+                    ${outerWhere ? 'and ' + outerWhere : ''}
+                  order by r.approved_at`;
+}
+
 const commands = {
   async migrate() {
     const sql = fs.readFileSync(path.join(db.root, 'schema.sql'), 'utf8');
@@ -1041,20 +1065,73 @@ const commands = {
     // Nothing is written, and withholding everything is an EMPTY QUEUE at exit 0 -- the same shape
     // as the lifecycle clause above, and the reason the output keys, order and exit code are
     // unchanged. The reports are never gated: a send that already happened must stay recordable.
-    out(await q(`select ${HANDOUT_KEYS.map(k => 'r.' + k).join(', ')}
-                   from (select ${HANDOUT_KEYS.map(k => 'd.' + k).join(', ')},
-                                d.approved_at, c.daily_cap, c.min_gap_min, p.sent_24h, p.mins_since_last,
-                                -- THE RAMP: CAMPAIGN_EFFECTIVE_CAP_SQL, shared with soc pace --campaign.
-                                ${CAMPAIGN_EFFECTIVE_CAP_SQL} as effective_cap,
-                                row_number() over (partition by d.campaign_id order by d.approved_at, d.id) as rn
-                           from drafts d left join campaigns c on c.id = d.campaign_id
-                           left join (${CAMPAIGN_PACE_SQL}) p on p.campaign_id = d.campaign_id
-                          where d.status = 'approved' and (c.id is null or c.status = 'active')
-                            -- THE SEND WINDOW: CAMPAIGN_SEND_WINDOW_SQL, shared with soc pace --campaign.
-                            and ${CAMPAIGN_SEND_WINDOW_SQL}) r
-                  where (r.daily_cap is null or r.rn <= r.effective_cap - coalesce(r.sent_24h, 0))
-                    and (r.min_gap_min is null or r.mins_since_last is null or r.mins_since_last >= r.min_gap_min)
-                  order by r.approved_at`));
+    out(await q(handoutSql()));
+  },
+
+  // soc mail-batch --from <address> --subject <subject>
+  //
+  // READ-ONLY. Prints the batch `scout_mail send -` reads (mail/README.md "Send pass") for the approved
+  // `email` drafts the hand-out serves. Scout sends nothing and opens no socket; the send stays in
+  // scout_mail:
+  //   soc mail-batch --from a@b.c --subject s | PYTHONPATH=mail python3 -m scout_mail send - --send --sent-out sent.json
+  // Every item carries a `ledger` {network, person, draft}, so each journal record the pass writes
+  // lets `sync --replies-out` attach a reply to the person and the draft without hand matching.
+  //
+  // Selection is handoutSql -- the SAME statement `soc approved` runs -- with `r.network = 'email'`
+  // on the OUTER select, so a paused campaign, a shut send window, the daily cap, the gap and the
+  // ramp withhold a draft exactly as they do for `soc approved`, and those limits keep counting the
+  // campaign's sends of every network. An item is
+  //   {id, approved: true, thread, ledger: {network, person, draft}, spec: {from, to: [address], subject, body_text}}
+  // with id, thread and ledger.draft the draft id as a STRING. --from and --subject are
+  // per-invocation input passed through verbatim (drafts carries no subject and Scout stores no
+  // sender identity); the draft body goes out as written, no placeholder is rendered.
+  //
+  // A draft the builder cannot complete is REFUSED, never guessed: it prints on stderr with its id
+  // and the reason and does not enter the batch. Reasons: no target_person; kind post or thread (own
+  // content, not a message to someone); the person has no active email contact point, or several
+  // (contact_points are unique per address, not per person, and the recipient is not chosen for the
+  // operator). Exit 0 when every handed-out email draft became an item, 3 when any was refused (stdout
+  // still carries the complete items, the shape of `soc template render`), 2 for a missing --from or
+  // --subject. Not in CONTRACT_FLAGS: an operator console command, like `soc suppressed`.
+  async 'mail-batch'() {
+    const from = need(flag('from'), '--from <address>');
+    const subject = need(flag('subject'), '--subject <subject>');
+    if (from.trim() === '' || subject.trim() === '') {
+      console.error('required: --from <address> and --subject <subject> must not be blank');
+      process.exit(2);
+    }
+    const rows = await q(handoutSql("r.network = 'email'"));
+    const people = [...new Set(rows.map(r => r.target_person).filter(p => p !== null))];
+    const addresses = new Map();
+    if (people.length) {
+      for (const c of await q(
+        `select person, address from contact_points
+          where channel = 'email' and status = 'active' and person = any($1::text[]) order by id`, [people])) {
+        if (!addresses.has(c.person)) addresses.set(c.person, []);
+        addresses.get(c.person).push(c.address);
+      }
+    }
+    const items = [];
+    let refused = 0;
+    const refuse = (r, why) => { refused++; console.error(`refused draft ${r.id}: ${why}`); };
+    for (const r of rows) {
+      if (r.target_person === null) { refuse(r, 'no target_person (address it with soc address first)'); continue; }
+      if (r.kind === 'post' || r.kind === 'thread') { refuse(r, `kind "${r.kind}" is own content, not a message to a person`); continue; }
+      const to = addresses.get(r.target_person) ?? [];
+      if (to.length !== 1) {
+        refuse(r, to.length === 0
+          ? `person ${r.target_person} has no active email contact point`
+          : `person ${r.target_person} has ${to.length} active email contact points (${to.join(', ')}); exactly one is required`);
+        continue;
+      }
+      items.push({
+        id: String(r.id), approved: true, thread: String(r.id),
+        ledger: { network: r.network, person: r.target_person, draft: String(r.id) },
+        spec: { from, to, subject, body_text: r.body },
+      });
+    }
+    out(items);
+    if (refused > 0) process.exitCode = 3;
   },
 
   // soc addons — the registry, ordered by name
@@ -3250,6 +3327,7 @@ const commands = {
   merge-person --from <id> --into <id>   put a person filed twice back into ONE row (console only, not part of the add-on contract; nothing is sent): in one transaction every contact point, draft (target_person), interaction, question (asker), post and the lead of --from move to --into, --from's attributes are laid under --into's (an --into key wins) and --from's row is deleted; --into's name, profile, status, research columns and addon are kept and --from's other column values are dropped with its row; --from's network contact point is filed on --into first unless that address is already held; both people having a lead is exit 3 naming both leads and nothing is written; a missing flag or --from equal to --into is exit 2; an unknown person is exit 3; not idempotent (a re-run is exit 3 no such person <from>); interaction ids already minted keep their value, and because they are content hashes that include the person, a re-sent identical report naming the old id is refused as an unknown person, not deduped; prints {from, into, moved: {contact_points, drafts, interactions, questions, posts, leads}, attributes_merged}
   channels   read-only JSON array of the channel vocabulary, ordered by name: name, label, created_at (vocabulary only: a channel is a place a record belongs to, never a promise that something can send there; not part of the add-on contract)
   channel --name <n> [--label <text>]   add a channel or relabel one (idempotent upsert on name; vocabulary only: a channel is a place a record belongs to, never a promise that something can send there, and nothing sends on it): --name must be [a-z][a-z0-9_-]*, --label defaults to the name on a new channel; a re-run without --label changes nothing, with --label it relabels, the name never changes; prints name, label, created_at and inserted; a missing --name, a bad name or a trailing --label is exit 2 and writes nothing; once added, the channel is accepted by contact --channel and template --network; not part of the add-on contract
+  mail-batch --from <address> --subject <subject>   read-only: the JSON batch \`scout_mail send -\` reads, one item per approved email draft the hand-out serves ({id, approved, thread, ledger {network, person, draft}, spec {from, to, subject, body_text}}); a draft with no target_person, of kind post or thread, or whose person has not exactly one active email contact point is refused on stderr and left out (exit 3, the complete items still on stdout); --from and --subject are passed through verbatim; sends nothing (console only, not part of the add-on contract)
   suppressed [--channel <c>]   read-only plain text, not JSON: the bounced and opted_out contact addresses of a channel (default email), lowercase, sorted, one per line, nothing when there are none -- the file for \`scout_mail send --suppress-file\`; an address that file's reader would misread (whitespace, a control character, a leading #) is exit 3 naming the contact point ids, with nothing printed; a bad --channel is exit 2
   bounced --file <path|-> [--channel <c>] [--reason <text>]   the way back from \`scout_mail sync --suppress-out\`: read that file (one address per line, blank and # lines skipped, lowercased) and set every matching \`active\` contact point of the channel (default email) to bounced with the reason (default "permanent bounce recorded by scout_mail sync"); a bounced one is left as it is, an opted_out one is never overwritten, an address with no contact point is listed and nothing is created; prints JSON {channel, count, updated, already, opted_out, unknown}, exit 0 whenever the file was readable, one transaction, a re-run answers updated 0; a missing --file, a bad --channel, an unreadable file or an address with whitespace or a control character is exit 2 before any query
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);
