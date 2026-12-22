@@ -21,6 +21,11 @@
 //                 UIDVALIDITY are not the mailbox's), MAIL_HAND_OUT where `scout_mail sent-sync --hand-out` writes the
 //                 messages the owner answered BY HAND and `soc outbound --file` reads them (a file of its own).
 //                 Without both, nothing below changes
+//   MAIL_UNRECORDED_OUT   optional, and only with that pair (it is part of the Sent pass): where `sent-sync --unrecorded-out`
+//                 writes the hand-sent messages NO thread header matches, and `soc unrecorded --file` reads them (a
+//                 file of its own). That call only FLAGS them against the contact points (nothing is filed on a
+//                 guess); the add-on prints how many await the owner and the commands that decide, and never
+//                 calls `soc unrecorded confirm` or `dismiss`
 //   MAIL_PYTHON   optional: the interpreter, default python3
 // The mailbox itself is configured the way scout_mail reads it: SCOUT_IMAP_* in the inherited
 // environment (never in this file; the Sent folder is SCOUT_IMAP_SENT_MAILBOX, which must not be the mailbox). DATABASE_URL is not read here either: `soc` takes it from the
@@ -33,17 +38,22 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const { SCOUT_DIR, ADDON_NAME, MAIL_SENT, MAIL_CURSOR, MAIL_REPLIES, MAIL_SUPPRESS, MAIL_SENT_CURSOR, MAIL_HAND_OUT } = process.env;
+const { SCOUT_DIR, ADDON_NAME, MAIL_SENT, MAIL_CURSOR, MAIL_REPLIES, MAIL_SUPPRESS, MAIL_SENT_CURSOR, MAIL_HAND_OUT, MAIL_UNRECORDED_OUT } = process.env;
 const MAIL_PYTHON = process.env.MAIL_PYTHON || 'python3';
 for (const name of ['SCOUT_DIR', 'ADDON_NAME', 'MAIL_SENT', 'MAIL_CURSOR', 'MAIL_REPLIES'])
   if (!process.env[name]) { console.error(`required: ${name}`); process.exit(2); }
+// MAIL_UNRECORDED_OUT belongs to the Sent pass: alone it has nothing to read it.
+if (MAIL_UNRECORDED_OUT && !(MAIL_SENT_CURSOR && MAIL_HAND_OUT)) {
+  console.error('required with MAIL_SENT_CURSOR and MAIL_HAND_OUT: MAIL_UNRECORDED_OUT (the unrecorded-send file is part of the Sent folder pass)');
+  process.exit(2);
+}
 // The second pass (the Sent folder) is optional, but its two variables are one decision.
 const SENT_PASS = Boolean(MAIL_SENT_CURSOR || MAIL_HAND_OUT);
 if (SENT_PASS) {
   for (const name of ['MAIL_SENT_CURSOR', 'MAIL_HAND_OUT'])
     if (!process.env[name]) { console.error(`required with ${name === 'MAIL_SENT_CURSOR' ? 'MAIL_HAND_OUT' : 'MAIL_SENT_CURSOR'}: ${name} (the Sent folder pass needs both)`); process.exit(2); }
   // Two passes must never share a file: a cursor read as another's, or lines written into the journal.
-  const files = { MAIL_SENT, MAIL_CURSOR, MAIL_REPLIES, MAIL_SUPPRESS, MAIL_SENT_CURSOR, MAIL_HAND_OUT };
+  const files = { MAIL_SENT, MAIL_CURSOR, MAIL_REPLIES, MAIL_SUPPRESS, MAIL_SENT_CURSOR, MAIL_HAND_OUT, MAIL_UNRECORDED_OUT };
   const seen = new Map();
   for (const [name, file] of Object.entries(files)) {
     if (!file) continue;
@@ -137,9 +147,12 @@ if (hasReplies) {
 //     an unknown person — stores nothing, and the run stops non-zero).
 let handFiled = null;
 let sentReport = null;
+let flagged = null;   // soc unrecorded --file's answer, with MAIL_UNRECORDED_OUT
+let awaiting = null;  // the flagged messages still waiting for the owner, from the read-only list
 if (SENT_PASS) {
   const sentSync = spawnSync(MAIL_PYTHON, ['-m', 'scout_mail', 'sent-sync', '--sent', MAIL_SENT,
-    '--sent-cursor-file', MAIL_SENT_CURSOR, '--hand-out', MAIL_HAND_OUT],
+    '--sent-cursor-file', MAIL_SENT_CURSOR, '--hand-out', MAIL_HAND_OUT,
+    ...(MAIL_UNRECORDED_OUT ? ['--unrecorded-out', MAIL_UNRECORDED_OUT] : [])],
   { encoding: 'utf8', env: { ...process.env, PYTHONPATH: pythonPath }, maxBuffer: 64 * 1024 * 1024 });
   if (sentSync.error) { console.error(`could not run ${MAIL_PYTHON}: ${sentSync.error.message}`); process.exit(1); }
   if (sentSync.stderr) process.stderr.write(sentSync.stderr);
@@ -156,6 +169,20 @@ if (SENT_PASS) {
       process.exit(1);
     }
   }
+  // 3c. With MAIL_UNRECORDED_OUT: the hand-sent messages no thread header matched. `sent-sync` wrote them
+  //     only after the same cursor rules as --hand-out (exit 4 = nothing advanced, relayed above), so by
+  //     here the file is whole. `soc unrecorded --file` only FLAGS them (insert on conflict do nothing: no
+  //     interaction is filed, a replay is `already_flagged`/`already_known`); a bad line is exit 2 with
+  //     nothing written and ends the run non-zero. Deciding is the owner's: this add-on never calls
+  //     `soc unrecorded confirm` or `dismiss`, and only reads the list to say how many are waiting.
+  if (MAIL_UNRECORDED_OUT && fs.existsSync(MAIL_UNRECORDED_OUT) && fs.readFileSync(MAIL_UNRECORDED_OUT, 'utf8').trim() !== '') {
+    flagged = soc(['unrecorded', '--file', MAIL_UNRECORDED_OUT]);
+    if (flagged === null) {
+      console.error('the unrecorded sends were refused: none of them was flagged (see the message above)');
+      process.exit(1);
+    }
+    awaiting = soc(['unrecorded']);
+  }
 }
 
 // 4. One summary line, and the one hint this add-on gives instead of acting on it: the bounces sync
@@ -169,3 +196,8 @@ if (SENT_PASS)
 if (MAIL_SUPPRESS && report.suppress.length)
   console.log(`${report.suppress.length} address(es) bounced for good and added to ${MAIL_SUPPRESS}; ` +
     `to mark their contact points: soc bounced --file ${MAIL_SUPPRESS}`);
+if (flagged)
+  console.log(`mail unrecorded: ${MAIL_UNRECORDED_OUT} flagged — flagged: ${flagged.flagged}, already_flagged: ${flagged.already_flagged}, ` +
+    `already_known: ${flagged.already_known}, no_contact_point: ${flagged.no_contact_point} of ${flagged.count}; ` +
+    `${awaiting ? awaiting.length : 'an unknown number of'} awaiting the owner (nothing was filed).\n` +
+    'to decide: soc unrecorded; soc unrecorded confirm <id> [--person <id>]; soc unrecorded dismiss <id>');

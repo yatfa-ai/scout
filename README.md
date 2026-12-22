@@ -544,7 +544,9 @@ by the full address, any other domain by the domain; one person is the `candidat
 with none, no contact point is not stored and counted), and nothing is filed on a guess: `soc unrecorded` lists the
 flagged ones, `soc unrecorded confirm <id> [--person <id>]` files ONE out interaction (the same `mailout-` id) and
 `soc unrecorded dismiss <id>` retires it. A replay never re-flags a dismissed or filed item. Console only,
-`contract_version` is unchanged (`mail/README.md`, "Unrecorded sends").
+`contract_version` is unchanged (`mail/README.md`, "Unrecorded sends"). `examples/mail-sync-addon.mjs` runs the flagging
+unattended with `MAIL_UNRECORDED_OUT` (only with its Sent-folder pair) and prints how many await you; confirming and
+dismissing stay yours.
 
 `soc waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]` is the other half of
 that worklist: read-only, a JSON array with one row per person WE wrote to who went quiet (`id`, `name`,

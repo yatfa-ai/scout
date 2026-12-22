@@ -33,6 +33,12 @@
 //     the two variables go together (else exit 2), a failing `sent-sync` is relayed with `soc outbound`
 //     never called, and a file `soc outbound --file` refuses (an address with no contact point) stores
 //     nothing and ends the run non-zero. Without the two variables the run is the first pass alone.
+//   * the third pass (MAIL_UNRECORDED_OUT, part of the Sent pass). A hand-sent message to a contact point's
+//     address that no thread header matches is FLAGGED once in unrecorded_sends and filed as no interaction;
+//     a replay stores nothing new; the add-on never calls `soc unrecorded confirm` or `dismiss`. Alone, or
+//     sharing a file with another pass, it is a usage error (exit 2) and spawns nothing; without it the run
+//     is unchanged (no --unrecorded-out, no `soc unrecorded` call); a failing `sent-sync` is relayed and
+//     `soc unrecorded` is never reached; a line `soc unrecorded --file` refuses ends the run non-zero.
 //   * it stays an example: Node built-ins only, no network API.
 //   * the guide names it and docs/add-ons.md points at it.
 //
@@ -74,6 +80,7 @@ let dbUrl = null;
 let adminClient = null;
 let python = false;     // python3 is on PATH
 let imap = null;        // { port, child } of the fake IMAP server (an INBOX and a Sent folder)
+let imapUnrec = null;   // the same, whose Sent folder holds one hand-sent message no thread header matches
 
 const NAME = 'mail-sync-example';
 const PERSON = 'p-mail-sync';
@@ -87,6 +94,11 @@ const HAND_TEXT = 'Great, Thursday at ten works for me.';
 const HAND_REPLY = crlf(
   'From: Owner <owner@scout.example>\nTo: Alice <alice@example.net>\nSubject: Re: Hello\nDate: Mon, 14 Dec 2026 11:05:00 +0200\n' +
   `Message-ID: <h1@mail.example>\nIn-Reply-To: ${'<s1@scout.example>'}\n\n${HAND_TEXT}\n`);
+// A hand-written message to a new contact: no In-Reply-To, no References, so no journal thread matches it.
+const UNRECORDED_TEXT = 'Hi Carol, a quick intro from me.';
+const UNRECORDED_SEND = crlf(
+  'From: Owner <owner@scout.example>\nTo: Carol <carol@acme.example>\nSubject: Intro\nDate: Tue, 15 Dec 2026 10:00:00 +0200\n' +
+  `Message-ID: <u1@mail.example>\n\n${UNRECORDED_TEXT}\n`);
 const OWN_COPY = crlf(
   'From: scout@scout.example\nTo: alice@example.net\nSubject: Hello\nDate: Sun, 13 Dec 2026 10:00:00 +0200\n' +
   'Message-ID: <s1@scout.example>\n\nHi Alice.\n');
@@ -179,6 +191,7 @@ function scenario(label, { cursor = true, ledgerDraft, sentCursor = false, ledge
     pyCalls: path.join(dir, 'python-calls.log'),
     sentCursor: path.join(dir, 'sent-cursor.json'),
     hand: path.join(dir, 'hand.jsonl'),
+    unrecorded: path.join(dir, 'unrecorded.jsonl'),
   };
   fs.writeFileSync(files.sent, JSON.stringify([{
     thread: 't1', message_id: SENT_MESSAGE_ID, to: ['alice@example.net'],
@@ -211,8 +224,8 @@ function standInCheckout(label, calls) {
 
 const callsOf = file => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
 
-const imapEnv = () => ({
-  SCOUT_IMAP_HOST: '127.0.0.1', SCOUT_IMAP_PORT: String(imap.port), SCOUT_IMAP_SECURITY: 'none',
+const imapEnv = (server = imap) => ({
+  SCOUT_IMAP_HOST: '127.0.0.1', SCOUT_IMAP_PORT: String(server.port), SCOUT_IMAP_SECURITY: 'none',
   SCOUT_IMAP_USER: 'scout', SCOUT_IMAP_PASSWORD: 'secret',
 });
 
@@ -224,9 +237,9 @@ function example(files, extra = {}) {
   });
 }
 
-async function startImap(messages, sentMessages) {
-  const portFile = path.join(workDir, 'imap-port');
-  const script = path.join(workDir, 'fake-imap.py');
+async function startImap(messages, sentMessages, label = 'imap') {
+  const portFile = path.join(workDir, `${label}-port`);
+  const script = path.join(workDir, `fake-${label}.py`);
   fs.writeFileSync(script, [
     'import sys, time, json',
     `sys.path.insert(0, ${JSON.stringify(path.join(repoRoot, 'mail'))})`,
@@ -260,11 +273,15 @@ before(async () => {
     const migrated = await soc(['migrate']);
     assert.equal(migrated.code, 0, `soc migrate failed:\n${migrated.output}`);
   }
-  if (python && dbUrl) imap = await startImap({ 1: REPLY, 2: BOUNCE }, { 1: HAND_REPLY, 2: OWN_COPY });
+  if (python && dbUrl) {
+    imap = await startImap({ 1: REPLY, 2: BOUNCE }, { 1: HAND_REPLY, 2: OWN_COPY });
+    imapUnrec = await startImap({}, { 1: UNRECORDED_SEND }, 'imap-unrecorded');
+  }
 });
 
 after(async () => {
   if (imap) imap.child.kill();
+  if (imapUnrec) imapUnrec.child.kill();
   fs.rmSync(workDir, { recursive: true, force: true });
   if (adminClient) {
     await adminClient.query(`drop database if exists ${SCRATCH_DB} with (force)`);
@@ -388,6 +405,7 @@ test('MAIL_SUPPRESS: a permanent bounce lands in that file and the add-on prints
   });
 
 const handEnv = files => ({ MAIL_SENT_CURSOR: files.sentCursor, MAIL_HAND_OUT: files.hand });
+const unrecEnv = files => ({ ...handEnv(files), MAIL_UNRECORDED_OUT: files.unrecorded });
 
 test('Sent folder pass: a hand-sent reply is filed once as an out interaction with no draft, campaign or add-on; an own send is skipped; a replay stores nothing',
   { timeout: 90_000 }, async t => {
@@ -517,6 +535,107 @@ test('Sent folder pass: a failing sent-sync is relayed as it is and soc outbound
     assert.equal(JSON.parse(fs.readFileSync(files.sentCursor, 'utf8')).after_uid, 0, 'the Sent cursor was not advanced');
   });
 
+const resetUnrecorded = async () => {
+  await reset();
+  await sql('truncate unrecorded_sends, contact_points restart identity cascade');
+  await sql(`insert into people (id, name, network, first_seen, status) values ('p-carol', 'Carol', 'linkedin', current_date, 'watching')`);
+  await sql(`insert into contact_points (person, channel, address) values ('p-carol', 'email', 'carol@acme.example')`);
+};
+
+test('Unrecorded pass: a hand-sent message to a contact point with no thread header is flagged once and filed as no interaction; a replay stores nothing new',
+  { timeout: 90_000 }, async t => {
+    if (skipUnlessReady(t)) return;
+    await resetUnrecorded();
+    const files = scenario('unrecorded-cycle', { sentCursor: true });
+    const checkout = standInCheckout('unrecorded-cycle', files.calls);
+    const env = { ...imapEnv(imapUnrec), SCOUT_DIR: checkout, ...unrecEnv(files) };
+
+    const first = await example(files, env);
+    assert.equal(first.code, 0, `the first pass must exit 0, got ${first.code}:\n${first.output}`);
+    assert.match(first.stdout, /mail unrecorded: .*unrecorded\.jsonl flagged — flagged: 1, already_flagged: 0, already_known: 0, no_contact_point: 0 of 1; 1 awaiting the owner \(nothing was filed\)/);
+    assert.match(first.stdout, /soc unrecorded; soc unrecorded confirm <id> \[--person <id>\]; soc unrecorded dismiss <id>/, 'the hint names the owner\'s commands');
+    assert.deepEqual(await sql(`select to_addrs, subject, text, candidate_person, status from unrecorded_sends`),
+      [{ to_addrs: ['carol@acme.example'], subject: 'Intro', text: UNRECORDED_TEXT, candidate_person: 'p-carol', status: 'flagged' }],
+      'flagged against the contact point, with its person as the candidate');
+    assert.equal((await sql(`select count(*)::int n from interactions`))[0].n, 0, 'flagging files no interaction');
+
+    const second = await example(files, env);
+    assert.equal(second.code, 0, `the second pass must exit 0, got ${second.code}:\n${second.output}`);
+    assert.match(second.stdout, /flagged: 0, already_flagged: 1, already_known: 0, no_contact_point: 0 of 1; 1 awaiting the owner/,
+      'a replay stores nothing new and says so');
+    assert.equal((await sql(`select count(*)::int n from unrecorded_sends`))[0].n, 1);
+    assert.equal((await sql(`select count(*)::int n from interactions`))[0].n, 0);
+
+    assert.deepEqual(callsOf(files.calls).map(c => c.split(' ').slice(0, 2).join(' ')),
+      ['contract', 'unrecorded --file', 'unrecorded', 'contract', 'unrecorded --file', 'unrecorded'],
+      'the third pass adds soc unrecorded --file and the read-only list: never confirm or dismiss');
+  });
+
+test('Unrecorded pass: MAIL_UNRECORDED_OUT needs the Sent pair, and no file is shared with another pass',
+  { timeout: 60_000 }, async t => {
+    if (skipUnlessReady(t)) return;
+    const files = scenario('unrecorded-env', { sentCursor: true });
+    const checkout = standInCheckout('unrecorded-env', files.calls);
+    for (const alone of [{}, { MAIL_SENT_CURSOR: files.sentCursor }, { MAIL_HAND_OUT: files.hand }]) {
+      const r = await example(files, { ...imapEnv(), SCOUT_DIR: checkout, ...alone, MAIL_UNRECORDED_OUT: files.unrecorded });
+      assert.equal(r.code, 2, `MAIL_UNRECORDED_OUT without the pair is a usage error, got ${r.code}:\n${r.output}`);
+      assert.match(r.stderr, /required with MAIL_SENT_CURSOR and MAIL_HAND_OUT: MAIL_UNRECORDED_OUT/);
+    }
+    for (const other of ['MAIL_SENT', 'MAIL_CURSOR', 'MAIL_REPLIES', 'MAIL_SUPPRESS', 'MAIL_SENT_CURSOR', 'MAIL_HAND_OUT']) {
+      const shared = { MAIL_SUPPRESS: files.suppress, ...handEnv(files) };
+      const r = await example(files, { ...imapEnv(), SCOUT_DIR: checkout, ...shared, MAIL_UNRECORDED_OUT: shared[other] ?? files[{
+        MAIL_SENT: 'sent', MAIL_CURSOR: 'cursor', MAIL_REPLIES: 'replies' }[other]] });
+      assert.equal(r.code, 2, `sharing a file with ${other} is a usage error, got ${r.code}:\n${r.output}`);
+      assert.match(r.stderr, new RegExp(`MAIL_UNRECORDED_OUT and ${other} are the same file|${other} and MAIL_UNRECORDED_OUT are the same file`),
+        'the message names both variables');
+    }
+    assert.deepEqual(callsOf(files.calls), [], 'soc was never spawned');
+  });
+
+test('Unrecorded pass: without MAIL_UNRECORDED_OUT the run is unchanged — no --unrecorded-out, no soc unrecorded call',
+  { timeout: 90_000 }, async t => {
+    if (skipUnlessReady(t)) return;
+    await resetUnrecorded();
+    const files = scenario('unrecorded-off', { sentCursor: true });
+    const checkout = standInCheckout('unrecorded-off', files.calls);
+    const stub = path.join(files.dir, 'python-spy.sh');
+    fs.writeFileSync(stub, `#!/bin/sh\necho "$@" >> ${JSON.stringify(files.pyCalls)}\nexec python3 "$@"\n`, { mode: 0o755 });
+    const r = await example(files, { ...imapEnv(imapUnrec), SCOUT_DIR: checkout, MAIL_PYTHON: stub, ...handEnv(files) });
+    assert.equal(r.code, 0, `got ${r.code}:\n${r.output}`);
+    assert.doesNotMatch(r.stdout, /mail unrecorded/, 'no third-pass line');
+    assert.ok(callsOf(files.pyCalls).length >= 2 && callsOf(files.pyCalls).every(c => !c.includes('--unrecorded-out')),
+      'sent-sync was spawned without --unrecorded-out');
+    assert.ok(callsOf(files.calls).every(c => !c.startsWith('unrecorded')), 'soc unrecorded was never called');
+    assert.equal(fs.existsSync(files.unrecorded), false);
+    assert.equal((await sql(`select count(*)::int n from unrecorded_sends`))[0].n, 0);
+  });
+
+test('Unrecorded pass: a failing sent-sync is relayed as it is and soc unrecorded is never called',
+  { timeout: 60_000 }, async t => {
+    if (skipUnlessReady(t)) return;
+    await resetUnrecorded();
+    const files = scenario('unrecorded-failing', { sentCursor: true });
+    const checkout = standInCheckout('unrecorded-failing', files.calls);
+    const r = await example(files, { ...imapEnv(imapUnrec), SCOUT_DIR: checkout, ...unrecEnv(files), SCOUT_IMAP_SENT_MAILBOX: 'INBOX' });
+    assert.equal(r.code, 3, `scout_mail's exit 3 is relayed, got ${r.code}:\n${r.output}`);
+    assert.match(r.stderr, /scout_mail sent-sync exited 3/);
+    assert.ok(callsOf(files.calls).every(c => !c.startsWith('unrecorded')), 'soc unrecorded was never called');
+    assert.equal(fs.existsSync(files.unrecorded), false, 'no unrecorded file');
+    assert.equal((await sql(`select count(*)::int n from unrecorded_sends`))[0].n, 0);
+  });
+
+test('Unrecorded pass: a line soc unrecorded --file refuses ends the run non-zero and flags nothing',
+  { timeout: 60_000 }, async t => {
+    if (skipUnlessReady(t)) return;
+    await resetUnrecorded();
+    const files = scenario('unrecorded-bad-line', { sentCursor: true });
+    fs.writeFileSync(files.unrecorded, '{"not": "a valid line"}\n');   // sent-sync keeps the line it finds and adds the new one
+    const r = await example(files, { ...imapEnv(imapUnrec), ...unrecEnv(files) });
+    assert.notEqual(r.code, 0, `a refused file must not end the run at 0:\n${r.output}`);
+    assert.match(r.stderr, /soc unrecorded --file .* exited 2/);
+    assert.equal((await sql(`select count(*)::int n from unrecorded_sends`))[0].n, 0, 'all or nothing');
+  });
+
 test('the example imports nothing outside node built-ins, uses no network API and no loop or sleep', () => {
   const src = fs.readFileSync(examplePath, 'utf8');
   const specifiers = [...src.matchAll(/^\s*import\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/gm)].map(m => m[1]);
@@ -535,7 +654,7 @@ test('the add-on contract stays at version 1 and the example names the commands 
   const src = fs.readFileSync(examplePath, 'utf8');
   assert.match(src, /CONTRACT_VERSION = 1;/, 'written against contract version 1');
   const calls = [...src.matchAll(/\bsoc\(\[\s*'([a-z-]+)'/g)].map(m => m[1]);
-  assert.deepEqual([...new Set(calls)].sort(), ['contract', 'inbound', 'outbound'], 'the only soc commands the example calls');
+  assert.deepEqual([...new Set(calls)].sort(), ['contract', 'inbound', 'outbound', 'unrecorded'], 'the only soc commands the example calls');
 });
 
 test('the guide and the contract reference name the example, and that file exists', () => {

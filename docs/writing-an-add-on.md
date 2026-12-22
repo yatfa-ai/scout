@@ -294,7 +294,7 @@ web app. Same shape as the first example (Node built-ins only, `soc` through one
 `SCOUT_IMAP_*` in the inherited environment.
 
 - **Its only calls to `soc` are `contract`, `inbound --file` and, with the optional second pass below,
-  `outbound --file`.** Reports are never gated by an add-on's stops, so it takes no hand-out and owes no pace or
+  `outbound --file` and, with `MAIL_UNRECORDED_OUT`, `unrecorded --file` plus the read-only `unrecorded` list.** Reports are never gated by an add-on's stops, so it takes no hand-out and owes no pace or
   cap logic, unlike the outbox example.
 - **An optional second pass reads the Sent folder.** Set `MAIL_SENT_CURSOR` and `MAIL_HAND_OUT` (both or neither, each a file
   of its own) and, after the first pass, it runs `scout_mail sent-sync --hand-out` and files the file with
@@ -303,6 +303,15 @@ web app. Same shape as the first example (Node built-ins only, `soc` through one
   with no draft or add-on. The Sent cursor is the operator's first hand-run too (`scout_mail sent-sync ...
   --sent-cursor-file ... --since YYYY-MM-DD`), a failing `sent-sync` is relayed with `soc outbound` never called, and
   without the two variables the run is the first pass alone.
+- **`MAIL_UNRECORDED_OUT` adds a third step to the Sent pass.** It needs the same pair (alone, or sharing a file with
+  another variable, it is exit 2) and adds `--unrecorded-out` to the one `sent-sync` call: the hand-sent messages no
+  thread header matches. After `soc outbound --file` the add-on runs `soc unrecorded --file`, which only **flags**
+  them against the contact points (a replay is `already_flagged`; nothing is filed on a guess), then reads the
+  read-only `soc unrecorded` list, and prints the batch counters (`flagged`, `already_flagged`, `already_known`,
+  `no_contact_point`), how many await the owner, and the commands that decide. It never calls `soc unrecorded confirm`
+  or `dismiss`: those stay the owner's. A failing `sent-sync` is relayed with `soc unrecorded` never called, and a file
+  `soc unrecorded --file` refuses (a bad line, exit 2) writes nothing and ends the run non-zero. `unrecorded` is a console
+  command like `outbound`, so the contract stays at version 1.
 - **The first pass is yours, by hand.** Where sync starts reading is a decision made once, and a cron
   line must not carry it, so a missing `MAIL_CURSOR` stops the add-on with the one `scout_mail sync ...
   --since YYYY-MM-DD` command that creates the file. From then on the cursor is the start.
