@@ -280,6 +280,39 @@ when the row has a channel and an address, then `soc post` when it has a url.
 the attribution, a second run adding nothing, a `contacted` person staying `contacted` (drop the
 `--attr` and it turns red), the unregistered and paused add-on, a CRLF/BOM file, and a refused row.
 
+## A third example: the mailbox loop
+
+The first two examples take their work from the queue or from a CSV. `examples/mail-sync-addon.mjs` is the third
+shape: **one scheduled pass over a mailbox** that brings replies back. It composes the pair
+`docs/add-ons.md` already names (`scout_mail sync --replies-out` writes the matched replies as
+`soc inbound --file` lines, and `soc inbound --file` files them) and does nothing else. It is one-shot
+by design, with no loop and no sleep: the operator's cron is the schedule, and it is never run from the
+web app. Same shape as the first example (Node built-ins only, `soc` through one `spawnSync` helper, the
+`CONTRACT_VERSION = 1` check), configured by the environment: `SCOUT_DIR`, `ADDON_NAME`, `MAIL_SENT`
+(the journal `scout_mail send --sent-out` wrote), `MAIL_CURSOR`, `MAIL_REPLIES`, and optionally
+`MAIL_SUPPRESS` and `MAIL_PYTHON`. The mailbox is configured the way `scout_mail` reads it, with
+`SCOUT_IMAP_*` in the inherited environment.
+
+- **Its only calls to `soc` are `contract` and `inbound --file`.** Reports are never gated by an
+  add-on's stops, so it takes no hand-out and owes no pace or cap logic, unlike the outbox example.
+- **The first pass is yours, by hand.** Where sync starts reading is a decision made once, and a cron
+  line must not carry it, so a missing `MAIL_CURSOR` stops the add-on with the one `scout_mail sync ...
+  --since YYYY-MM-DD` command that creates the file. From then on the cursor is the start.
+- **A failing sync stops the pass.** Any non-zero exit of `scout_mail sync` is relayed (its stderr as it
+  wrote it, the same status) and `soc inbound` is not called. Exit 4 means a file could not be written
+  and the cursor was not advanced, so the next pass finds the messages again.
+- **Replay is success.** `MAIL_REPLIES` only grows, and the add-on files the whole of it each pass: a
+  reply filed earlier answers `inserted: 0`, and a pass whose `soc inbound` failed is retried by the next
+  one. If `soc inbound` refuses the file (exit 3, say a ledger naming a draft Scout never saw sent), nothing
+  is stored and the add-on exits 1 with Scout's message.
+- **Bounces are wired, not applied.** With `MAIL_SUPPRESS` the file is given to sync as both
+  `--suppress-file` and `--suppress-out`, so permanent bounces land in the file the next send skips
+  on; the add-on prints the `soc bounced --file` hint and never calls it (`bounced` is a console
+  command, not one of the eight contract commands).
+
+Nothing here changes the contract: an example adds no command, flag or key, and the version stays 1.
+`test/addon-mail-sync-example.test.mjs` runs it against a scratch database and a fake IMAP server.
+
 ## What stays with the add-on
 
 - **The sending, and the platform's terms.** What may be automated and how often is the add-on's

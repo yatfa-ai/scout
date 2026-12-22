@@ -761,7 +761,7 @@ web/server.mjs   HTTP API + static page
 web/index.html   approval screen
 test/            node:test suites
 web-django/      Django 5 rebuild (v2): unmanaged models over the same database + admin
-examples/        a teaching add-on, complete in one file (documentation: never installed or run by Scout)
+examples/        teaching add-ons, each complete in one file (documentation: never installed or run by Scout)
 docs/            the add-on contract and the authoring guide: docs/add-ons.md, docs/writing-an-add-on.md
 ```
 
