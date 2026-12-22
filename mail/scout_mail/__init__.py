@@ -31,7 +31,7 @@ lines (`replies.reply_lines`, pure; the thread's last `ledger` from the sent lis
 and url).
 `sentpass.run_sent_pass` (`python3 -m scout_mail sent-sync`) is the same pass over the Sent folder (`config.sent_mailbox`,
 read-only): it matches what the owner sent by hand to a journal thread by In-Reply-To or References and skips the
-messages `send` sent itself; `sentpass.hand_lines` (pure) turns the report into `soc outbound --file` lines.
+messages `send` sent itself; `sentpass.hand_lines` (pure) turns the report into `soc outbound --file` lines and `sentpass.unrecorded_lines` (pure) into the `soc unrecorded --file` lines for what no header matches.
 `template.fill_spec` (pure) fills `{{field}}` placeholders in a spec from one target's fields; a send
 item may carry `template` + `fields` instead of a ready `spec`.
 
@@ -44,7 +44,7 @@ from .message import MessageError, build_message
 from .render import render
 from .sendpass import run_send_pass
 from .sent import append_sent
-from .sentpass import SentMailboxRefused, hand_lines, run_sent_pass
+from .sentpass import SentMailboxRefused, hand_lines, run_sent_pass, unrecorded_lines
 from .suppress import SuppressedRecipient, check_recipients, suppressed_from
 from .syncpass import UidValidityMismatch, parse_sent, run_sync_pass
 from .template import TemplateError, fill, fill_spec, placeholder_problem
@@ -78,6 +78,7 @@ __all__ = [
     'fill',
     'fill_spec',
     'hand_lines',
+    'unrecorded_lines',
     'load_config',
     'load_imap_config',
     'match_thread',

@@ -627,3 +627,26 @@ SELECT DISTINCT channel, channel FROM contact_points
 ON CONFLICT (name) DO NOTHING;
 ALTER TABLE contact_points DROP CONSTRAINT IF EXISTS contact_points_channel_fkey;
 ALTER TABLE contact_points ADD CONSTRAINT contact_points_channel_fkey FOREIGN KEY (channel) REFERENCES channels(name);
+
+-- UNRECORDED SENDS: a message the owner sent BY HAND that no thread header ties to a journal message
+-- (`scout_mail sent-sync --unrecorded-out`, ingested by `soc unrecorded --file`). It is a flag, not
+-- a record: nothing here is an interaction until the owner runs `soc unrecorded confirm <id>`, which
+-- files ONE out-interaction under the same id (`mailout-<hex>`, so a later header-matched
+-- `soc outbound --file` of the same message is a no-op) and sets status `filed`; `dismiss` sets
+-- `dismissed`. `id` is the primary key and the ingest is `on conflict (id) do nothing`, so a re-run
+-- never re-flags a dismissed or filed item. `candidate_person` is only a suggestion (the one person
+-- whose contact points match a recipient); it is NULL when several persons match.
+-- people, channels and contact_points are untouched.
+CREATE TABLE IF NOT EXISTS unrecorded_sends (
+  id               text PRIMARY KEY,
+  message_id       text NOT NULL,
+  to_addrs         text[] NOT NULL,
+  subject          text,
+  text             text,
+  ts               text NOT NULL,
+  candidate_person text REFERENCES people(id),
+  status           text NOT NULL DEFAULT 'flagged' CHECK (status IN ('flagged','dismissed','filed')),
+  created_at       timestamptz NOT NULL DEFAULT now(),
+  decided_at       timestamptz
+);
+CREATE INDEX IF NOT EXISTS unrecorded_sends_status_idx ON unrecorded_sends(status, ts);

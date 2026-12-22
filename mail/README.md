@@ -585,8 +585,40 @@ soc outbound --file hand.jsonl
   `append_sent` refuses the same). A UIDVALIDITY change is exit 3 with the cursor file untouched (move it aside and give
   a start to begin again). `--hand-out` must differ from `--sent` and `--sent-cursor-file` (exit 2), and must be a UTF-8
   file in a writable directory (else exit 3 before any connection).
-- **Exit** 0 ok, 1 fetch failed, 2 usage, 3 refused, 4 the report was printed but `--hand-out` could not be written (stderr
-  names the ids; the cursor is NOT advanced) or `--sent-cursor-file` could not be written (stderr names the pair).
+- **Exit** 0 ok, 1 fetch failed, 2 usage, 3 refused, 4 the report was printed but `--hand-out` or `--unrecorded-out` could not
+  be written (stderr names the ids; the cursor is NOT advanced) or `--sent-cursor-file` could not be written (stderr names the pair).
+
+### Unrecorded sends (`--unrecorded-out`, `soc unrecorded`)
+
+A message the owner sent by hand that no thread header matches (a brand-new hand thread, a reply the journal does not
+know, a header-matched one whose thread has no ledger) is counted by `--hand-out` and never filed, so that person still
+looks untouched. `--unrecorded-out PATH` writes those messages for a human decision; nothing is filed on a guess.
+
+```sh
+PYTHONPATH=mail python3 -m scout_mail sent-sync --sent sent.json --sent-cursor-file sent-cursor.json --hand-out hand.jsonl --unrecorded-out unrecorded.jsonl
+soc unrecorded --file unrecorded.jsonl        # flags them against contact points; files nothing
+soc unrecorded                                # the flagged ones, oldest first
+soc unrecorded confirm <id> [--person <id>]   # files ONE out interaction (email, dm) and marks it filed
+soc unrecorded dismiss <id>                   # never ask again
+```
+
+- **The line** is `id` (the same `mailout-` id `--hand-out` uses, so a later header-matched filing of the message is a
+  no-op), `message_id`, `to` (every To address, lowercase), `subject`, `text`, `ts` (the Date in UTC, `YYYY-MM-DD HH:MM`).
+  A message is written when it has a Message-ID, at least one To address and a parseable Date, and is neither an own
+  send nor one `--hand-out` files. Cc and Bcc are not read. The report entry gains `to_addrs` beside `to_addr`.
+- **The file rules are `--hand-out`'s**: lines whose `id` PATH already holds are not added, PATH is replaced atomically
+  and only when something is new, it must be a UTF-8 file in a writable directory (exit 3 before any connection) and
+  differ from `--sent`, `--sent-cursor-file` and `--hand-out` (exit 2). A write failure is exit 4 and the cursor is NOT
+  advanced. stderr prints how many lines were written. Read-only on the mailbox.
+- **`soc unrecorded --file`** (console only, not part of contract v1) validates the whole file first (a bad line is exit 2
+  naming it), then writes in one transaction. A message the base already knows (an interaction with that id, or a draft
+  whose `sent_url` is `mid:<Message-ID>`) is skipped. Recipients are matched to `email` contact points of any status: a
+  free-mail domain (`lib/free-mail.mjs`: gmail.com, outlook.com, icloud.com, ...) by the FULL address only, any other
+  domain by the domain. One matching person is stored as `candidate_person`; several persons are stored flagged with no
+  candidate; no contact point at all is not stored and counted as `no_contact_point`. A stored item (flagged, dismissed or
+  filed) is never re-flagged by a replay. The table is `unrecorded_sends` (in `soc export` and the importer).
+- **`confirm`** needs `--person` or the stored candidate (exit 3, nothing written, otherwise or when the id is not
+  `flagged`); it does not carry `in_reply_to`. Today the flow is manual: run `soc unrecorded --file` after `sent-sync`.
 
 `examples/mail-sync-addon.mjs` runs this as an optional second pass after the inbound one (`MAIL_SENT_CURSOR` +
 `MAIL_HAND_OUT`), so one cron line keeps the base equal to the mailbox and the Sent folder.

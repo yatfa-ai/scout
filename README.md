@@ -537,6 +537,15 @@ per-message flags (exit 2). It is the door for the file `scout_mail sent-sync --
 "Sent-folder pass"), which reads the owner's Sent folder, so a message answered in a mail client reaches the base
 without being typed again. Still a console command: not part of the add-on contract, `contract_version` is unchanged.
 
+`soc unrecorded` is the flag list for the hand-sent messages that file cannot place: `scout_mail sent-sync
+--unrecorded-out` writes one JSONL line per Sent message no thread header matches, `soc unrecorded --file <path|->`
+stores each in `unrecorded_sends` (status `flagged`) when its recipients match email contact points (a free-mail domain
+by the full address, any other domain by the domain; one person is the `candidate_person`, several persons are flagged
+with none, no contact point is not stored and counted), and nothing is filed on a guess: `soc unrecorded` lists the
+flagged ones, `soc unrecorded confirm <id> [--person <id>]` files ONE out interaction (the same `mailout-` id) and
+`soc unrecorded dismiss <id>` retires it. A replay never re-flags a dismissed or filed item. Console only,
+`contract_version` is unchanged (`mail/README.md`, "Unrecorded sends").
+
 `soc waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]` is the other half of
 that worklist: read-only, a JSON array with one row per person WE wrote to who went quiet (`id`, `name`,
 `network`, `channels` (as in `soc people`; a bounced address is still listed there), `status`, then `last_out_ts`, `last_out_id` and `campaign_id` of our latest message, `last_sent_at`

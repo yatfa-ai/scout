@@ -8,6 +8,7 @@ import { inboundId, interactionId } from '../lib/interaction-id.mjs';
 import { POST_KINDS } from '../lib/posts.mjs';
 import { placeholderProblem, renderTemplate, TEMPLATE_KINDS } from '../lib/template.mjs';
 import { channelNames } from '../lib/channels.mjs';
+import { domainOf, isFreeMailDomain } from '../lib/free-mail.mjs';
 
 // lib/db.mjs opens a connection pool at module load and throws without a DATABASE_URL, so it is
 // imported lazily, in the dispatch at the bottom, and only for a command that touches the database.
@@ -718,6 +719,172 @@ async function outboundBatch() {
     cli.release();
   }
   out({ count: results.length, inserted: results.filter(r => r.inserted).length, results });
+}
+
+// soc unrecorded: the hand-sent messages no thread header matches (`scout_mail sent-sync
+// --unrecorded-out` writes the file). Console only, NOT in CONTRACT_FLAGS (contract_version is
+// untouched), like `soc outbound --file`. Four doors:
+//   soc unrecorded --file <path|->           ingest the JSONL (unrecordedBatch)
+//   soc unrecorded [--status flagged|dismissed|filed]   read-only list, oldest first
+//   soc unrecorded confirm <id> [--person <id>]         file ONE out interaction, status filed
+//   soc unrecorded dismiss <id>                         status dismissed
+// Nothing is ever filed on a guess: ingest only FLAGS (a row in `unrecorded_sends`, no interaction),
+// and `confirm` is the owner's act.
+const UNRECORDED_LINE_KEYS = ['id', 'message_id', 'to', 'subject', 'text', 'ts'];
+const UNRECORDED_STATUSES = ['flagged', 'dismissed', 'filed'];
+
+// The whole file, parsed and checked before the first statement (a usage refusal, exit 2, naming the
+// line): JSON objects with only known keys; id, message_id and ts required; `to` a non-empty array of
+// non-empty strings (stored trimmed and lowercase, repeats dropped); subject and text strings; ts a
+// REAL minute stamp. Mirrors parseOutboundFile.
+function parseUnrecordedFile(raw) {
+  const refuse = (n, msg) => { console.error(`--file line ${n}: ${msg}`); process.exit(2); };
+  const lines = [];
+  raw.replace(/^\uFEFF/, '').split(/\r?\n/).forEach((text, i) => {
+    const n = i + 1;
+    if (!text.trim()) return;
+    let obj;
+    try { obj = JSON.parse(text); } catch (e) { refuse(n, `not valid JSON (${e.message})`); }
+    if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) refuse(n, 'expected a JSON object');
+    for (const k of Object.keys(obj)) {
+      if (!UNRECORDED_LINE_KEYS.includes(k)) refuse(n, `unknown key "${k}"; accepted: ${UNRECORDED_LINE_KEYS.join(' ')}`);
+    }
+    for (const k of ['id', 'message_id', 'ts']) {
+      if (typeof obj[k] !== 'string' || obj[k].trim() === '') refuse(n, `"${k}" is required and must be a non-empty string`);
+    }
+    for (const k of ['subject', 'text']) {
+      if (Object.hasOwn(obj, k) && typeof obj[k] !== 'string') refuse(n, `"${k}" must be a string, got ${JSON.stringify(obj[k])}`);
+    }
+    if (!Array.isArray(obj.to) || obj.to.length === 0 || obj.to.some(a => typeof a !== 'string' || a.trim() === '')) {
+      refuse(n, '"to" is required and must be a non-empty list of non-empty address strings');
+    }
+    const ts = realMinuteStamp(obj.ts);
+    if (ts === null) refuse(n, `"ts" ${JSON.stringify(obj.ts)}: expected a real minute stamp "YYYY-MM-DD HH:MM"`);
+    lines.push({
+      line: n, id: obj.id.trim(), message_id: obj.message_id.trim(),
+      to: [...new Set(obj.to.map(a => a.trim().toLowerCase()))],
+      subject: obj.subject ?? '', text: obj.text ?? '', ts,
+    });
+  });
+  return lines;
+}
+
+// The persons whose email contact points match the recipients of one line, as a Set of ids. A
+// recipient on a FREE-MAIL domain matches on the full address only; on any other domain it matches
+// every contact point on that domain (an organisation). Any contact point status counts (bounced and
+// opted_out only gate sending), as in resolveAddressPersons.
+async function recipientPersons(client, addresses) {
+  const full = [];
+  const domains = [];
+  for (const a of addresses) {
+    const d = domainOf(a);
+    if (d !== null && !isFreeMailDomain(d)) domains.push(d); else full.push(a);
+  }
+  const rows = (await client.query(
+    `select distinct cp.person from contact_points cp
+      where cp.channel = 'email'
+        and (lower(cp.address) = any($1::text[])
+             or lower(substring(cp.address from '@([^@]*)$')) = any($2::text[]))`,
+    [full, domains])).rows;
+  return new Set(rows.map(r => r.person));
+}
+
+async function unrecordedBatch() {
+  const refuse = msg => { console.error(msg); process.exit(2); };
+  const file = flag('file');
+  if (file == null || file === '') refuse('required: --file <path|->');
+  const extra = rest.filter(t => t !== '--file' && t !== file);
+  if (extra.length) refuse(`--file cannot be combined with ${extra[0]}`);
+  let raw;
+  try { raw = fs.readFileSync(file === '-' ? 0 : file, 'utf8'); }
+  catch (e) { refuse(`--file ${file === '-' ? '(stdin)' : file}: ${e.message}`); }
+  const lines = parseUnrecordedFile(raw);
+  const result = { count: lines.length, flagged: 0, already_known: 0, already_flagged: 0, no_contact_point: 0 };
+  if (!lines.length) return out(result);
+
+  const cli = await db.pool.connect();
+  let line = null;
+  try {
+    await cli.query('begin');
+    for (const m of lines) {
+      line = m.line;
+      const known = (await cli.query(
+        `select 1 from interactions where id = $1
+         union all select 1 from drafts where sent_url = $2 limit 1`, [m.id, mailSentUrl(m.message_id)])).rows.length;
+      if (known) { result.already_known++; continue; }
+      const persons = await recipientPersons(cli, m.to);
+      if (persons.size === 0) { result.no_contact_point++; continue; }
+      const candidate = persons.size === 1 ? [...persons][0] : null;
+      const res = await cli.query(
+        `insert into unrecorded_sends (id, message_id, to_addrs, subject, text, ts, candidate_person)
+         values ($1,$2,$3,$4,$5,$6,$7) on conflict (id) do nothing returning id`,
+        [m.id, m.message_id, m.to, m.subject, m.text, m.ts, candidate]);
+      if (res.rows.length === 1) result.flagged++; else result.already_flagged++;
+    }
+    await cli.query('commit');
+  } catch (e) {
+    await cli.query('rollback').catch(() => {});
+    throw new Error(line === null ? e.message : `--file line ${line}: ${e.message} (nothing was written)`);
+  } finally {
+    cli.release();
+  }
+  out(result);
+}
+
+async function unrecordedConfirm() {
+  const id = need(rest[1], 'unrecorded id');
+  if (id.startsWith('--')) { console.error(`confirm needs an unrecorded id before ${id}`); process.exit(2); }
+  const allowed = ['--person'];
+  for (let i = 2; i < rest.length; i++) {
+    if (allowed.includes(rest[i])) { i += 1; continue; }
+    console.error(`unexpected ${rest[i]} for soc unrecorded confirm; accepted: <id> [--person <id>]`);
+    process.exit(2);
+  }
+  const personFlag = rest.includes('--person') ? need(flag('person'), '--person <id>') : null;
+  const cli = await db.pool.connect();
+  try {
+    await cli.query('begin');
+    const row = (await cli.query(`select * from unrecorded_sends where id = $1 for update`, [id])).rows[0];
+    if (!row) { console.error(`no unrecorded send ${id}`); process.exit(3); }
+    if (row.status !== 'flagged') {
+      console.error(`unrecorded send ${id} is ${row.status}, not flagged: nothing was written`);
+      process.exit(3);
+    }
+    const person = personFlag ?? row.candidate_person;
+    if (person == null) {
+      console.error(`unrecorded send ${id} has no candidate person: give --person <id> (nothing was written)`);
+      process.exit(3);
+    }
+    if (!(await cli.query(`select 1 from people where id = $1`, [person])).rows.length) {
+      console.error(`no such person ${person} (nothing was written)`);
+      process.exit(3);
+    }
+    const res = await cli.query(
+      `insert into interactions (id, ts, network, direction, kind, person, post_url, text, note, campaign_id)
+       values ($1,$2,'email','out','dm',$3,null,$4,null,null)
+       on conflict (id) do nothing returning id`,
+      [row.id, row.ts, person, row.text ?? '']);
+    await cli.query(`update unrecorded_sends set status = 'filed', decided_at = now() where id = $1`, [id]);
+    await cli.query('commit');
+    out({ id, status: 'filed', person, inserted: res.rows.length === 1 });
+  } catch (e) {
+    await cli.query('rollback').catch(() => {});
+    throw e;
+  } finally {
+    cli.release();
+  }
+}
+
+async function unrecordedDismiss() {
+  const id = need(rest[1], 'unrecorded id');
+  if (rest.length > 2) { console.error(`unexpected ${rest[2]} for soc unrecorded dismiss; accepted: <id>`); process.exit(2); }
+  const rows = await q(
+    `update unrecorded_sends set status = 'dismissed', decided_at = now()
+      where id = $1 and status = 'flagged' returning id`, [id]);
+  if (rows.length === 1) return out({ id, status: 'dismissed' });
+  const cur = await one(`select status from unrecorded_sends where id = $1`, [id]);
+  console.error(cur ? `unrecorded send ${id} is ${cur.status}, not flagged: nothing was written` : `no unrecorded send ${id}`);
+  process.exit(3);
 }
 
 // Every occurrence of a repeatable flag, value included. A flag with no value after it is a usage
@@ -2057,6 +2224,27 @@ const commands = {
        on conflict (id) do nothing returning id`,
       [id, ts, network, kind, person, url, text, note, campaign === null ? null : campaign.id]);
     out({ id, inserted: rows.length === 1 });
+  },
+
+  // soc unrecorded [--status flagged|dismissed|filed] | --file <path|-> | confirm <id> [--person <id>] | dismiss <id>
+  // See the block above unrecordedBatch. Read-only list (default flagged), oldest first.
+  async unrecorded() {
+    if (rest.includes('--file')) return unrecordedBatch();
+    if (rest[0] === 'confirm') return unrecordedConfirm();
+    if (rest[0] === 'dismiss') return unrecordedDismiss();
+    if (rest.length && rest[0] !== '--status') {
+      console.error(`unrecorded: unknown argument ${rest[0]}; expected --status <s>, --file <path|->, confirm <id> or dismiss <id>`);
+      process.exit(2);
+    }
+    if (rest.length > 2) { console.error(`unexpected ${rest[2]} for soc unrecorded`); process.exit(2); }
+    const status = rest.includes('--status') ? need(flag('status'), '--status') : 'flagged';
+    if (!UNRECORDED_STATUSES.includes(status)) {
+      console.error(`--status "${status}": expected ${UNRECORDED_STATUSES.join(', ')}`);
+      process.exit(2);
+    }
+    out(await q(
+      `select id, ts, to_addrs, subject, candidate_person, status from unrecorded_sends
+        where status = $1 order by ts, id`, [status]));
   },
 
   // soc question --id q-005 --asker person --question "..." --to-us true --topic "..." [--answer "..."]
@@ -3507,7 +3695,7 @@ const commands = {
   async export() {
     const dir = flag('dir', db.dataDir);
     fs.mkdirSync(dir, { recursive: true });
-    for (const [t, order] of [['channels', 'name'], ['addons', 'name'], ['people', 'id'], ['posts', 'id'], ['contact_points', 'id'], ['campaigns', 'id'], ['templates', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id']]) {
+    for (const [t, order] of [['channels', 'name'], ['addons', 'name'], ['people', 'id'], ['posts', 'id'], ['contact_points', 'id'], ['campaigns', 'id'], ['templates', 'id'], ['interactions', 'ts, id'], ['questions', 'id'], ['drafts', 'id'], ['ledger', 'id'], ['leads', 'id'], ['unrecorded_sends', 'id']]) {
       const rows = await q(`select * from ${t} order by ${order}`);
       fs.writeFileSync(path.join(dir, t + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
     }
@@ -3576,6 +3764,7 @@ const commands = {
   channel --name <n> [--label <text>]   add a channel or relabel one (idempotent upsert on name; vocabulary only: a channel is a place a record belongs to, never a promise that something can send there, and nothing sends on it): --name must be [a-z][a-z0-9_-]*, --label defaults to the name on a new channel; a re-run without --label changes nothing, with --label it relabels, the name never changes; prints name, label, created_at and inserted; a missing --name, a bad name or a trailing --label is exit 2 and writes nothing; once added, the channel is accepted by contact --channel and template --network; not part of the add-on contract
   mail-batch --from <address> --subject <subject>   read-only: the JSON batch \`scout_mail send -\` reads, one item per approved email draft the hand-out serves ({id, approved, thread, ledger {network, person, draft}, spec {from, to, subject, body_text}}); a draft with no target_person, of kind post or thread, or whose person has not exactly one active email contact point is refused on stderr and left out (exit 3, the complete items still on stdout); --from and --subject are passed through verbatim; sends nothing (console only, not part of the add-on contract)
   mail-sent --file <path|->   the way back from \`scout_mail send --sent-out\`: read that journal (a JSON list of {thread, message_id, to, ledger, sent_at}) and record each entry against the draft \`ledger.draft\` names, the way \`soc sent\` does (status sent, the ledger row and the out-interaction) but with the journal's sent_at as the send time and sent_url = mid:<Message-ID without angle brackets>; a draft already sent with that url is \`already\` and nothing is written; an entry with no ledger.draft, no message_id or an unparseable sent_at, a missing draft, a draft that is not approved, a sent draft with another url, or a ledger.network / ledger.person that disagrees with the draft is listed in refused and never guessed, the rest applied in one transaction; prints JSON {count, recorded, already, refused: [{message_id, reason, to, draft}]}, exit 0 when every entry is recorded or already, 3 when any is refused (complete result still on stdout), 2 for a missing or unreadable --file or a journal that is not a list of objects; console only, not part of the add-on contract\n  suppressed [--channel <c>]   read-only plain text, not JSON: the bounced and opted_out contact addresses of a channel (default email), lowercase, sorted, one per line, nothing when there are none -- the file for \`scout_mail send --suppress-file\`; an address that file's reader would misread (whitespace, a control character, a leading #) is exit 3 naming the contact point ids, with nothing printed; a bad --channel is exit 2
+  unrecorded [--status flagged|dismissed|filed] | --file <path|-> | confirm <id> [--person <id>] | dismiss <id>   the hand-sent messages no thread header matches (console only, not part of the add-on contract; nothing is filed on a guess). --file <path|-> ingests what \`scout_mail sent-sync --unrecorded-out\` writes (JSONL: id, message_id, to [addresses], subject, text, ts), the whole file validated before the first statement (a malformed line is exit 2) and written in ONE transaction: a message the base already knows (an interaction with that id, or a draft whose sent_url is mid:<Message-ID>) is skipped; a recipient is matched to contact points of channel email (any status), a free-mail domain (gmail.com, outlook.com, ...) by the FULL address and any other domain by the domain; exactly one matching person is stored as the candidate, several persons are stored flagged with no candidate, none is NOT stored and counted as no_contact_point; a message already stored (flagged, dismissed or filed) is never re-flagged; answers {count, flagged, already_known, already_flagged, no_contact_point}. With no flag it lists the stored ones (read-only JSON, --status default flagged, oldest first: id, ts, to_addrs, subject, candidate_person, status). confirm <id> files ONE out interaction (email, dm, same id, the stored text and minute) for --person or the stored candidate and sets status filed, in one transaction; exit 3 and nothing written when there is neither, the person does not exist, or the id is unknown or not flagged. dismiss <id> sets status dismissed (exit 3 when unknown or not flagged)
   bounced --file <path|-> [--channel <c>] [--reason <text>]   the way back from \`scout_mail sync --suppress-out\`: read that file (one address per line, blank and # lines skipped, lowercased) and set every matching \`active\` contact point of the channel (default email) to bounced with the reason (default "permanent bounce recorded by scout_mail sync"); a bounced one is left as it is, an opted_out one is never overwritten, an address with no contact point is listed and nothing is created; prints JSON {channel, count, updated, already, opted_out, unknown}, exit 0 whenever the file was readable, one transaction, a re-run answers updated 0; a missing --file, a bad --channel, an unreadable file or an address with whitespace or a control character is exit 2 before any query
   export [--dir <path>]       JSONL copy into ./data (or SCOUT_DATA_DIR)`);
   },

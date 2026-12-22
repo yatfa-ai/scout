@@ -15,6 +15,7 @@ from scout_mail import (
     hand_lines,
     parse_sent,
     run_sent_pass,
+    unrecorded_lines,
 )
 from scout_mail.__main__ import main
 from scout_mail.sentpass import SKIP_REASONS, hand_id, skipped_summary
@@ -262,6 +263,62 @@ class HandLinesTest(unittest.TestCase):
         self.assertEqual(skipped_summary(none), '')
 
 
+MULTI_TO = hand('Message-ID: <h20@mail.example>\n', to='Zed <Zed@Gmail.com>, ann@corp.example, zed@gmail.com')
+NO_TO = crlf('From: Owner <owner@scout.example>\nSubject: Hi\n' + DATE + 'Message-ID: <h21@mail.example>\n\nHello.\n')
+UNREC_MAILBOX = {**MAILBOX, 13: MULTI_TO, 14: NO_TO}
+
+
+class UnrecordedLinesTest(unittest.TestCase):
+    def lines(self, messages=UNREC_MAILBOX):
+        with sent_server(messages=messages) as server:
+            report = run_sent_pass(config_for(server), SENT)
+        return report, unrecorded_lines(report, SENT)
+
+    def test_to_addrs_lists_every_to_address_lowercase_without_repeats(self):
+        report, _ = self.lines()
+        self.assertEqual(by_uid(report)[13]['to_addrs'], ['zed@gmail.com', 'ann@corp.example'])
+        self.assertEqual(by_uid(report)[13]['to_addr'], 'zed@gmail.com')
+        self.assertEqual(by_uid(report)[14]['to_addrs'], [])
+
+    def test_exactly_the_messages_no_header_files_are_written(self):
+        _, lines = self.lines()
+        self.assertEqual([line['id'] for line in lines], [
+            hand_id('<h3@mail.example>'),    # uid 4: ambiguous thread
+            hand_id('<h5@mail.example>'),    # uid 6: header match, thread has no ledger
+            hand_id('<h6@mail.example>'),    # uid 7: a brand-new hand thread
+            hand_id('<h7@mail.example>'),    # uid 8: In-Reply-To names nothing of ours
+            hand_id('<h10@mail.example>'),   # uid 11: header matched, empty text (hand_lines leaves it out)
+            hand_id('<h20@mail.example>'),   # uid 13
+        ])
+
+    def test_a_line_carries_the_full_to_list_subject_text_and_the_utc_minute(self):
+        _, lines = self.lines()
+        self.assertEqual(lines[-1], {
+            'id': hand_id('<h20@mail.example>'), 'message_id': '<h20@mail.example>',
+            'to': ['zed@gmail.com', 'ann@corp.example'], 'subject': 'Re: Hello',
+            'text': 'Thanks, talk Thursday.', 'ts': '2026-12-01 08:15'})
+        self.assertEqual(list(lines[-1]), ['id', 'message_id', 'to', 'subject', 'text', 'ts'])
+
+    def test_a_message_hand_lines_files_or_that_is_an_own_send_is_never_a_line(self):
+        report, lines = self.lines()
+        ids = {line['id'] for line in lines}
+        for filed in hand_lines(report, SENT)[0]:
+            self.assertNotIn(filed['id'], ids)
+        self.assertNotIn(hand_id('<sent-a@scout.example>'), ids)
+
+    def test_a_message_without_a_message_id_a_to_address_or_a_parseable_date_is_never_a_line(self):
+        _, lines = self.lines()
+        ids = {line['id'] for line in lines}
+        self.assertNotIn(hand_id('<h21@mail.example>'), ids)   # no To
+        self.assertNotIn(hand_id('<h8@mail.example>'), ids)    # no Date
+        self.assertNotIn(hand_id('<h9@mail.example>'), ids)    # unparseable Date
+        self.assertEqual(len(ids), len(lines))                 # uid 12 (no Message-ID) is absent too
+
+    def test_the_same_message_twice_in_one_report_is_one_line(self):
+        _, lines = self.lines(messages={1: MULTI_TO, 2: MULTI_TO})
+        self.assertEqual([line['id'] for line in lines], [hand_id('<h20@mail.example>')])
+
+
 class SentSyncCliTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -272,6 +329,7 @@ class SentSyncCliTest(unittest.TestCase):
             for r in SENT]))
         self.cursor = os.path.join(self.dir.name, 'sent-cursor.json')
         self.hand = os.path.join(self.dir.name, 'hand.jsonl')
+        self.unrec = os.path.join(self.dir.name, 'unrecorded.jsonl')
 
     def path(self, name, text):
         path = os.path.join(self.dir.name, name)
@@ -435,6 +493,85 @@ class SentSyncCliTest(unittest.TestCase):
         self.assertIn(hand_id('<h1@mail.example>'), err)
         self.assertIn('NOT advanced', err)
         self.assertFalse(os.path.exists(self.cursor))
+
+    def unrecorded_ids(self):
+        return [json.loads(line)['id'] for line in self.read(self.unrec).splitlines()]
+
+    def test_unrecorded_out_writes_the_unmatched_messages_and_reports_the_count(self):
+        code, out, err, server = self.sent_sync('--sent-cursor-file', self.cursor, '--hand-out', self.hand,
+                                                '--unrecorded-out', self.unrec, '--after-uid', '0')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.unrecorded_ids(), [hand_id('<h%d@mail.example>' % n) for n in (3, 5, 6, 7, 10)])
+        self.assertIn('5 unrecorded messages written to %s' % self.unrec, err)
+        self.assertEqual(json.loads(self.read(self.cursor)), {'uidvalidity': 7, 'after_uid': 12})
+        self.assertTrue(set(server.commands) <= READ_ONLY)
+
+    def test_unrecorded_out_and_hand_out_never_hold_the_same_id(self):
+        self.sent_sync('--hand-out', self.hand, '--unrecorded-out', self.unrec, '--after-uid', '0')
+        handed = {json.loads(line)['id'] for line in self.read(self.hand).splitlines()}
+        self.assertEqual(handed & set(self.unrecorded_ids()), set())
+
+    def test_a_rerun_leaves_the_unrecorded_file_and_cursor_byte_identical(self):
+        self.sent_sync('--sent-cursor-file', self.cursor, '--unrecorded-out', self.unrec, '--after-uid', '0')
+        before = (self.read(self.unrec), self.read(self.cursor))
+        code, out, err, _ = self.sent_sync('--sent-cursor-file', self.cursor, '--unrecorded-out', self.unrec)
+        self.assertEqual((code, json.loads(out)['messages']), (0, []))
+        self.assertEqual((self.read(self.unrec), self.read(self.cursor)), before)
+        self.assertIn('0 unrecorded messages written', err)
+
+    def test_a_rerun_from_the_start_adds_no_line_the_file_already_holds(self):
+        self.sent_sync('--unrecorded-out', self.unrec, '--after-uid', '0')
+        before = self.read(self.unrec)
+        code, _, err, _ = self.sent_sync('--unrecorded-out', self.unrec, '--after-uid', '0')
+        self.assertEqual((code, self.read(self.unrec)), (0, before))
+        self.assertIn('0 unrecorded messages written', err)
+        self.assertIn('(5 found this pass)', err)
+
+    def test_a_nothing_to_write_pass_creates_no_unrecorded_file(self):
+        code, _, err, _ = self.sent_sync('--unrecorded-out', self.unrec, '--after-uid', '0', messages={1: OWN_SEND})
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.exists(self.unrec))
+
+    def test_without_unrecorded_out_no_file_is_written(self):
+        self.sent_sync('--sent-cursor-file', self.cursor, '--after-uid', '0')
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ['empty.env', 'sent-cursor.json', 'sent.json'])
+
+    def test_unrecorded_out_must_differ_from_sent_hand_out_and_the_cursor_file(self):
+        with sent_server() as server:
+            for clash in (self.sent, self.cursor, self.hand):
+                code, _, err = self.run_cli(server, '--sent-cursor-file', self.cursor, '--after-uid', '0',
+                                            '--hand-out', self.hand, '--unrecorded-out', clash)
+                self.assertEqual(code, 2, clash)
+                self.assertIn('--unrecorded-out must differ', err)
+            self.assertEqual(server.sessions, [])
+
+    def test_an_unrecorded_out_that_cannot_be_used_exits_three_before_any_connection(self):
+        with sent_server() as server:
+            code, _, err = self.run_cli(server, '--after-uid', '0',
+                                        '--unrecorded-out', os.path.join(self.dir.name, 'nope', 'u.jsonl'))
+            self.assertEqual(server.sessions, [])
+        self.assertEqual(code, 3)
+        self.assertIn('--unrecorded-out', err)
+
+    def test_an_unrecorded_out_write_failure_exits_four_and_the_cursor_is_not_advanced(self):
+        real = __import__('scout_mail.__main__', fromlist=['x'])._record_replies
+
+        def fail_for_unrecorded(path, lines, prefix='.replies-out-'):
+            if prefix == '.unrecorded-out-':
+                raise OSError('disk full')
+            return real(path, lines, prefix=prefix)
+
+        with mock.patch.object(__import__('scout_mail.__main__', fromlist=['x']), '_record_replies',
+                               side_effect=fail_for_unrecorded):
+            code, out, err, _ = self.sent_sync('--sent-cursor-file', self.cursor, '--unrecorded-out', self.unrec,
+                                               '--after-uid', '0')
+        self.assertEqual(code, 4)
+        self.assertEqual(json.loads(out)['after_uid'], 12)
+        self.assertIn('disk full', err)
+        self.assertIn(hand_id('<h3@mail.example>'), err)
+        self.assertIn('NOT advanced', err)
+        self.assertFalse(os.path.exists(self.cursor))
+        self.assertFalse(os.path.exists(self.unrec))
 
     def test_a_cursor_write_failure_exits_four_with_the_pair_on_stderr(self):
         with mock.patch.object(__import__('scout_mail.__main__', fromlist=['x']), '_write_text_atomically',
