@@ -178,6 +178,8 @@ class RepliesOutCliTest(unittest.TestCase):
             'SCOUT_IMAP_USER': 'scout', 'SCOUT_IMAP_PASSWORD': 'secret',
         }
         out, err = io.StringIO(), io.StringIO()
+        if not (os.path.exists(self.cursor) and '--cursor-file' in extra):  # a first run names its start
+            extra = (*extra, '--after-uid', '0')
         with FakeImapServer(messages=messages) as server:
             env['SCOUT_IMAP_PORT'] = str(server.port)
             with mock.patch.dict(os.environ, env, clear=True):

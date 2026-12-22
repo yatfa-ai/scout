@@ -17,7 +17,7 @@ import stat
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from .imap import FetchError, load_imap_config
 from .message import MessageError, build_message
@@ -79,7 +79,8 @@ USAGE = (
     '  run it is accepted and nothing is read or appended. The --sent-out record is written first.\n'
     '  Exit: 0 no item failed, 1 an item failed, 2 usage, 3 refused batch, config or --sent-out file,\n'
     '  4 no item failed but a Sent copy failed (the message WAS sent; 1 wins when both happen).\n'
-    '       python3 -m scout_mail sync --sent FILE|- [--after-uid N] [--uidvalidity V] [--limit N]\n'
+    '       python3 -m scout_mail sync --sent FILE|- (--since YYYY-MM-DD | --after-uid N | --cursor-file PATH)\n'
+    '                  [--uidvalidity V] [--limit N]\n'
     '                  [--suppress-file PATH]... [--suppress-out PATH] [--cursor-file PATH] [--replies-out PATH]\n'
     '  Reads the mailbox read-only (SCOUT_IMAP_* settings; no SMTP settings) and prints a JSON report:\n'
     '  each new message classified and matched to a thread of --sent (a JSON list of\n'
@@ -104,13 +105,18 @@ USAGE = (
     '  writable directory (else exit 3 before any connection), and must differ from --sent, --suppress-file,\n'
     '  --suppress-out and --cursor-file (else exit 2). The printed report is the same with or without it.\n'
     '  Then: soc inbound --file PATH. One writer at a time.\n'
+    '  A first run needs a start (see the refusal text): --since DATE or --after-uid N (not both).\n'
+    '  --since YYYY-MM-DD (a UTC date) starts at the oldest message the server dates on or after that day\n'
+    '  (UID SEARCH SINCE, read-only, date-granular on the server\'s INTERNALDATE); when none matches, at the\n'
+    '  mailbox\'s current highest UID, so the next run reads only what arrives later.\n'
     '  --cursor-file PATH keeps the UID cursor between runs: one JSON object {"uidvalidity": N,\n'
-    '  "after_uid": N} (non-negative integers). A missing file is a first pass (from UID 0, no UIDVALIDITY\n'
-    '  check). After a successful pass, and after --suppress-out has been recorded, the new pair is written\n'
-    '  atomically (only when it is new or changed). It cannot be combined with --after-uid or --uidvalidity\n'
+    '  "after_uid": N} (non-negative integers). A missing file is a first pass: it takes --since or\n'
+    '  --after-uid, with no UIDVALIDITY check. After a successful pass, and after --suppress-out has been\n'
+    '  recorded, the new pair is written atomically (only when it is new or changed). Once the file exists it\n'
+    '  is the start: --since and --after-uid are then refused (exit 2), and --uidvalidity never goes with it\n'
     '  (exit 2). An existing file that is not exactly that object, or a directory that is missing or not\n'
     '  writable, exits 3 before any connection. If the server reports another UIDVALIDITY the pass exits 3,\n'
-    '  the file is untouched, and deleting it restarts from UID 0 (never automatic). One writer at a time.\n'
+    '  the file is untouched, and moving it aside and giving a start restarts (never automatic). One writer at a time.\n'
     '  Exit: 0 ok, 1 fetch failed, 2 usage, 3 refused (bad --sent, suppress file, --suppress-out,\n'
     '  --replies-out or --cursor-file file, UIDVALIDITY changed, missing IMAP settings), 4 the report was\n'
     '  printed but --suppress-out or --replies-out could not be written (stderr names the addresses not\n'
@@ -211,14 +217,28 @@ def _read_suppress_files(paths):
     return suppressed or ()
 
 
+def _parse_since(text):
+    """The `datetime.date` of a strict ASCII `YYYY-MM-DD`; None for anything else (a real calendar day, year 1000 or later)."""
+    if len(text) != 10 or text[4] != '-' or text[7] != '-' or not text.replace('-', '').isascii():
+        return None
+    if not text.replace('-', '').isdigit():
+        return None
+    try:
+        day = date(int(text[:4]), int(text[5:7]), int(text[8:]))
+    except ValueError:
+        return None
+    return day if day.year >= 1000 else None
+
+
 def _parse_sync_args(args):
     """Return (options, None) or (None, error text)."""
-    options = {'sent': None, 'after_uid': 0, 'uidvalidity': None, 'limit': 100, 'suppress_files': [], 'suppress_out': None,
-               'cursor_file': None, 'replies_out': None}
+    options = {'sent': None, 'after_uid': 0, 'since': None, 'uidvalidity': None, 'limit': 100, 'suppress_files': [],
+               'suppress_out': None, 'cursor_file': None, 'replies_out': None}
     given = set()
     names = {
         '--sent': 'sent',
         '--after-uid': 'after_uid',
+        '--since': 'since',
         '--uidvalidity': 'uidvalidity',
         '--limit': 'limit',
         '--suppress-file': 'suppress_files',
@@ -245,6 +265,10 @@ def _parse_sync_args(args):
             options[key].append(value)
         elif key in ('sent', 'suppress_out', 'cursor_file', 'replies_out'):
             options[key] = value
+        elif key == 'since':
+            options[key] = _parse_since(value)
+            if options[key] is None:
+                return None, '--since needs a date written YYYY-MM-DD (UTC), e.g. 2026-01-31'
         else:
             try:
                 number = int(value)
@@ -256,8 +280,22 @@ def _parse_sync_args(args):
         position += 1
     if options['sent'] is None:
         return None, '--sent is required'
-    if options['cursor_file'] is not None and given & {'after_uid', 'uidvalidity'}:
-        return None, '--cursor-file cannot be combined with --after-uid or --uidvalidity'
+    if given >= {'after_uid', 'since'}:
+        return None, '--since cannot be combined with --after-uid: give one start'
+    if options['cursor_file'] is not None and 'uidvalidity' in given:
+        return None, '--cursor-file cannot be combined with --uidvalidity'
+    cursor_exists = options['cursor_file'] is not None and os.path.exists(options['cursor_file'])
+    if cursor_exists and given & {'after_uid', 'since'}:
+        return None, (
+            '--cursor-file %s exists and is the start: --after-uid and --since are for a first run only '
+            '(drop the option, or move the file aside to start again)' % options['cursor_file']
+        )
+    if not cursor_exists and not given & {'after_uid', 'since'}:
+        return None, (
+            'no start: a first run must say where to start, with --since YYYY-MM-DD (UTC) or --after-uid N '
+            '(--after-uid 0 reads the whole mailbox, on purpose); an existing --cursor-file is the start '
+            'of every later run. Nothing was read'
+        )
     if 'replies_out' in given:
         if not options['replies_out']:
             return None, '--replies-out needs a path'
@@ -305,12 +343,14 @@ def _sync(args, stdin, stdout, stderr):
             uidvalidity=uidvalidity,
             limit=options['limit'],
             already_suppressed=suppressed,
+            since=options['since'],
         )
     except UidValidityMismatch as error:
         stderr.write('scout_mail sync refused: %s\n' % error)
         if cursor is not None:
             stderr.write(
-                'scout_mail sync: %s is left as it is; delete it to restart from UID 0\n' % options['cursor_file']
+                'scout_mail sync: %s is left as it is; move it aside and give --since or --after-uid to start again\n'
+                % options['cursor_file']
             )
         return 3
     except FetchError as error:

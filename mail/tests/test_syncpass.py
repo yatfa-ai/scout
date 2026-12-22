@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -13,6 +14,7 @@ from scout_mail import (
     ImapConfig,
     SentRecord,
     UidValidityMismatch,
+    fetch_new,
     parse_sent,
     run_sync_pass,
 )
@@ -196,6 +198,23 @@ class SyncPassTest(unittest.TestCase):
         self.assertEqual(set(server.sessions[0]['fetch_items']), {'(BODY.PEEK[])'})
         self.assertEqual(server.appended, {})
 
+    def test_since_resolves_the_start_on_the_open_connection_and_moves_the_cursor_to_it(self):
+        dates = {uid: datetime.date(2025, 6, 1) for uid in MAILBOX}
+        with FakeImapServer(messages=MAILBOX, dates=dates) as server:
+            report = run_sync_pass(config_for(server), SENT, since=datetime.date(2026, 1, 1))
+        self.assertEqual((report['messages'], report['after_uid']), ([], 6))
+        self.assertEqual(len(server.sessions), 1)
+        self.assertTrue(set(server.commands) <= READ_ONLY, server.commands)
+
+    def test_since_and_a_nonzero_after_uid_are_refused_before_any_connection(self):
+        fetch_fn = mock.Mock()
+        with self.assertRaises(ValueError):
+            run_sync_pass(None, SENT, after_uid=2, since=datetime.date(2026, 1, 1), fetch_fn=fetch_fn)
+        fetch_fn.assert_not_called()
+        for bad in ('2026-01-01', datetime.datetime(2026, 1, 1)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fetch_new(ImapConfig(host='127.0.0.1', port=1, security='none', user='u', password='p'), since=bad)
+
     def test_a_wrong_password_raises_a_scrubbed_fetch_error(self):
         with FakeImapServer(messages=MAILBOX, echo_password=True) as server:
             with self.assertRaises(FetchError) as caught:
@@ -266,7 +285,11 @@ class SyncCliTest(unittest.TestCase):
         values.update(extra)
         return values
 
-    def run_cli(self, argv, stdin='', environ=None):
+    def run_cli(self, argv, stdin='', environ=None, start=True):
+        # A first `sync` must name where to start. Most tests read the whole fake mailbox on purpose, so
+        # they get `--after-uid 0`; `start=False` passes argv as given (the refusal tests).
+        if start and argv[:1] == ['sync'] and not {'--after-uid', '--since', '--cursor-file'} & set(argv):
+            argv = [*argv, '--after-uid', '0']
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, environ or {}, clear=environ is not None):
             code = main(argv, stdin=io.StringIO(stdin), stdout=out, stderr=err)
@@ -565,6 +588,94 @@ class SyncCliTest(unittest.TestCase):
         self.assertEqual((code, out, sessions), (3, '', 0))
         self.assertIn('refused', err)
 
+    def test_a_sync_with_no_start_is_refused_naming_both_options_and_touches_nothing(self):
+        with FakeImapServer(messages=MAILBOX) as server:
+            code, out, err = self.run_cli(['sync', '--sent', self.sent], environ=self.env(server), start=False)
+            sessions = len(server.sessions)
+        self.assertEqual((code, out, sessions), (2, '', 0))
+        self.assertIn('scout_mail sync: no start', err)
+        self.assertIn('--since', err)
+        self.assertIn('--after-uid', err)
+        # No IMAP settings are needed to be refused, and nothing is created.
+        code, out, err = self.run_cli(['sync', '--sent', self.sent], environ={}, start=False)
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('no start', err)
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ['empty.env', 'sent.json'])
+
+    def test_after_uid_zero_is_a_deliberate_full_read(self):
+        with FakeImapServer(messages=MAILBOX) as server:
+            code, out, err = self.run_cli(
+                ['sync', '--sent', self.sent, '--after-uid', '0'], environ=self.env(server), start=False
+            )
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual([m['uid'] for m in json.loads(out)['messages']], [1, 2, 3, 4, 5, 6])
+
+    def test_since_with_after_uid_is_refused_before_any_connection(self):
+        with FakeImapServer(messages=MAILBOX) as server:
+            for argv in (['--since', '2026-01-01', '--after-uid', '0'], ['--after-uid', '3', '--since', '2026-01-01']):
+                with self.subTest(argv=argv):
+                    code, out, err = self.run_cli(['sync', '--sent', self.sent, *argv], environ=self.env(server), start=False)
+                    self.assertEqual((code, out, len(server.sessions)), (2, '', 0))
+                    self.assertIn('--since cannot be combined with --after-uid', err)
+
+    def test_since_must_be_a_strict_utc_date(self):
+        for value in ('2026-1-5', '2026-13-01', '2026-02-30', '26-01-05', '2026/01/05', '2026-01-05T00:00', '', ' 2026-01-05',
+                      '２０２６-01-05', '0999-01-05'):
+            with self.subTest(value=value):
+                code, out, err = self.run_cli(['sync', '--sent', 'a', '--since', value], environ={}, start=False)
+                self.assertEqual((code, out), (2, ''))
+                self.assertIn('--since needs a date written YYYY-MM-DD', err)
+
+    def test_since_with_matches_starts_at_the_oldest_match_and_writes_no_file(self):
+        dates = {1: datetime.date(2026, 1, 10), 2: datetime.date(2026, 2, 10), 3: datetime.date(2026, 3, 1),
+                 4: datetime.date(2026, 3, 2), 5: datetime.date(2026, 2, 28), 6: datetime.date(2026, 3, 9)}
+        with FakeImapServer(messages=MAILBOX, dates=dates) as server:
+            code, out, err = self.run_cli(
+                ['sync', '--sent', self.sent, '--since', '2026-03-01'], environ=self.env(server), start=False
+            )
+            commands, lines = server.commands, server.lines
+        self.assertEqual((code, err), (0, ''))
+        report = json.loads(out)
+        # SINCE matches UIDs 3, 4 and 6; the start is the lowest match minus one, so 5 (an older date at a
+        # higher UID) is read too.
+        self.assertEqual([m['uid'] for m in report['messages']], [3, 4, 5, 6])
+        self.assertEqual(report['after_uid'], 6)
+        untagged = [line.partition(' ')[2] for line in lines]
+        self.assertIn('UID SEARCH SINCE 1-Mar-2026', untagged)
+        self.assertIn('UID SEARCH UID 3:*', untagged)
+        self.assertTrue(set(commands) <= READ_ONLY, commands)
+        self.assertEqual(os.listdir(self.dir.name).count('cursor.json'), 0)
+
+    def test_since_matching_nothing_reports_the_highest_uid_and_fetches_nothing(self):
+        dates = {uid: datetime.date(2025, 6, 1) for uid in MAILBOX}
+        with FakeImapServer(messages=MAILBOX, dates=dates) as server:
+            code, out, err = self.run_cli(
+                ['sync', '--sent', self.sent, '--since', '2026-01-01'], environ=self.env(server), start=False
+            )
+            commands = server.commands
+        self.assertEqual((code, err), (0, ''))
+        report = json.loads(out)
+        self.assertEqual((report['messages'], report['after_uid']), ([], 6))
+        self.assertNotIn('UID FETCH', commands)
+
+    def test_since_on_an_empty_mailbox_reports_zero(self):
+        with FakeImapServer(messages={}) as server:
+            code, out, err = self.run_cli(
+                ['sync', '--sent', self.sent, '--since', '2026-01-01'], environ=self.env(server), start=False
+            )
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(json.loads(out)['after_uid'], 0)
+
+    def test_since_is_checked_against_a_given_uidvalidity_before_anything_is_searched(self):
+        with FakeImapServer(messages=MAILBOX, uidvalidity=9) as server:
+            code, out, err = self.run_cli(
+                ['sync', '--sent', self.sent, '--since', '2026-01-01', '--uidvalidity', '7'],
+                environ=self.env(server), start=False,
+            )
+            commands = server.commands
+        self.assertEqual((code, out), (3, ''))
+        self.assertNotIn('UID SEARCH', commands)
+
     def test_bad_options_exit_two_with_usage(self):
         for argv in (
             ['sync'],
@@ -576,6 +687,7 @@ class SyncCliTest(unittest.TestCase):
             ['sync', '--sent', 'a', '--bogus', '1'],
             ['sync', '--sent', 'a', 'extra'],
             ['sync', '--sent', 'a', '--suppress-out'],
+            ['sync', '--sent', 'a', '--since'],
         ):
             with self.subTest(argv=argv):
                 code, out, err = self.run_cli(argv, environ={})
@@ -615,7 +727,11 @@ class SyncCursorFileTest(unittest.TestCase):
     def stored(self):
         return json.loads(self.read_bytes(self.cursor).decode('utf-8'))
 
-    def run_cli(self, server, *extra, environ=None):
+    def run_cli(self, server, *extra, environ=None, start=True):
+        # The first run (no cursor file yet) must name where to start; these tests read all of the fake
+        # mailbox on purpose. `start=False` passes `extra` as given.
+        if start and not os.path.exists(self.cursor) and not {'--after-uid', '--since'} & set(extra):
+            extra = (*extra, '--after-uid', '0')
         env = {
             'SCOUT_ENV_FILE': self.empty_env,
             'SCOUT_IMAP_HOST': '127.0.0.1',
@@ -679,7 +795,7 @@ class SyncCursorFileTest(unittest.TestCase):
         self.assertEqual((code, out), (3, ''))
         self.assertIn('42', err)
         self.assertIn(self.cursor, err)
-        self.assertIn('delete', err)
+        self.assertIn('move it aside', err)
         self.assertNotIn('UID SEARCH', server.commands)
         self.assertNotIn('UID FETCH', server.commands)
         self.assertEqual(self.read_bytes(self.cursor), before)
@@ -725,13 +841,61 @@ class SyncCursorFileTest(unittest.TestCase):
         code, out, _, server = self.sync()
         self.assertEqual((code, out, len(server.sessions)), (3, '', 0))
 
-    def test_it_cannot_be_combined_with_after_uid_or_uidvalidity(self):
-        for extra in (['--after-uid', '2'], ['--uidvalidity', '7'], ['--uidvalidity', '7', '--after-uid', '0']):
+    def test_an_existing_file_refuses_a_start_option_and_uidvalidity_never_goes_with_it(self):
+        self.path('cursor.json', json.dumps({'uidvalidity': 7, 'after_uid': 3}))
+        before = self.read_bytes(self.cursor)
+        for extra in (['--after-uid', '2'], ['--after-uid', '0'], ['--since', '2026-01-01'], ['--uidvalidity', '7']):
             with self.subTest(extra=extra):
                 code, out, err, server = self.sync(MAILBOX, *extra)
                 self.assertEqual((code, out, len(server.sessions)), (2, '', 0))
                 self.assertIn('usage:', err)
+                self.assertEqual(self.read_bytes(self.cursor), before)
+
+    def test_a_missing_file_takes_a_start_option_but_never_uidvalidity(self):
+        for extra in (['--uidvalidity', '7'], ['--uidvalidity', '7', '--after-uid', '0']):
+            with self.subTest(extra=extra):
+                code, out, err, server = self.sync(MAILBOX, *extra)
+                self.assertEqual((code, out, len(server.sessions)), (2, '', 0))
+                self.assertIn('--uidvalidity', err)
                 self.assertFalse(os.path.exists(self.cursor))
+        code, out, err, _ = self.sync(MAILBOX, '--after-uid', '2')
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual([m['uid'] for m in json.loads(out)['messages']], [3, 4, 5, 6])
+        self.assertEqual(self.stored(), {'uidvalidity': 7, 'after_uid': 6})
+
+    def test_a_missing_file_with_no_start_is_refused_before_any_connection(self):
+        with FakeImapServer(messages=MAILBOX) as server:
+            code, out, err = self.run_cli(server, '--cursor-file', self.cursor, start=False)
+            sessions = len(server.sessions)
+        self.assertEqual((code, out, sessions), (2, '', 0))
+        self.assertIn('--since', err)
+        self.assertIn('--after-uid', err)
+        self.assertFalse(os.path.exists(self.cursor))
+
+    def test_a_missing_file_with_since_writes_the_resolved_cursor(self):
+        dates = {uid: datetime.date(2026, 3, uid) for uid in MAILBOX}  # UID 1 on 1 March ... UID 6 on 6 March
+        with FakeImapServer(messages=MAILBOX, dates=dates) as server:
+            code, out, err = self.run_cli(server, '--cursor-file', self.cursor, '--since', '2026-03-04')
+            commands = server.commands
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual([m['uid'] for m in json.loads(out)['messages']], [4, 5, 6])
+        self.assertEqual(self.stored(), {'uidvalidity': 7, 'after_uid': 6})
+        self.assertTrue(set(commands) <= READ_ONLY, commands)
+
+    def test_since_matching_nothing_writes_the_highest_uid_so_the_next_run_does_not_read_the_history(self):
+        dates = {uid: datetime.date(2025, 12, 1) for uid in MAILBOX}  # every message is old
+        with FakeImapServer(messages=MAILBOX, dates=dates) as server:
+            code, out, err = self.run_cli(server, '--cursor-file', self.cursor, '--since', '2026-03-04')
+        self.assertEqual((code, err), (0, ''))
+        report = json.loads(out)
+        self.assertEqual((report['messages'], report['after_uid']), ([], 6))
+        self.assertEqual(self.stored(), {'uidvalidity': 7, 'after_uid': 6})
+        newer = dict(MAILBOX)
+        newer[7] = REPLY
+        code, out, _, server = self.sync(newer)  # the next run, no start option: the file is the start
+        self.assertEqual(code, 0)
+        self.assertEqual([m['uid'] for m in json.loads(out)['messages']], [7])
+        self.assertEqual(self.stored(), {'uidvalidity': 7, 'after_uid': 7})
 
     def test_an_empty_cursor_file_path_is_a_usage_error(self):
         with FakeImapServer(messages=MAILBOX) as server:

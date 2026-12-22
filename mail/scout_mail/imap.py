@@ -23,8 +23,8 @@ as unset.
 
 Read-only by construction: the mailbox is opened with EXAMINE, messages are fetched with
 BODY.PEEK[] (which never sets \\Seen), and the only commands ever sent are CAPABILITY, STARTTLS,
-then LOGIN (password mode) or AUTHENTICATE XOAUTH2 (token mode), EXAMINE, UID SEARCH, UID FETCH
-and LOGOUT. There is no STORE, EXPUNGE, DELETE or APPEND.
+then LOGIN (password mode) or AUTHENTICATE XOAUTH2 (token mode), EXAMINE, UID SEARCH (also with
+SINCE, when the caller asks for a start date), UID FETCH and LOGOUT. There is no STORE, EXPUNGE, DELETE or APPEND.
 Neither the password nor the token appears in an exception message: everything raised from
 `fetch_new` is scrubbed.
 `fetch_new` stays read-only whatever else the package does: filing a sent copy (IMAP APPEND) lives
@@ -33,10 +33,11 @@ in `sent.py`, a separate module that this one never imports.
 
 import base64
 import dataclasses
+import datetime
 import imaplib
 import os
 import ssl
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from .transport import (
     DEFAULT_TIMEOUT,
@@ -87,10 +88,15 @@ class ImapConfig:
 
 @dataclasses.dataclass(frozen=True)
 class FetchResult:
-    """`uidvalidity` of the mailbox and `messages` as (uid, raw bytes), oldest first."""
+    """`uidvalidity` of the mailbox and `messages` as (uid, raw bytes), oldest first.
+
+    `start_after_uid` is the UID the fetch actually started above: the caller's `after_uid`, or the
+    one `fetch_new(since=...)` resolved. None for a fetch function that does not say.
+    """
 
     uidvalidity: int
     messages: List[Tuple[int, bytes]]
+    start_after_uid: Optional[int] = None
 
 
 def load_imap_config(environ=None):
@@ -195,6 +201,19 @@ def _connect(config, timeout):
     return connection
 
 
+_MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+
+
+def imap_date(day):
+    """`day` (a `datetime.date`) as an IMAP search date, `d-Mon-yyyy` (English month, whatever the locale)."""
+    return '%d-%s-%04d' % (day.day, _MONTHS[day.month - 1], day.year)
+
+
+def _search_uids(connection, *criteria):
+    data = _expect_ok(connection.uid('SEARCH', None, *criteria), 'search')
+    return sorted({int(token) for chunk in data if chunk for token in chunk.split()})
+
+
 def _uidvalidity(connection):
     _, values = connection.response('UIDVALIDITY')
     for value in reversed(values or []):
@@ -224,7 +243,7 @@ def _login(connection, config):
     return connection.login(config.user, config.password)
 
 
-def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT, expect_uidvalidity=None):
+def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT, expect_uidvalidity=None, since=None):
     """Return messages in `config.mailbox` with a UID above `after_uid`, oldest first.
 
     At most `limit` messages come back, so a caller catching up on a large mailbox advances its
@@ -234,11 +253,22 @@ def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT,
 
     When `expect_uidvalidity` is given and the server reports another value, raises
     `UidValidityChanged` (a `FetchError`) before searching or fetching anything.
+
+    `since` (a `datetime.date`, only with `after_uid` 0) replaces the caller's start by one resolved on
+    the same read-only connection: `UID SEARCH SINCE d-Mon-yyyy`, then the start is the lowest matching
+    UID minus one. SINCE is date-granular on the server's INTERNALDATE. When nothing matches the start is
+    the mailbox's current highest UID (never 0, which would read the whole history on the next run), or 0
+    for an empty mailbox. `FetchResult.start_after_uid` says what was resolved.
     """
     if not isinstance(after_uid, int) or isinstance(after_uid, bool) or after_uid < 0:
         raise ValueError('after_uid must be a non-negative integer')
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         raise ValueError('limit must be a positive integer')
+    if since is not None:
+        if not isinstance(since, datetime.date) or isinstance(since, datetime.datetime):
+            raise ValueError('since must be a date')
+        if after_uid:
+            raise ValueError('since cannot be combined with an after_uid above 0')
     scrub = _imap_scrubber(config)
     connection = None
     try:
@@ -248,9 +278,15 @@ def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT,
         uidvalidity = _uidvalidity(connection)
         if expect_uidvalidity is not None and uidvalidity != expect_uidvalidity:
             raise UidValidityChanged(uidvalidity, expect_uidvalidity)
-        data = _expect_ok(connection.uid('SEARCH', None, 'UID %d:*' % (after_uid + 1)), 'search')
+        if since is not None:
+            matching = _search_uids(connection, 'SINCE', imap_date(since))
+            if matching:
+                after_uid = matching[0] - 1
+            else:
+                everything = _search_uids(connection, 'UID 1:*')
+                after_uid = everything[-1] if everything else 0
         # A server answers `n:*` with the last message when nothing is above n, so filter.
-        found = sorted({int(token) for chunk in data if chunk for token in chunk.split()})
+        found = _search_uids(connection, 'UID %d:*' % (after_uid + 1))
         wanted = [uid for uid in found if uid > after_uid][:limit]
         messages = []
         for uid in wanted:
@@ -258,7 +294,7 @@ def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT,
             body = next((part[1] for part in reply if isinstance(part, tuple)), None)
             if body is not None:  # absent when the message was expunged since the search
                 messages.append((uid, bytes(body)))
-        return FetchResult(uidvalidity=uidvalidity, messages=messages)
+        return FetchResult(uidvalidity=uidvalidity, messages=messages, start_after_uid=after_uid)
     except UidValidityChanged:
         raise
     except FetchError as error:
