@@ -11,11 +11,12 @@ which selects it read-only (EXAMINE, BODY.PEEK).
     {
       "uidvalidity": int,        # of the Sent folder
       "after_uid": int,          # the highest UID actually returned (the caller's value when nothing new)
-      "messages": [{uid, kind, reason, message_id, to_addr, subject, text, date,
+      "messages": [{uid, kind, reason, message_id, to_addr, to_addrs, subject, text, date,
                     thread, how, candidates, own_send}],
     }
 
-`to_addr` is the first To address, lowercased (None when the message has none). `own_send` is True
+`to_addr` is the first To address, lowercased (None when the message has none); `to_addrs` is every To
+address, lowercased, without repeats ([] when none). `own_send` is True
 when the message's Message-ID equals a `--sent` journal entry's: a message `scout_mail send` sent
 (copied into the folder by `--append-sent`, or filed there by the provider), which `soc mail-sent`
 already recorded. Everything else about an entry reads as in `syncpass`.
@@ -88,6 +89,20 @@ def _to_addr(raw):
     return None
 
 
+def _to_addrs(raw):
+    """Every To address of `raw`, lowercased, in header order, without repeats; [] when absent or unreadable."""
+    found = []
+    try:
+        msg = BytesParser(policy=policy.compat32).parsebytes(bytes(raw), headersonly=True)
+        for _, address in getaddresses([str(value) for value in msg.get_all('To', [])]):
+            address = address.strip().lower()
+            if address and address not in found:
+                found.append(address)
+    except Exception:
+        return []
+    return found
+
+
 def _entry(uid, inbound, match, own_send, raw):
     return {
         'uid': uid,
@@ -95,6 +110,7 @@ def _entry(uid, inbound, match, own_send, raw):
         'reason': inbound.reason,
         'message_id': inbound.message_id,
         'to_addr': _to_addr(raw),
+        'to_addrs': _to_addrs(raw),
         'subject': inbound.subject,
         'text': _text_of(raw),
         'date': _date_of(raw),
@@ -221,6 +237,38 @@ def hand_lines(report, sent):
         line['id'] = row_id
         lines.append(line)
     return lines, skipped
+
+
+def unrecorded_lines(report, sent):
+    """The `soc unrecorded --file` lines: one per message `hand_lines` did not file and nothing else recorded.
+
+    A message is a line when it has a Message-ID, at least one To address and a parseable Date, and is
+    neither an own send (`soc mail-sent` recorded it) nor one `hand_lines` files (a header match). It is
+    what the owner sent BY HAND that no thread header ties to a journal message, so the base cannot say
+    which person it went to: the console flags it and the owner confirms or dismisses it. Nothing here
+    guesses a person. A message without a parseable Date is left out, because the line's `ts` is read as
+    a funnel stage boundary and a default would misfile the touch. Keys: id (`hand_id`), message_id, to
+    (every To address, lowercase), subject, text, ts (the Date as UTC `YYYY-MM-DD HH:MM`, as `hand_lines`).
+    """
+    filed = {line['id'] for line in hand_lines(report, sent)[0]}
+    lines = []
+    seen = set()
+    for message in report['messages']:
+        if message['own_send'] or not message['message_id'] or not message['to_addrs'] or not message['date']:
+            continue
+        row_id = hand_id(message['message_id'])
+        if row_id in filed or row_id in seen:
+            continue
+        seen.add(row_id)
+        lines.append({
+            'id': row_id,
+            'message_id': message['message_id'].strip(),
+            'to': list(message['to_addrs']),
+            'subject': message['subject'] or '',
+            'text': message['text'] or '',
+            'ts': message['date'],
+        })
+    return lines
 
 
 def skipped_summary(skipped):

@@ -1,4 +1,4 @@
-// Restore from JSONL backups (channels, addons, people, posts, contact_points, campaigns, templates, drafts, interactions, questions, ledger, leads) written by `soc export`,
+// Restore from JSONL backups (channels, addons, people, posts, contact_points, campaigns, templates, drafts, interactions, questions, ledger, leads, unrecorded_sends) written by `soc export`,
 // or load records an operator wrote themselves in the same shape (README: "Importing your own records"):
 // people, posts, campaigns, drafts, templates and interactions may all arrive without an id (an interaction
 // without one is past contact history: its id is derived, see lib/interaction-id.mjs).
@@ -539,6 +539,17 @@ try {
        r.stage_at ?? r.updated_at ?? r.created_at]);
   }
   await cli.query(`select setval(pg_get_serial_sequence('leads','id'), max(id)) from leads having max(id) is not null`);
+
+  // unrecorded_sends: the id is the primary key, so a row already in the database (its status included:
+  // a dismissed or filed one is never re-flagged by a restore) is kept as is. After `people`, which
+  // candidate_person references. Both column lists are explicit, like every leg above.
+  for (const r of read('unrecorded_sends')) {
+    await cli.query(
+      `insert into unrecorded_sends (id,message_id,to_addrs,subject,text,ts,candidate_person,status,created_at,decided_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,coalesce($9, now()),$10) on conflict (id) do nothing`,
+      [r.id, r.message_id, r.to_addrs, r.subject ?? null, r.text ?? null, r.ts, r.candidate_person ?? null,
+       r.status ?? 'flagged', r.created_at ?? null, r.decided_at ?? null]);
+  }
 
   await cli.query('commit');
   const c = await q(`select (select count(*) from people) p, (select count(*) from interactions) i,
