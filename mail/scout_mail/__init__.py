@@ -45,7 +45,7 @@ from .suppress import SuppressedRecipient, check_recipients, suppressed_from
 from .syncpass import UidValidityMismatch, parse_sent, run_sync_pass
 from .template import TemplateError, fill, fill_spec, placeholder_problem
 from .threads import SentRecord, ThreadMatch, match_thread
-from .transport import ConfigError, DeliveryError, SmtpConfig, deliver, load_config
+from .transport import ConfigError, DeliveryError, SmtpConfig, TokenCommandError, deliver, fetch_token, load_config
 
 __all__ = [
     'ConfigError',
@@ -60,6 +60,7 @@ __all__ = [
     'SuppressedRecipient',
     'TemplateError',
     'ThreadMatch',
+    'TokenCommandError',
     'UidValidityChanged',
     'UidValidityMismatch',
     'append_sent',
@@ -68,6 +69,7 @@ __all__ = [
     'classify',
     'deliver',
     'fetch_new',
+    'fetch_token',
     'fill',
     'fill_spec',
     'load_config',

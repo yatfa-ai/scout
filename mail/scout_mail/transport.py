@@ -11,6 +11,10 @@ git-ignored env file read by a small parser (path in SCOUT_ENV_FILE, default
     SCOUT_SMTP_PASSWORD   the relay password; or SCOUT_SMTP_TOKEN, never both
     SCOUT_SMTP_TOKEN      an OAuth access token the caller already holds (XOAUTH2; Scout
                           performs no OAuth exchange of its own)
+    SCOUT_SMTP_TOKEN_COMMAND
+                          a command the OPERATOR configures that prints a fresh access token on the first
+                          line of its stdout (run without a shell, see `fetch_token`); needs
+                          SCOUT_SMTP_USER and excludes SCOUT_SMTP_TOKEN and SCOUT_SMTP_PASSWORD
 
 An empty value counts as unset, so the placeholders in `.env.example` are inert.
 Neither the password nor the token appears in an exception message: errors name
@@ -25,8 +29,10 @@ import base64
 import dataclasses
 import ipaddress
 import os
+import shlex
 import smtplib
 import ssl
+import subprocess
 from email import utils
 
 from .suppress import check_recipients, recipient_addresses
@@ -35,6 +41,7 @@ DEFAULT_TIMEOUT = 30.0
 SECURITY_MODES = ('starttls', 'ssl', 'none')
 DEFAULT_PORTS = {'starttls': 587, 'ssl': 465, 'none': 25}
 DEFAULT_ENV_FILE = '.env'
+TOKEN_COMMAND_TIMEOUT = 30
 
 
 class ConfigError(ValueError):
@@ -52,6 +59,11 @@ class DeliveryError(Exception):
         self.refused = refused
 
 
+class TokenCommandError(DeliveryError):
+    """SCOUT_SMTP_TOKEN_COMMAND failed. The message names the exit status or the reason class only:
+    never the command's output and never the token."""
+
+
 @dataclasses.dataclass(frozen=True)
 class SmtpConfig:
     host: str
@@ -60,6 +72,9 @@ class SmtpConfig:
     user: str = None
     password: str = dataclasses.field(default=None, repr=False)
     token: str = dataclasses.field(default=None, repr=False)
+    # The operator's SCOUT_SMTP_TOKEN_COMMAND (a command line). When it is set `token` starts None and
+    # `fetch_token` supplies a fresh one per chunk of a send pass.
+    token_command: str = dataclasses.field(default=None, repr=False)
 
 
 def parse_env_file(text):
@@ -143,14 +158,65 @@ def load_config(environ=None):
     user = get('SCOUT_SMTP_USER')
     password = merged.get('SCOUT_SMTP_PASSWORD') or None
     token = merged.get('SCOUT_SMTP_TOKEN') or None
+    token_command = get('SCOUT_SMTP_TOKEN_COMMAND')
     if password is not None and token is not None:
         raise ConfigError('SCOUT_SMTP_PASSWORD and SCOUT_SMTP_TOKEN must not both be set')
-    if token is not None:
+    if token_command is not None:
+        if password is not None or token is not None:
+            raise ConfigError(
+                'SCOUT_SMTP_TOKEN_COMMAND must not be set together with SCOUT_SMTP_PASSWORD or SCOUT_SMTP_TOKEN'
+            )
+        if user is None:
+            raise ConfigError('SCOUT_SMTP_USER is required with SCOUT_SMTP_TOKEN_COMMAND')
+        try:
+            if not shlex.split(token_command):
+                raise ValueError
+        except ValueError:
+            raise ConfigError('SCOUT_SMTP_TOKEN_COMMAND is not a usable command line') from None
+    elif token is not None:
         if user is None:
             raise ConfigError('SCOUT_SMTP_USER is required with SCOUT_SMTP_PASSWORD or SCOUT_SMTP_TOKEN')
     elif (user is None) != (password is None):
         raise ConfigError('SCOUT_SMTP_USER and SCOUT_SMTP_PASSWORD must be set together')
-    return SmtpConfig(host=host, port=port, security=security, user=user, password=password, token=token)
+    return SmtpConfig(
+        host=host, port=port, security=security, user=user, password=password, token=token,
+        token_command=token_command,
+    )
+
+
+def token_command_setting(environ=None):
+    """The configured SCOUT_SMTP_TOKEN_COMMAND (a stripped string) or None. Reads settings, runs nothing."""
+    environ = os.environ if environ is None else environ
+    value = read_settings(environ, 'SCOUT_SMTP_').get('SCOUT_SMTP_TOKEN_COMMAND')
+    return value.strip() if value and value.strip() else None
+
+
+def fetch_token(config, run=subprocess.run, timeout=None):
+    """Run the operator's `config.token_command` and return the access token it prints.
+
+    The command is split with `shlex.split` and run WITHOUT a shell; the first line of its stdout,
+    stripped, is the token. A non-zero exit, a timeout, a command that cannot be started and an empty
+    or unusable first line raise `TokenCommandError`, whose message names the exit status or the
+    reason class only (the timeout is `TOKEN_COMMAND_TIMEOUT`, 30 seconds, unless given): nothing the command printed (stdout or stderr) is ever put in a message.
+    """
+    timeout = TOKEN_COMMAND_TIMEOUT if timeout is None else timeout
+    try:
+        done = run(shlex.split(config.token_command), capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND timed out after %g seconds' % timeout) from None
+    except UnicodeDecodeError:
+        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND printed output that is not text') from None
+    except (OSError, ValueError):
+        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND could not be run') from None
+    if done.returncode != 0:
+        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND failed with exit status %d' % done.returncode)
+    lines = (done.stdout or '').splitlines()
+    token = lines[0].strip() if lines else ''
+    if not token:
+        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND printed no token')
+    if not token.isascii() or not token.isprintable():
+        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND printed a token that is not printable ASCII')
+    return token
 
 
 def xoauth2_sasl(user, token):
@@ -212,6 +278,8 @@ def deliver(message, config, timeout=DEFAULT_TIMEOUT, suppressed=()):
     sender, recipients = _envelope(message)
     if suppressed:
         check_recipients(message, suppressed)
+    if config.token_command is not None and config.token is None:
+        raise DeliveryError('SCOUT_SMTP_TOKEN_COMMAND is set but no token was fetched for this message')
     scrub = _scrubber(config)
     data = message.as_bytes()
     smtp = None

@@ -11,6 +11,7 @@ send quota across passes, counted from the `sent_at` of the `--sent-out` records
 `send --gap-across-passes` waits out `--min-gap-seconds` since the newest of them (slice 15).
 """
 
+import dataclasses
 import json
 import os
 import stat
@@ -30,7 +31,7 @@ from .replies import merge_lines, reply_lines, skipped_summary
 from .sendpass import run_send_pass
 from .sent import _same_mailbox, append_sent
 from .syncpass import UidValidityMismatch, parse_sent, run_sync_pass
-from .transport import ConfigError, load_config
+from .transport import ConfigError, DeliveryError, fetch_token, load_config, token_command_setting
 
 USAGE = (
     'usage: python3 -m scout_mail render <spec.json|->\n'
@@ -38,7 +39,7 @@ USAGE = (
     '  attachment bodies elided. It opens no network connection and sends nothing.\n'
     '       python3 -m scout_mail send <batch.json|-> [--send] [--limit N]\n'
     '                  [--min-gap-seconds S] [--suppress-file PATH]... [--sent-out PATH] [--append-sent]\n'
-    '                  [--quota N [--quota-window-seconds S] [--ramp-days D]] [--gap-across-passes]\n'
+    '                  [--quota N [--quota-window-seconds S] [--ramp-days D]] [--gap-across-passes] [--chunk N]\n'
     '  --suppress-file may be repeated: the suppressed set is the union of all the files (one address\n'
     '  per line, # comments and blank lines skipped, case-insensitive). A file that is missing or\n'
     '  unreadable exits 3 before any connection, naming it.\n'
@@ -71,6 +72,16 @@ USAGE = (
     '  --quota does). The wait is a sleep of up to --min-gap-seconds, so a scheduler\'s own timeout must\n'
     '  allow it. A dry run reads the file, sleeps nothing, and says on stderr how long a real pass would\n'
     '  wait. Without the flag a pass never waits before its first send.\n'
+    '  --chunk N (a whole number, 1 or more; default 1; only with SCOUT_SMTP_TOKEN_COMMAND set, else exit 2)\n'
+    '  runs that command to fetch a fresh SMTP access token before the first delivery attempt of every N\n'
+    '  attempts, after any --min-gap-seconds or --gap-across-passes sleep. The command is yours (split like a\n'
+    '  shell would, run WITHOUT a shell, 30 second timeout); the first line of its stdout is the token. It\n'
+    '  needs SCOUT_SMTP_USER and excludes SCOUT_SMTP_TOKEN and SCOUT_SMTP_PASSWORD. It is run once before\n'
+    '  anything is sent: a command that fails, times out or prints nothing exits 3 (refused before anything is\n'
+    '  sent). A failure at a later chunk stops the pass like a failed send: the items not attempted are\n'
+    '  "deferred", their detail names SCOUT_SMTP_TOKEN_COMMAND (never the token or its output), exit 1; what\n'
+    '  was sent is already in --sent-out. Keep N times --min-gap-seconds under the token lifetime. A dry run\n'
+    '  never runs the command.\n'
     '  --append-sent files a copy of each really sent message in the Sent folder (IMAP APPEND, the\n'
     '  SCOUT_IMAP_* settings; many providers file SMTP mail in Sent themselves, so it is opt-in). The\n'
     '  IMAP settings are read, and SCOUT_IMAP_SENT_MAILBOX must differ from SCOUT_IMAP_MAILBOX, before\n'
@@ -128,7 +139,8 @@ USAGE = (
 def _parse_send_args(args):
     """Return (options, None) or (None, error text). Values must be non-negative numbers."""
     options = {'source': None, 'send': False, 'limit': None, 'min_gap_seconds': 0, 'suppress_files': [], 'sent_out': None,
-               'append_sent': False, 'quota': None, 'quota_window_seconds': None, 'ramp_days': None, 'gap_across_passes': False}
+               'append_sent': False, 'quota': None, 'quota_window_seconds': None, 'ramp_days': None, 'gap_across_passes': False,
+               'chunk': None}
     position = 0
     while position < len(args):
         arg = args[position]
@@ -138,7 +150,8 @@ def _parse_send_args(args):
             options['append_sent'] = True
         elif arg == '--gap-across-passes':
             options['gap_across_passes'] = True
-        elif arg in ('--limit', '--min-gap-seconds', '--suppress-file', '--sent-out', '--quota', '--quota-window-seconds', '--ramp-days'):
+        elif arg in ('--limit', '--min-gap-seconds', '--suppress-file', '--sent-out', '--quota', '--quota-window-seconds', '--ramp-days',
+                 '--chunk'):
             position += 1
             if position >= len(args):
                 return None, '%s needs a value' % arg
@@ -151,6 +164,10 @@ def _parse_send_args(args):
                 if not value.isascii() or not value.isdigit():
                     return None, '--quota needs a whole number, 0 or more'
                 options['quota'] = int(value)
+            elif arg == '--chunk':
+                if not value.isascii() or not value.isdigit() or int(value) < 1:
+                    return None, '--chunk needs a whole number, 1 or more'
+                options['chunk'] = int(value)
             elif arg == '--ramp-days':
                 if not value.isascii() or not value.isdigit() or int(value) < 1:
                     return None, '--ramp-days needs a whole number, 1 or more'
@@ -581,11 +598,23 @@ def _sent_recorder(path, entries, stderr, clock=_now):
 
 
 def _send(args, stdin, stdout, stderr, clock=_now, sleep=time.sleep):
+    token_failed = []  # the attempt numbers at which SCOUT_SMTP_TOKEN_COMMAND failed mid-pass
     options, problem = _parse_send_args(args)
     if problem:
         stderr.write('scout_mail send: %s\n' % problem)
         stderr.write(USAGE)
         return 2
+    if options['chunk'] is not None:
+        # Reads the settings (never runs the command) so a --chunk that cannot do anything is a usage error.
+        try:
+            has_command = token_command_setting() is not None
+        except ConfigError as error:
+            stderr.write('scout_mail send refused: %s\n' % error)
+            return 3
+        if not has_command:
+            stderr.write('scout_mail send: --chunk needs SCOUT_SMTP_TOKEN_COMMAND (there is no token to refresh)\n')
+            stderr.write(USAGE)
+            return 2
     try:
         if options['source'] == '-':
             raw = stdin.read()
@@ -625,6 +654,23 @@ def _send(args, stdin, stdout, stderr, clock=_now, sleep=time.sleep):
                     % imap_config.sent_mailbox
                 )
             on_delivered = lambda message: append_sent(imap_config, message.as_bytes())
+        config_for_attempt = None
+        if options['send'] and config.token_command is not None:
+            # Run once before anything is sent, so a command that cannot work is found now (exit 3).
+            try:
+                first_token = fetch_token(config)
+            except DeliveryError as error:
+                raise ConfigError('%s; refused before anything is sent' % error) from None
+            # The first chunk reuses that token when nothing is slept before the first send.
+            cached = {'token': first_token if initial_wait == 0 else None}
+
+            def config_for_attempt(attempt):
+                try:
+                    token = cached.pop('token', None) or fetch_token(config)
+                except DeliveryError:
+                    token_failed.append(attempt)
+                    raise
+                return dataclasses.replace(config, token=token)
         results = run_send_pass(
             items,
             config,
@@ -637,6 +683,8 @@ def _send(args, stdin, stdout, stderr, clock=_now, sleep=time.sleep):
             on_sent=on_sent,
             on_delivered=on_delivered,
             limit_detail=limit_detail,
+            config_for_attempt=config_for_attempt,
+            chunk=options['chunk'] or 1,
         )
     except (OSError, ValueError, ConfigError) as error:
         # json.JSONDecodeError is a ValueError; ConfigError is a ValueError too.
@@ -651,7 +699,12 @@ def _send(args, stdin, stdout, stderr, clock=_now, sleep=time.sleep):
             'scout_mail send: item %s WAS sent (%s) but its Sent copy was not filed (%s); do not send it again\n'
             % (result['id'], result['message_id'], result['sent_copy'])
         )
-    if any(r['status'] == 'failed' for r in results):
+    if token_failed:
+        stderr.write(
+            'scout_mail send: SCOUT_SMTP_TOKEN_COMMAND failed before attempt %d; the items not attempted are deferred\n'
+            % token_failed[0]
+        )
+    if token_failed or any(r['status'] == 'failed' for r in results):
         return 1
     return 4 if copy_failures else 0
 

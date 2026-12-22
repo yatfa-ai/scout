@@ -32,6 +32,16 @@ anonymous relay, from the environment and from an optional git-ignored env file
 (`SCOUT_ENV_FILE`, default `./.env`); the environment wins. `none` is refused unless the host is
 loopback. A token authenticates as XOAUTH2 (SASL `AUTH XOAUTH2` instead of `LOGIN`); it
 comes from the caller — Scout performs no OAuth exchange, and never stores or refreshes a token.
+An access token lives about an hour, so a long send pass can set `SCOUT_SMTP_TOKEN_COMMAND` instead of
+`SCOUT_SMTP_TOKEN`: a command line of the operator's own (an `oauth2l`, `gcloud auth print-access-token`
+or `az account get-access-token` style helper, a script of theirs) that prints the token on the first
+line of its stdout. It needs `SCOUT_SMTP_USER`, and it is refused together with `SCOUT_SMTP_TOKEN` or
+`SCOUT_SMTP_PASSWORD` (exit 3 from `send`). `send --chunk N` runs it again before every chunk of N delivery
+attempts (see "Send pass"). Scout only runs the operator's command, so the sentence above stays true: no OAuth
+exchange, and no token is stored or refreshed by Scout. The command is split like a shell would split it but
+run WITHOUT a shell, with a 30 second timeout, and takes nothing from drafts or the base. A non-zero exit, a
+timeout, a command that cannot be started and an empty first line are failures; the message names the exit
+status or the reason only, never what the command printed. `scout_mail.fetch_token(config)` is that run.
 Its scope must authorize SMTP message submission for `SCOUT_SMTP_USER`: a token whose scope
 does not cover submission is rejected at the `AUTH` step, before anything is sent.
 `scout_mail.deliver(message, config)` sends `message.as_bytes()` and returns the
@@ -163,7 +173,8 @@ status reason). It marks the `active` contact points of the file's addresses `bo
 `unknown`), and prints `{channel, count, updated, already, opted_out, unknown}`; a re-run changes nothing.
 
 `scout_mail.run_send_pass(items, config=None, *, send=False, suppressed=(), limit=None,
-min_gap_seconds=0, initial_wait_seconds=0, deliver_fn=deliver, sleep=time.sleep, on_sent=None, on_delivered=None)` composes `build_message`, the suppression
+min_gap_seconds=0, initial_wait_seconds=0, deliver_fn=deliver, sleep=time.sleep, on_sent=None, on_delivered=None,
+config_for_attempt=None, chunk=1)` composes `build_message`, the suppression
 check and `deliver` over a batch and returns a list of results, one per item in order. An item is
 `{"id": str|int, "approved": true, "spec": <build_message spec>}` (or a `template` item, see
 [Templates](#templates)): `id` is required and unique in the batch, and `approved` must be the
@@ -272,6 +283,27 @@ refused or deferred. A dry run reads the file, sleeps nothing and prints
 `scout_mail send: would wait N seconds before the first send` on stderr. Without the flag a pass never waits
 before its first send, so existing schedules do not start sleeping. `scout_mail.quota` (`latest_sent_at`,
 `gap_wait`) is the pure arithmetic, and `run_send_pass(..., initial_wait_seconds=N)` the one sleep.
+
+**A fresh token per chunk.** With `SCOUT_SMTP_TOKEN_COMMAND` set (see "Transport"), a real pass fetches a token
+from that command before the first delivery attempt of every chunk of `--chunk N` attempts (a whole number, 1 or
+more; default 1, a token per message; `--chunk` without the command is exit 2):
+
+```sh
+SCOUT_SMTP_USER=me@example.org SCOUT_SMTP_TOKEN_COMMAND='my-token-helper --scope smtp' \
+PYTHONPATH=mail python3 -m scout_mail send batch.json --send --chunk 20 --min-gap-seconds 120 --sent-out sent.json
+```
+
+The fetch comes after the `--min-gap-seconds` sleep and the `--gap-across-passes` wait, so the token is as fresh as the
+moment the message leaves. The command is also run once before anything is sent: one that fails, times out or
+prints nothing exits 3 (`refused before anything is sent`) with no connection opened, and its token serves the
+first chunk when the pass does not wait before the first send. A failure at a later chunk stops the pass like a
+failed delivery: the items not attempted are `deferred` with a detail naming `SCOUT_SMTP_TOKEN_COMMAND` (never
+the token or the command's output), the exit is 1, and what was already sent is already in the `--sent-out`
+journal. Choosing N is the operator's: N times `--min-gap-seconds` (plus the time a send takes) must stay under
+the token's lifetime; Scout does not compute it. A dry run never runs the command. The IMAP login of
+`--append-sent` and `sync` is not covered: it still uses a fixed token. `run_send_pass(...,
+config_for_attempt=callback, chunk=N)` is the hook: `callback(attempt)` (the 1-based attempt number of the first
+attempt of each chunk) returns the config for that chunk, and raises `DeliveryError` to stop the pass.
 
 **Filing the Sent copy.** `send ... --send --append-sent` calls `append_sent` for each real send, and
 `run_send_pass(..., on_delivered=callback)` is the hook under it; see "Sent copy".

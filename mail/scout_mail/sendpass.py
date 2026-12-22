@@ -69,6 +69,16 @@ the pass: the pass catches it, the item stays `sent`, and the result gains `sent
 or `"failed: <text>"`. The `sent_copy` key exists ONLY when `on_delivered` was supplied, so a pass
 without it returns exactly `{id, status, message_id, detail}`. The callback must not put message
 content in its exception text.
+
+`config_for_attempt(attempt)` is an optional callback (CLI: `SCOUT_SMTP_TOKEN_COMMAND`, `send --chunk N`) that
+returns the config the next `chunk` delivery attempts use. It is called before the first real delivery
+attempt of each chunk of `chunk` attempts (the attempts 1, 1 + chunk, 1 + 2 * chunk, ..., the argument being the
+1-based attempt number), AFTER the `min_gap_seconds` sleep and the initial wait, so the value it returns is as fresh
+as the moment the message leaves. The config it returns is what `deliver_fn` gets for that chunk. An attempt a
+suppression refused before any connection does not use up a place in its chunk. When it raises
+`DeliveryError` nothing is attempted from that item on: that item and every later vetted item are `deferred`
+with the error's text as the detail (so the text must not hold a secret), and the earlier sends stand
+(they were already passed to `on_sent`). Without it (the default) the pass is exactly what it was.
 """
 
 import time
@@ -171,6 +181,8 @@ def run_send_pass(
     on_sent=None,
     on_delivered=None,
     limit_detail=None,
+    config_for_attempt=None,
+    chunk=1,
 ):
     """Run one pass over `items` and return a list of result dicts, one per item, in order.
 
@@ -178,8 +190,11 @@ def run_send_pass(
     deferred by `limit`, for a caller whose `limit` is a quota balance rather than a per-pass number.
 
     Raises `ConfigError` before any item is touched when `send` is true and `config` is None, and
-    `ValueError` for a negative or non-integer `limit` or a negative `min_gap_seconds` or `initial_wait_seconds`.
+    `ValueError` for a negative or non-integer `limit` or a negative `min_gap_seconds` or `initial_wait_seconds`,
+    or a `chunk` that is not a positive integer.
     """
+    if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk < 1:
+        raise ValueError('chunk must be a positive integer')
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
         raise ValueError('limit must be a non-negative integer')
     if isinstance(min_gap_seconds, bool) or not isinstance(min_gap_seconds, (int, float)) or min_gap_seconds < 0:
@@ -212,12 +227,15 @@ def run_send_pass(
     attempts = 0
     stopped = False
     waited = False
+    stop_detail = 'not attempted after a failed send'
+    chunk_index = -1
+    send_config = config
     for item_id, message, refusal, thread, ledger in vetted:
         if refusal is not None:
             results.append(_result(item_id, 'refused', detail=refusal))
             continue
         if stopped:
-            results.append(_result(item_id, 'deferred', detail='not attempted after a failed send'))
+            results.append(_result(item_id, 'deferred', detail=stop_detail))
             continue
         if limit is not None and attempts >= limit:
             results.append(_result(item_id, 'deferred', detail=limit_detail or 'over the per-pass limit of %d' % limit))
@@ -233,8 +251,18 @@ def run_send_pass(
             waited = True
             if initial_wait_seconds > 0:
                 sleep(initial_wait_seconds)
+        if config_for_attempt is not None and (attempts - 1) // chunk != chunk_index:
+            try:
+                send_config = config_for_attempt(attempts)
+            except DeliveryError as error:
+                attempts -= 1
+                stopped = True
+                stop_detail = 'not attempted: %s' % error
+                results.append(_result(item_id, 'deferred', detail=stop_detail))
+                continue
+            chunk_index = (attempts - 1) // chunk
         try:
-            refused = deliver_fn(message, config, suppressed=suppressed)
+            refused = deliver_fn(message, send_config, suppressed=suppressed)
         except SuppressedRecipient as error:
             attempts -= 1
             results.append(_result(item_id, 'refused', detail=str(error)))
