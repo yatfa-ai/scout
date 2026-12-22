@@ -293,8 +293,16 @@ web app. Same shape as the first example (Node built-ins only, `soc` through one
 `MAIL_SUPPRESS` and `MAIL_PYTHON`. The mailbox is configured the way `scout_mail` reads it, with
 `SCOUT_IMAP_*` in the inherited environment.
 
-- **Its only calls to `soc` are `contract` and `inbound --file`.** Reports are never gated by an
-  add-on's stops, so it takes no hand-out and owes no pace or cap logic, unlike the outbox example.
+- **Its only calls to `soc` are `contract`, `inbound --file` and, with the optional second pass below,
+  `outbound --file`.** Reports are never gated by an add-on's stops, so it takes no hand-out and owes no pace or
+  cap logic, unlike the outbox example.
+- **An optional second pass reads the Sent folder.** Set `MAIL_SENT_CURSOR` and `MAIL_HAND_OUT` (both or neither, each a file
+  of its own) and, after the first pass, it runs `scout_mail sent-sync --hand-out` and files the file with
+  `soc outbound --file`: what the owner answered by hand in a mail client (matched to a journal thread by
+  In-Reply-To or References; the copies of what `scout_mail` itself sent are skipped) lands as an `out` interaction
+  with no draft or add-on. The Sent cursor is the operator's first hand-run too (`scout_mail sent-sync ...
+  --sent-cursor-file ... --since YYYY-MM-DD`), a failing `sent-sync` is relayed with `soc outbound` never called, and
+  without the two variables the run is the first pass alone.
 - **The first pass is yours, by hand.** Where sync starts reading is a decision made once, and a cron
   line must not carry it, so a missing `MAIL_CURSOR` stops the add-on with the one `scout_mail sync ...
   --since YYYY-MM-DD` command that creates the file. From then on the cursor is the start.

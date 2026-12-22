@@ -33,6 +33,7 @@ class _Handler(socketserver.StreamRequestHandler):
         session = {'commands': [], 'lines': []}
         server.sessions.append(session)
         selected = False
+        messages = server.messages
         authed = False
         capability_text = 'IMAP4rev1' + (' AUTH=XOAUTH2' if server.token else '')
         self.send('* OK [CAPABILITY %s] fake ready\r\n' % capability_text)
@@ -97,12 +98,13 @@ class _Handler(socketserver.StreamRequestHandler):
                     self.send('%s BAD log in first\r\n' % tag)
                     continue
                 name = self.parse_quoted(args)[0]
-                if name != server.mailbox:
+                if name != server.mailbox and name not in server.other_mailboxes:
                     self.send('%s NO [NONEXISTENT] no such mailbox\r\n' % tag)
                     continue
                 selected = True
+                messages = server.messages if name == server.mailbox else server.other_mailboxes[name]
                 session['selected'] = (verb, name)
-                self.send('* %d EXISTS\r\n' % len(server.messages))
+                self.send('* %d EXISTS\r\n' % len(messages))
                 if server.uidvalidity is not None:
                     self.send('* OK [UIDVALIDITY %d] uids valid\r\n' % server.uidvalidity)
                 mode = 'READ-ONLY' if verb == 'EXAMINE' else 'READ-WRITE'
@@ -114,7 +116,7 @@ class _Handler(socketserver.StreamRequestHandler):
                 since = re.fullmatch(r'SINCE (\d{1,2})-(%s)-(\d{4})' % '|'.join(MONTHS), args)
                 if since:
                     day = datetime.date(int(since.group(3)), MONTHS.index(since.group(2)) + 1, int(since.group(1)))
-                    hits = [u for u in sorted(server.messages) if server.dates.get(u, datetime.date.min) >= day]
+                    hits = [u for u in sorted(messages) if server.dates.get(u, datetime.date.min) >= day]
                     self.send('* SEARCH%s\r\n%s OK done\r\n' % (''.join(' %d' % u for u in hits), tag))
                     continue
                 match = re.fullmatch(r'UID (\d+):\*', args)
@@ -122,7 +124,7 @@ class _Handler(socketserver.StreamRequestHandler):
                     self.send('%s BAD unsupported search\r\n' % tag)
                     continue
                 low = int(match.group(1))
-                uids = sorted(server.messages)
+                uids = sorted(messages)
                 hits = [u for u in uids if u >= low]
                 if not hits and uids:
                     hits = [uids[-1]]
@@ -134,9 +136,9 @@ class _Handler(socketserver.StreamRequestHandler):
                 uid_text, _, items = args.partition(' ')
                 session.setdefault('fetch_items', []).append(items)
                 uid = int(uid_text)
-                body = server.messages.get(uid)
+                body = messages.get(uid)
                 if body is not None:
-                    seq = sorted(server.messages).index(uid) + 1
+                    seq = sorted(messages).index(uid) + 1
                     self.send(
                         ('* %d FETCH (UID %d %s {%d}\r\n' % (seq, uid, 'BODY[]', len(body))).encode('ascii')
                         + body
@@ -186,12 +188,15 @@ class FakeImapServer(socketserver.ThreadingTCPServer):
 
     def __init__(self, messages=None, credentials=('scout', 'secret'), uidvalidity=7,
                  mailbox='INBOX', echo_password=False, folders=('Sent',), token=None,
-                 echo_token=False, dates=None):
+                 echo_token=False, dates=None, other_mailboxes=None):
         super().__init__(('127.0.0.1', 0), _Handler)
         self.messages = dict(messages or {})  # uid -> raw bytes
         # uid -> the message's internal date, a datetime.date; SEARCH SINCE compares against it by whole
         # days, and a message with no date here never matches.
         self.dates = dict(dates or {})
+        # name -> {uid: raw bytes}: further mailboxes SELECT/EXAMINE can open (the SINCE search reads `dates`
+        # for the primary mailbox only), so one server can hold an INBOX and a Sent folder at once.
+        self.other_mailboxes = {name: dict(box) for name, box in (other_mailboxes or {}).items()}
         self.credentials = credentials
         self.token = token  # the XOAUTH2 credential; None means AUTHENTICATE is not offered
         self.uidvalidity = uidvalidity
