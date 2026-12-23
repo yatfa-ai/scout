@@ -1,9 +1,10 @@
 {% comment %}
-The native mail passes, read-only: what `mailflow` (the inbox, send and Sent-folder passes run by
+The native mail passes: what `mailflow` (the inbox, send and Sent-folder passes run by
 `manage.py jobs_worker`) left in `mail_cursors`, `mail_outbox`, `mail_held` and
-`unrecorded_sends`. Figures come from `social.mail_figures`; nothing here writes, so there is no
-form and no button. Held mail and unrecorded sends are for the owner to read; confirming or
-dismissing them is not part of this screen.
+`unrecorded_sends`. Figures come from `social.mail_figures`; the page itself only reads. The only
+writes are the owner's three decisions, each a POST form (with `{% csrf_token %}`) to a guarded door
+(`social.mail_queue`): Confirm / Dismiss on an unrecorded send, Dismiss on held mail. The passes'
+bookkeeping (cursors, outbox) has no button. Filing a held reply onto a person is not part of this screen.
 
 Text from the mailbox is escaped by the template's autoescape and was cut to one line in the view.
 Every href is an in-app path minted by `{% url %}`: the page-wide rule in
@@ -60,7 +61,7 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
 <body>
 <header>
   <h1>Scout — email</h1>
-  <span class="sub">read-only · the passes run with <code>manage.py jobs_worker</code></span>
+  <span class="sub">the passes run with <code>manage.py jobs_worker</code></span>
 </header>
 
 <nav>
@@ -69,6 +70,12 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
   <span class="on">Email</span>
   <a href="{% url 'admin:index' %}">Admin</a>
 </nav>
+
+{% if messages %}
+<ul class="messages">
+  {% for message in messages %}<li class="{{ message.tags }}">{{ message }}</li>{% endfor %}
+</ul>
+{% endif %}
 
 <main>
 <section class="card" id="passes">
@@ -126,7 +133,7 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
   <p class="help">Messages the inbox pass read and could not file as a reply. Newest first.</p>
   {% if held %}
   <table>
-    <thead><tr><th>Kind</th><th>From</th><th>Subject</th><th>Reason</th><th>Bounced</th><th>Permanent</th><th>Date</th></tr></thead>
+    <thead><tr><th>Kind</th><th>From</th><th>Subject</th><th>Reason</th><th>Bounced</th><th>Permanent</th><th>Date</th><th></th></tr></thead>
     <tbody>
     {% for h in held %}
     <tr>
@@ -137,6 +144,12 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
       <td>{{ h.bounced|default_if_none:""|join:", " }}</td>
       <td>{% if h.permanent is None %}{% elif h.permanent %}yes{% else %}no{% endif %}</td>
       <td>{{ h.ts|default_if_none:"" }}</td>
+      <td class="actions">
+        <form method="post" action="{% url 'queue_mail_held_dismiss' %}">{% csrf_token %}
+          <input type="hidden" name="id" value="{{ h.id }}">
+          <button class="btn" type="submit">Dismiss</button>
+        </form>
+      </td>
     </tr>
     {% endfor %}
     </tbody>
@@ -149,10 +162,10 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
 
 <section class="card" id="unrecorded">
   <h2>Unrecorded sends</h2>
-  <p class="help">Messages found in the Sent folder that no draft accounts for. Flagged ones only.</p>
+  <p class="help">Messages found in the Sent folder that no draft accounts for. Flagged ones only. Confirm files the message as one outgoing email to the person (the candidate, or the person id you type when there is none); Dismiss files nothing.</p>
   {% if unrecorded %}
   <table>
-    <thead><tr><th>To</th><th>Subject</th><th>Date</th><th>Candidate person</th></tr></thead>
+    <thead><tr><th>To</th><th>Subject</th><th>Date</th><th>Candidate person</th><th></th></tr></thead>
     <tbody>
     {% for u in unrecorded %}
     <tr>
@@ -160,6 +173,18 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
       <td>{{ u.subject|default_if_none:"" }}</td>
       <td>{{ u.ts }}</td>
       <td>{% if u.person_href %}<a href="{{ u.person_href }}">{{ u.candidate_person }}</a>{% endif %}</td>
+      <td class="actions">
+        <form method="post" action="{% url 'queue_mail_unrecorded_confirm' %}">{% csrf_token %}
+          <input type="hidden" name="id" value="{{ u.id }}">
+          <label class="meta" for="person-{{ u.id }}">{% if u.candidate_person %}Person (default {{ u.candidate_person }}){% else %}Person id (required: no single candidate){% endif %}</label>
+          <input type="text" id="person-{{ u.id }}" name="person" autocomplete="off">
+          <button class="btn go" type="submit">Confirm</button>
+        </form>
+        <form method="post" action="{% url 'queue_mail_unrecorded_dismiss' %}">{% csrf_token %}
+          <input type="hidden" name="id" value="{{ u.id }}">
+          <button class="btn" type="submit">Dismiss</button>
+        </form>
+      </td>
     </tr>
     {% endfor %}
     </tbody>

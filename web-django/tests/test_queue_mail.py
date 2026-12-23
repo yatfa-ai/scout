@@ -2,8 +2,9 @@
 
 Pinned here:
 
-  1. access — anonymous is sent to the admin login, a POST (staff or not) is a 405, and the page
-     has no form;
+  1. access — anonymous is sent to the admin login and a POST to the page itself is a 405; the three
+     decision doors (confirm / dismiss an unrecorded send, dismiss held mail) answer GET with a 405
+     for everyone, send an anonymous POST to the login without writing, and act for staff;
   2. empty tables render the "no pass has run" copy naming `manage.py jobs_worker`, no error;
   3. passes — one row per `mail_cursors` row with its status and error, `after_uid` NULL reading
      "no start date yet";
@@ -12,7 +13,9 @@ Pinned here:
      `filed` are not, the candidate person links to its admin page;
   6. escaping — a body with `<script>` and a `javascript:` string is rendered as text;
   7. a constant number of statements for 1 row and for 30 rows per table;
-  8. every anchor on the page starts with `/`.
+  8. every anchor on the page starts with `/`;
+  9. the decisions — confirm files exactly one out-interaction under the row's own id and marks it
+     `filed`, never on a guess and never twice; dismiss moves only a `flagged` / `held` row.
 
 The database is a scratch one built from `schema.sql` by `tests/_db.py`; with no reachable Postgres
 the examples skip honestly.
@@ -88,6 +91,36 @@ print(json.dumps({
 }))
 """
 
+DECIDE = """
+import json
+import os
+import django
+django.setup()
+from django.test.utils import setup_test_environment
+setup_test_environment()
+from django.contrib.auth.models import User
+from django.test import Client
+
+anonymous = Client()
+staff = Client()
+staff.force_login(User.objects.get(username='queue-mail-tests-operator'))
+out = []
+for who, method, path, data in json.loads(os.environ['PROBE_REQUESTS']):
+    client = staff if who == 'staff' else anonymous
+    response = getattr(client, method)(path, data, follow=(who == 'staff' and method == 'post'))
+    out.append({
+        'status': response.status_code,
+        'location': response.headers.get('Location'),
+        'chain': response.redirect_chain if hasattr(response, 'redirect_chain') else [],
+        'html': response.content.decode('utf-8') if method == 'post' and who == 'staff' else '',
+    })
+print(json.dumps(out))
+"""
+
+CONFIRM = '/queue/mail/unrecorded/confirm/'
+DISMISS_UNRECORDED = '/queue/mail/unrecorded/dismiss/'
+DISMISS_HELD = '/queue/mail/held/dismiss/'
+
 database = None
 
 
@@ -123,6 +156,7 @@ class MailPageTestCase(unittest.TestCase):
     def clear(self):
         for table in ('mail_cursors', 'mail_outbox', 'mail_held', 'unrecorded_sends'):
             database.sql(f'delete from {table}')
+        database.sql('delete from interactions')
         database.sql('delete from drafts')
         database.sql('delete from people')
 
@@ -135,6 +169,27 @@ class MailPageTestCase(unittest.TestCase):
         out = self.probe(RENDER)
         self.assertEqual(out['status'], 200)
         return out
+
+    def decide(self, requests):
+        result = run_probe(
+            DECIDE, DATABASE_URL=database.url, SECRET_KEY=DUMMY_SECRET,
+            PROBE_REQUESTS=json.dumps(requests),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def post(self, path, data):
+        """One staff POST, followed back to the page: the response with its final HTML."""
+        response = self.decide([('staff', 'post', path, data)])[0]
+        self.assertEqual(response['status'], 200, response)
+        self.assertEqual([url for url, _ in response['chain']], ['/queue/mail/'])
+        return response['html']
+
+    def status(self, table, row_id):
+        return database.sql(f'select status from {table} where id = %s', (row_id,))[0]['status']
+
+    def interactions(self):
+        return database.sql('select * from interactions order by id')
 
     def draft(self, n=1):
         return database.sql(
@@ -163,17 +218,17 @@ class MailPageTestCase(unittest.TestCase):
              values['bounced'], values['permanent'], status),
         )
 
-    def unrecorded_row(self, n, status='flagged', person=None, subject=None):
+    def unrecorded_row(self, n, status='flagged', person=None, subject=None, text='hand-written text'):
         database.sql(
-            """insert into unrecorded_sends (id, message_id, to_addrs, subject, ts, candidate_person, status)
-               values (%s, %s, %s, %s, '2026-12-01 11:00', %s, %s)""",
+            """insert into unrecorded_sends (id, message_id, to_addrs, subject, text, ts, candidate_person, status)
+               values (%s, %s, %s, %s, %s, '2026-12-01 11:00', %s, %s)""",
             (f'unrec-{n}', f'<m{n}@example.test>', [f'to{n}@example.test'],
-             subject or f'sent subject {n}', person, status),
+             subject or f'sent subject {n}', text, person, status),
         )
 
 
 class AccessTest(MailPageTestCase):
-    def test_anonymous_is_sent_to_the_admin_login_and_a_post_is_a_405(self):
+    def test_anonymous_is_sent_to_the_admin_login_and_a_post_to_the_page_is_a_405(self):
         out = self.probe(ACCESS)
         self.assertEqual(out['url'], '/queue/mail/')
         self.assertEqual(out['anonymous_status'], 302)
@@ -181,8 +236,42 @@ class AccessTest(MailPageTestCase):
         self.assertEqual(out['staff_post'], 405)
         self.assertEqual(out['anonymous_post'], 405)
 
-    def test_the_page_has_no_form(self):
-        self.assertNotIn('<form', self.page()['html'])
+    def test_a_get_on_each_decision_door_is_a_405_for_everyone(self):
+        out = self.decide(
+            [(who, 'get', path, {}) for path in (CONFIRM, DISMISS_UNRECORDED, DISMISS_HELD)
+             for who in ('staff', 'anonymous')]
+        )
+        self.assertEqual([r['status'] for r in out], [405] * 6)
+
+    def test_an_anonymous_post_goes_to_the_login_and_writes_nothing(self):
+        database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
+        self.unrecorded_row(1, person='p1')
+        self.held_row(1)
+        out = self.decide([
+            ('anonymous', 'post', CONFIRM, {'id': 'unrec-1'}),
+            ('anonymous', 'post', DISMISS_UNRECORDED, {'id': 'unrec-1'}),
+            ('anonymous', 'post', DISMISS_HELD, {'id': 'held-1'}),
+        ])
+        for response in out:
+            self.assertEqual(response['status'], 302)
+            self.assertTrue(response['location'].startswith('/admin/login/'), response)
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'flagged')
+        self.assertEqual(self.status('mail_held', 'held-1'), 'held')
+        self.assertEqual(database.sql('select count(*) as n from interactions')[0]['n'], 0)
+
+    def test_the_page_has_a_confirm_and_dismiss_form_per_unrecorded_send_and_a_dismiss_per_held_row(self):
+        database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
+        self.unrecorded_row(1, person='p1')
+        self.unrecorded_row(2)
+        self.held_row(1)
+        html = self.page()['html']
+        self.assertEqual(html.count(f'action="{CONFIRM}"'), 2)
+        self.assertEqual(html.count(f'action="{DISMISS_UNRECORDED}"'), 2)
+        self.assertEqual(html.count(f'action="{DISMISS_HELD}"'), 1)
+        self.assertEqual(html.count('name="csrfmiddlewaretoken"'), 5)
+        self.assertIn('name="id" value="unrec-1"', html)
+        self.assertIn('Person (default p1)', html)
+        self.assertIn('Person id (required: no single candidate)', html)
 
 
 class EmptyTest(MailPageTestCase):
@@ -330,3 +419,137 @@ class AnchorsAndCostTest(MailPageTestCase):
         for href in hrefs:
             with self.subTest(href=href):
                 self.assertTrue(href.startswith('/'), href)
+
+
+class ConfirmUnrecordedTest(MailPageTestCase):
+    def setUp(self):
+        super().setUp()
+        database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
+        database.sql("insert into people (id, name, network) values ('p2', 'Sam', 'linkedin')")
+
+    def test_confirm_with_a_candidate_files_one_out_interaction_under_the_rows_own_id(self):
+        self.unrecorded_row(1, person='p1')
+        self.post(CONFIRM, {'id': 'unrec-1'})
+        rows = self.interactions()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row['id'], row['direction'], row['network'], row['kind'], row['person']),
+                         ('unrec-1', 'out', 'email', 'dm', 'p1'))
+        self.assertEqual((row['ts'], row['text']), ('2026-12-01 11:00', 'hand-written text'))
+        self.assertIsNone(row['note'])
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'filed')
+        self.assertIsNotNone(
+            database.sql("select decided_at from unrecorded_sends where id = 'unrec-1'")[0]['decided_at']
+        )
+
+    def test_a_second_confirm_is_refused_and_inserts_nothing(self):
+        self.unrecorded_row(1, person='p1')
+        self.post(CONFIRM, {'id': 'unrec-1'})
+        html = self.post(CONFIRM, {'id': 'unrec-1'})
+        self.assertIn('is filed, not flagged', html)
+        self.assertEqual(len(self.interactions()), 1)
+
+    def test_no_candidate_and_no_person_is_refused_with_nothing_written(self):
+        self.unrecorded_row(1)
+        html = self.post(CONFIRM, {'id': 'unrec-1', 'person': '  '})
+        self.assertIn('no candidate person', html)
+        self.assertEqual(self.interactions(), [])
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'flagged')
+
+    def test_an_unknown_person_is_refused_with_nothing_written(self):
+        self.unrecorded_row(1, person='p1')
+        html = self.post(CONFIRM, {'id': 'unrec-1', 'person': 'nobody'})
+        self.assertIn('no such person nobody', html)
+        self.assertEqual(self.interactions(), [])
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'flagged')
+
+    def test_a_named_person_fills_a_null_candidate_and_overrides_a_set_one(self):
+        self.unrecorded_row(1)
+        self.unrecorded_row(2, person='p1')
+        self.post(CONFIRM, {'id': 'unrec-1', 'person': 'p2'})
+        self.post(CONFIRM, {'id': 'unrec-2', 'person': 'p2'})
+        self.assertEqual({r['id']: r['person'] for r in self.interactions()},
+                         {'unrec-1': 'p2', 'unrec-2': 'p2'})
+
+    def test_a_dismissed_or_unknown_row_is_refused_and_inserts_nothing(self):
+        self.unrecorded_row(1, status='dismissed', person='p1')
+        self.assertIn('is dismissed, not flagged', self.post(CONFIRM, {'id': 'unrec-1'}))
+        self.assertIn('no unrecorded send nope', self.post(CONFIRM, {'id': 'nope'}))
+        self.assertEqual(self.interactions(), [])
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'dismissed')
+
+    def test_a_pre_existing_interaction_with_the_same_id_stays_one_row_and_the_row_is_still_filed(self):
+        self.unrecorded_row(1, person='p1')
+        database.sql(
+            "insert into interactions (id, ts, network, direction, kind, person) "
+            "values ('unrec-1', '2026-11-01 09:00', 'email', 'out', 'dm', 'p2')"
+        )
+        self.post(CONFIRM, {'id': 'unrec-1'})
+        rows = self.interactions()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['person'], 'p2')
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'filed')
+
+    def test_a_null_text_is_filed_as_an_empty_string(self):
+        self.unrecorded_row(1, person='p1', text=None)
+        self.post(CONFIRM, {'id': 'unrec-1'})
+        self.assertEqual(self.interactions()[0]['text'], '')
+
+    def test_the_insert_is_the_one_mailflow_sent_uses(self):
+        script = (
+            "import json\n"
+            "import django\n"
+            "django.setup()\n"
+            "from mailflow.sent import OUTBOUND_INSERT as a\n"
+            "from social.mail_queue import OUTBOUND_INSERT as b\n"
+            "print(json.dumps(a == b))\n"
+        )
+        result = run_probe(script, DATABASE_URL=database.url, SECRET_KEY=DUMMY_SECRET)
+        if result.returncode != 0 and 'scout_mail' in result.stderr:
+            self.skipTest('scout_mail is not importable here')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), True)
+
+
+class DismissTest(MailPageTestCase):
+    def test_dismiss_unrecorded_changes_only_a_flagged_row_and_it_leaves_the_page(self):
+        self.unrecorded_row(1)
+        self.unrecorded_row(2, status='filed')
+        html = self.post(DISMISS_UNRECORDED, {'id': 'unrec-1'})
+        self.assertNotIn('sent subject 1', html)
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'dismissed')
+        self.assertIsNotNone(
+            database.sql("select decided_at from unrecorded_sends where id = 'unrec-1'")[0]['decided_at']
+        )
+        self.assertEqual(self.interactions(), [])
+        html = self.post(DISMISS_UNRECORDED, {'id': 'unrec-2'})
+        self.assertIn('nothing changed (wrong status)', html)
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-2'), 'filed')
+
+    def test_dismiss_held_changes_only_a_held_row_and_it_leaves_the_page(self):
+        self.held_row(1)
+        self.held_row(2, status='filed')
+        html = self.post(DISMISS_HELD, {'id': 'held-1'})
+        self.assertNotIn('subject 1', html)
+        self.assertEqual(self.status('mail_held', 'held-1'), 'dismissed')
+        html = self.post(DISMISS_HELD, {'id': 'held-2'})
+        self.assertIn('nothing changed (wrong status)', html)
+        self.assertEqual(self.status('mail_held', 'held-2'), 'filed')
+
+    def test_an_unknown_or_missing_id_is_refused_and_changes_nothing(self):
+        self.unrecorded_row(1)
+        self.held_row(1)
+        for path in (DISMISS_UNRECORDED, DISMISS_HELD):
+            for data in ({'id': 'nope'}, {}):
+                with self.subTest(path=path, data=data):
+                    self.assertIn('nothing changed (wrong status)', self.post(path, data))
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'flagged')
+        self.assertEqual(self.status('mail_held', 'held-1'), 'held')
+
+    def test_a_dismissed_held_row_is_not_held_again_by_the_pass_insert(self):
+        self.held_row(1)
+        self.post(DISMISS_HELD, {'id': 'held-1'})
+        database.sql(
+            "insert into mail_held (id, kind, ts) values ('held-1', 'unmatched', 'x') on conflict (id) do nothing"
+        )
+        self.assertEqual(self.status('mail_held', 'held-1'), 'dismissed')

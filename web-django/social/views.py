@@ -61,7 +61,7 @@ from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
 
-from . import queue
+from . import mail_queue, queue
 from .admin import _contact_channels, _preview, _reached_on
 from .campaign_pace import apply_pace_holds, pace_annotations
 from .addon_figures import annotate_figures, handout_now, unattributed_figures
@@ -653,16 +653,18 @@ def addons_page(request):
 
 # --- /queue/mail/ -------------------------------------------------------------
 #
-# Read-only: what the native mail passes (`mailflow`) left behind. Its own page
-# and template like `/queue/addons/`; the figures come from
-# `social.mail_figures` (plain SQL: the tables are not models). No write route,
-# so a POST is a 405.
+# What the native mail passes (`mailflow`) left behind, and the owner's decisions on it. Its own
+# page and template like `/queue/addons/`; the figures come from `social.mail_figures` (plain
+# SQL: the tables are not models). The page itself only reads (a POST to it is a 405); the three
+# decisions are guarded POST doors beside it (`social.mail_queue` carries the write rules):
+# confirm or dismiss an unrecorded send, dismiss held mail. Each redirects back to the page and
+# says why on a refusal.
 
 
 @require_GET
 @staff_member_required
 def mail_page(request):
-    """`GET /queue/mail/`: passes, outbox, held mail and flagged unrecorded sends.
+    """`GET /queue/mail/`: passes, outbox, held mail and flagged unrecorded sends, each with its forms.
 
     A constant number of statements however many rows there are (see
     `social.mail_figures`). Free text from the mailbox (subjects, reasons, errors) is cut to
@@ -683,6 +685,40 @@ def mail_page(request):
     for row in figures['passes']:
         row['last_error'] = _preview(row['last_error'])
     return render(request, 'social/mail.html', figures)
+
+
+def _mail_decision(request, decide, *args):
+    refusal = decide(*args)
+    if refusal is not None:
+        messages.error(request, refusal)
+    return redirect('queue_mail')
+
+
+def _posted_id(request):
+    return request.POST.get('id', '')
+
+
+@require_POST
+@staff_member_required
+def confirm_unrecorded_send(request):
+    """`POST /queue/mail/unrecorded/confirm/` (`id`, optional `person`): file it as an out-interaction."""
+    return _mail_decision(
+        request, mail_queue.confirm_unrecorded, _posted_id(request), request.POST.get('person', '')
+    )
+
+
+@require_POST
+@staff_member_required
+def dismiss_unrecorded_send(request):
+    """`POST /queue/mail/unrecorded/dismiss/` (`id`): dismiss a flagged unrecorded send."""
+    return _mail_decision(request, mail_queue.dismiss_unrecorded, _posted_id(request))
+
+
+@require_POST
+@staff_member_required
+def dismiss_held_mail(request):
+    """`POST /queue/mail/held/dismiss/` (`id`): dismiss a held message."""
+    return _mail_decision(request, mail_queue.dismiss_held, _posted_id(request))
 
 
 def _addon_name(request):

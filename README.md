@@ -264,7 +264,7 @@ cursor move in one transaction, so a failed pass is simply read again.
 The worker must be running for any of this to happen. Passes never overlap and at most one waits in
 the queue, so a stopped worker does not come back to a backlog. A changed `UIDVALIDITY` stops the pass
 and is recorded (`last_status = 'uidvalidity_changed'`); it never restarts from UID 0, and neither does
-anything else here. The Sent folder is read by its own pass (below). The read-only screen `/queue/mail/` (the *Email* tab) shows the passes, stuck outbox rows, held mail and flagged unrecorded sends; confirming or dismissing held mail is not part of this yet, nor is retiring `examples/mail-sync-addon.mjs` (which keeps working, and does not
+anything else here. The Sent folder is read by its own pass (below). The screen `/queue/mail/` (the *Email* tab) shows the passes, stuck outbox rows, held mail and flagged unrecorded sends, and lets the owner confirm or dismiss the unrecorded sends and dismiss held mail; filing a held reply onto a person is not part of this yet, nor is retiring `examples/mail-sync-addon.mjs` (which keeps working, and does not
 double-file: both write the same `mail-` ids with `on conflict do nothing`).
 
 #### Scheduled Sent-folder pass (`scout.mail.sent`)
@@ -299,8 +299,9 @@ Sent depends on the provider; the pass is correct either way.
 | `SCOUT_MAIL_SENT_CRON` | the schedule, default `*/15 * * * *` (read when the worker starts). |
 
 Passes never overlap and at most one waits in the queue, as for the inbox pass; the two passes share
-neither a lock nor a cursor. The read-only screen `/queue/mail/` lists `mail_held` and `unrecorded_sends`. Not part of this yet: confirming or dismissing them, a
-pause switch, and retiring the add-on.
+neither a lock nor a cursor. The screen `/queue/mail/` lists `mail_held` and `unrecorded_sends`: the owner confirms an unrecorded send (it
+is filed as an out-interaction with the candidate person, or one named in the form) or dismisses it, and dismisses held mail. Not part of this yet:
+filing a held reply onto a chosen person, a pause switch, and retiring the add-on.
 
 #### Scheduled send pass (`scout.mail.send`)
 
