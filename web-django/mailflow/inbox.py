@@ -18,8 +18,13 @@ leaves the cursor where it was, and a rerun stores nothing twice (`on conflict (
 on both tables, ids derived from the Message-ID). A message is never passed over: the cursor moves
 beyond it only together with the row that filed or held it.
 
-Not here (later slices): reading the Sent folder, suppressing permanent bounces in
-`contact_points` (a bounce is only held, with `bounced` and `permanent`), a screen for `mail_held`.
+Suppression: a permanent bounce (`report['suppress']`: only `permanent` bounces) also sets the
+matching `email` contact point from `active` to `bounced`, in the same transaction as the held row
+and the cursor, with the reason `soc bounced` uses. A delayed bounce does not. `bounced` and
+`opted_out` contact points are left as they are, and an address with no contact point is not
+created. The bounce is still held (`status = 'held'`): it is not marked filed.
+
+Not here (later slices): reading the Sent folder, a screen for `mail_held`.
 """
 
 import hashlib
@@ -219,8 +224,37 @@ def _held_reason(message):
     return '%s: %s' % (kind.replace('_', '-'), message['reason'])
 
 
+SUPPRESS_REASON = 'permanent bounce recorded by scout_mail sync'
+
+
+def suppress_bounced(cursor, addresses, reason=SUPPRESS_REASON):
+    """Set the `email` contact points of `addresses` from `active` to `bounced`; return how many moved.
+
+    The semantics of `soc bounced` (`commands.bounced` in bin/soc.mjs): the row is found on
+    `(channel, lower(address))` and locked, an `active` one becomes `bounced` with `reason`, a
+    `bounced` or `opted_out` one is untouched (its reason is not overwritten), and an address with
+    no contact point is not created. Runs on the caller's cursor, so it is part of the caller's
+    transaction.
+    """
+    moved = 0
+    for address in sorted({(a or '').strip().lower() for a in addresses} - {''}):
+        cursor.execute(
+            "select id, status from contact_points where channel = 'email' and lower(address) = %s for update",
+            (address,),
+        )
+        for row in _dicts(cursor):
+            if row['status'] != 'active':
+                continue
+            cursor.execute(
+                "update contact_points set status = 'bounced', status_reason = %s where id = %s",
+                (reason, row['id']),
+            )
+            moved += cursor.rowcount
+    return moved
+
+
 def _write_batch(conn, report, sent, mailbox, folder, now):
-    """File, hold and advance the cursor, in one transaction. Returns `(filed, held)` counts."""
+    """File, hold, suppress and advance the cursor, in one transaction. Returns `(filed, held, suppressed)` counts."""
     lines, _skipped = reply_lines(report, sent)
     with conn.transaction():
         cursor = conn.cursor(row_factory=tuple_row)
@@ -253,6 +287,7 @@ def _write_batch(conn, report, sent, mailbox, folder, now):
                 ),
             )
             held += cursor.rowcount
+        suppressed = suppress_bounced(cursor, report['suppress'])
         cursor.execute(
             """
             insert into mail_cursors (mailbox, folder, uidvalidity, after_uid, last_pass_at, last_status, last_error)
@@ -263,13 +298,14 @@ def _write_batch(conn, report, sent, mailbox, folder, now):
             """,
             (mailbox, folder, report['uidvalidity'], report['after_uid']),
         )
-    return len(filed), held
+    return len(filed), held, suppressed
 
 
 def run_inbox_pass(conn, environ=None, *, fetch_fn=fetch_new, now=None, limit=BATCH_LIMIT, max_batches=MAX_BATCHES):
     """Run one inbox pass on `conn` (an autocommit psycopg connection) and return a result dict.
 
-    `{'status': ..., 'filed': n, 'held': n, 'batches': n}` plus `'error'` when the pass stopped on
+    `{'status': ..., 'filed': n, 'held': n, 'suppressed': n, 'batches': n}` (`suppressed`: contact
+    points moved to `bounced` by permanent bounces) plus `'error'` when the pass stopped on
     one. `status` is also what lands in `mail_cursors.last_status`: ok, not_configured (no
     SCOUT_IMAP_HOST: the pass is quiet and keeps the row `('', '')`), needs_start (no cursor and
     no SCOUT_MAIL_START_SINCE: nothing is fetched), config_error, uidvalidity_changed, fetch_error
@@ -278,7 +314,7 @@ def run_inbox_pass(conn, environ=None, *, fetch_fn=fetch_new, now=None, limit=BA
     """
     environ = os.environ if environ is None else environ
     now = now or datetime.now(timezone.utc)
-    result = {'status': OK, 'filed': 0, 'held': 0, 'batches': 0}
+    result = {'status': OK, 'filed': 0, 'held': 0, 'suppressed': 0, 'batches': 0}
 
     def finish(mailbox, folder, status, error=None):
         _record_status(conn, mailbox, folder, status, error)
@@ -326,13 +362,14 @@ def run_inbox_pass(conn, environ=None, *, fetch_fn=fetch_new, now=None, limit=BA
         except FetchError as error:
             return finish(mailbox, folder, FETCH_ERROR, str(error))
         try:
-            filed, held = _write_batch(conn, report, sent, mailbox, folder, now)
+            filed, held, suppressed = _write_batch(conn, report, sent, mailbox, folder, now)
         except Exception as error:
             _record_status(conn, mailbox, folder, ERROR, '%s: %s' % (type(error).__name__, str(error)[:500]))
             raise
         result['batches'] += 1
         result['filed'] += filed
         result['held'] += held
+        result['suppressed'] += suppressed
         cursor_state = (report['uidvalidity'], report['after_uid'])
         since = None
         if len(report['messages']) < limit:

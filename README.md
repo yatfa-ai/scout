@@ -247,8 +247,10 @@ With the worker running (`manage.py jobs_worker`, the lines above) Scout reads i
 (`In-Reply-To` / `References` against `drafts.sent_url`, `mid:<Message-ID>`; never by address), files
 it as an inbound interaction (the row `soc inbound` writes, `in_reply_to` the draft's out-interaction,
 campaign copied) and keeps everything it cannot file (unmatched or ambiguous replies, auto-replies,
-bounces) in the `mail_held` table, with the reason. A bounce is only held: the address is not
-suppressed. Unrelated mail is not kept. The cursor lives in `mail_cursors`
+bounces) in the `mail_held` table, with the reason. A permanent bounce is also held, and in the same
+transaction sets the matching `email` contact point from `active` to `bounced` (the reason `soc bounced`
+uses; an `opted_out` or already `bounced` one is left as it is, and an address with no contact point
+is not created); a delayed bounce only is held. Unrelated mail is not kept. The cursor lives in `mail_cursors`
 (`select * from mail_cursors` shows `last_pass_at`, `last_status`, `last_error`); the pass and the
 cursor move in one transaction, so a failed pass is simply read again.
 
@@ -261,7 +263,7 @@ cursor move in one transaction, so a failed pass is simply read again.
 The worker must be running for any of this to happen. Passes never overlap and at most one waits in
 the queue, so a stopped worker does not come back to a backlog. A changed `UIDVALIDITY` stops the pass
 and is recorded (`last_status = 'uidvalidity_changed'`); it never restarts from UID 0, and neither does
-anything else here. Not part of this yet: reading the Sent folder, suppressing permanent bounces, a
+anything else here. Not part of this yet: reading the Sent folder, a
 screen for `mail_held`, and retiring `examples/mail-sync-addon.mjs` (which keeps working, and does not
 double-file: both write the same `mail-` ids with `on conflict do nothing`).
 

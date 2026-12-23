@@ -8,7 +8,9 @@ Pinned here:
      `replies.reply_id` computes); a second pass, or a rerun with the cursor wound back, adds
      nothing;
   3. what cannot be filed (unmatched, ambiguous, bounce, auto-reply) is held, not filed, and
-     unrelated mail is neither;
+     unrelated mail is neither; a permanent bounce also moves the matching `active` email contact
+     point to `bounced` in the same transaction (a delayed one, `opted_out`, `bounced` and an
+     unknown address change nothing);
   4. no cursor and no start date means no fetch at all (`needs_start`); with the date the first pass
      proceeds and never leaves the cursor at 0; a changed UIDVALIDITY records an error and touches
      nothing; a failed write leaves the cursor where it was;
@@ -89,7 +91,7 @@ def unrelated():
     return mail([('From', 'spam@elsewhere.example'), ('Subject', 'Buy'), ('Message-ID', '<u1@elsewhere.example>')], 'hi')
 
 
-def bounce():
+def bounce(action='failed', status='5.1.1'):
     return (
         'From: MAILER-DAEMON@y.example\r\nSubject: Undelivered Mail Returned to Sender\r\n'
         'Message-ID: <b1@y.example>\r\nMIME-Version: 1.0\r\n'
@@ -97,10 +99,10 @@ def bounce():
         '--BB\r\nContent-Type: text/plain\r\n\r\nCould not deliver.\r\n'
         '--BB\r\nContent-Type: message/delivery-status\r\n\r\n'
         'Reporting-MTA: dns; y.example\r\n\r\n'
-        'Final-Recipient: rfc822; bob@y.example\r\nAction: failed\r\nStatus: 5.1.1\r\n'
+        'Final-Recipient: rfc822; bob@y.example\r\nAction: %s\r\nStatus: %s\r\n'
         '--BB\r\nContent-Type: message/rfc822\r\n\r\n'
         'Message-ID: %s\r\nFrom: scout@example.org\r\nTo: bob@y.example\r\nSubject: Hello\r\n\r\nbody\r\n'
-        '--BB--\r\n' % SENT_ID
+        '--BB--\r\n' % (action, status, SENT_ID)
     ).encode('utf-8')
 
 
@@ -332,17 +334,89 @@ class HoldingTest(DatabaseTestCase):
         self.assertEqual(self.inbound(), [])
         self.assertEqual(self.held()[0]['reason'], 'ambiguous thread')
 
-    def test_a_bounce_is_held_with_the_failed_address_and_nothing_is_suppressed(self):
+    def contact(self, address='bob@y.example', status='active', reason=None):
+        self.conn.execute(
+            "insert into contact_points (person, channel, address, status, status_reason) values ('p-alice', 'email', %s, %s, %s)",
+            (address, status, reason),
+        )
+
+    def contact_points(self):
+        return self.rows('select address, status, status_reason from contact_points order by id')
+
+    def test_a_permanent_bounce_is_held_and_suppresses_the_matching_contact_point(self):
         self.seed_sent_draft()
-        self.conn.execute("insert into contact_points (person, channel, address) values ('p-alice', 'email', 'bob@y.example')")
+        self.contact()
         result = self.run_pass(self.server({1: bounce()}))
-        self.assertEqual((result['filed'], result['held']), (0, 1))
+        self.assertEqual((result['filed'], result['held'], result['suppressed']), (0, 1, 1))
         held = self.held()[0]
         self.assertEqual(held['kind'], 'bounce')
+        self.assertEqual(held['status'], 'held')
         self.assertEqual(held['bounced'], ['bob@y.example'])
         self.assertIs(held['permanent'], True)
         self.assertEqual(self.inbound(), [])
-        self.assertEqual(self.rows('select status from contact_points'), [{'status': 'active'}])
+        self.assertEqual(
+            self.contact_points(),
+            [{'address': 'bob@y.example', 'status': 'bounced', 'status_reason': 'permanent bounce recorded by scout_mail sync'}],
+        )
+
+    def test_a_contact_point_stored_in_mixed_case_is_matched_case_insensitively(self):
+        self.seed_sent_draft()
+        self.contact(address='Bob@Y.Example')
+        result = self.run_pass(self.server({1: bounce()}))
+        self.assertEqual(result['suppressed'], 1)
+        self.assertEqual([c['status'] for c in self.contact_points()], ['bounced'])
+
+    def test_an_opted_out_contact_point_stays_opted_out(self):
+        self.seed_sent_draft()
+        self.contact(status='opted_out', reason='asked to stop')
+        result = self.run_pass(self.server({1: bounce()}))
+        self.assertEqual((result['held'], result['suppressed']), (1, 0))
+        self.assertEqual(self.contact_points(), [{'address': 'bob@y.example', 'status': 'opted_out', 'status_reason': 'asked to stop'}])
+
+    def test_an_already_bounced_contact_point_keeps_its_reason(self):
+        self.seed_sent_draft()
+        self.contact(status='bounced', reason='hand-marked')
+        result = self.run_pass(self.server({1: bounce()}))
+        self.assertEqual((result['held'], result['suppressed']), (1, 0))
+        self.assertEqual(self.contact_points(), [{'address': 'bob@y.example', 'status': 'bounced', 'status_reason': 'hand-marked'}])
+
+    def test_a_bounce_for_an_address_with_no_contact_point_creates_none_and_is_still_held(self):
+        self.seed_sent_draft()
+        result = self.run_pass(self.server({1: bounce()}))
+        self.assertEqual((result['held'], result['suppressed']), (1, 0))
+        self.assertEqual(self.contact_points(), [])
+        self.assertEqual(self.held()[0]['kind'], 'bounce')
+
+    def test_only_the_email_channel_is_suppressed(self):
+        self.seed_sent_draft()
+        self.conn.execute("insert into channels (name, label) values ('phone', 'Phone') on conflict do nothing")
+        self.conn.execute("insert into contact_points (person, channel, address) values ('p-alice', 'phone', 'bob@y.example')")
+        result = self.run_pass(self.server({1: bounce()}))
+        self.assertEqual(result['suppressed'], 0)
+        self.assertEqual([c['status'] for c in self.contact_points()], ['active'])
+
+    def test_a_delayed_bounce_is_held_and_leaves_the_contact_point_active(self):
+        self.seed_sent_draft()
+        self.contact()
+        result = self.run_pass(self.server({1: bounce(action='delayed', status='4.4.1')}))
+        self.assertEqual((result['held'], result['suppressed']), (1, 0))
+        held = self.held()[0]
+        self.assertEqual(held['kind'], 'bounce')
+        self.assertIsNot(held['permanent'], True)
+        self.assertEqual([c['status'] for c in self.contact_points()], ['active'])
+
+    def test_a_second_pass_and_a_rerun_from_a_wound_back_cursor_change_nothing(self):
+        self.seed_sent_draft()
+        self.contact()
+        server = self.server({1: bounce()})
+        self.run_pass(server)
+        after_first = (self.contact_points(), self.held())
+        second = self.run_pass(server)
+        self.assertEqual((second['held'], second['suppressed']), (0, 0))
+        self.conn.execute('update mail_cursors set after_uid = 0')
+        rerun = self.run_pass(server)
+        self.assertEqual((rerun['held'], rerun['suppressed']), (0, 0))
+        self.assertEqual((self.contact_points(), self.held()), after_first)
 
     def test_an_auto_reply_is_held_and_is_not_an_inbound_row(self):
         self.seed_sent_draft()
@@ -507,6 +581,27 @@ class CursorTest(DatabaseTestCase):
                 self.run_pass(server)
         self.assertEqual((self.inbound(), self.held()), ([], []))
         self.assertIsNone(self.cursor_row()['after_uid'])
+
+    def test_a_failure_after_the_suppression_leaves_the_contact_point_active_and_the_cursor_unmoved(self):
+        self.seed_sent_draft()
+        self.conn.execute("insert into contact_points (person, channel, address) values ('p-alice', 'email', 'bob@y.example')")
+        server = self.server({1: bounce()})
+        real = inbox.suppress_bounced
+
+        def suppress_then_fail(cursor, addresses, *args, **kwargs):
+            moved = real(cursor, addresses, *args, **kwargs)
+            self.assertEqual(moved, 1)  # the update really happened inside the transaction
+            raise RuntimeError('after suppression')
+
+        with mock.patch.object(inbox, 'suppress_bounced', side_effect=suppress_then_fail):
+            with self.assertRaises(RuntimeError):
+                self.run_pass(server)
+        self.assertEqual([c['status'] for c in self.rows('select status from contact_points')], ['active'])
+        self.assertEqual(self.held(), [])
+        self.assertIsNone(self.cursor_row()['after_uid'])
+        result = self.run_pass(server)
+        self.assertEqual((result['held'], result['suppressed']), (1, 1))
+        self.assertEqual([c['status'] for c in self.rows('select status from contact_points')], ['bounced'])
 
     def test_a_backlog_larger_than_one_batch_is_read_in_one_pass(self):
         self.seed_sent_draft()
