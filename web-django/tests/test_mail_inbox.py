@@ -639,7 +639,8 @@ class TaskTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             result.stdout.strip(),
-            "scout.mail.inbox scout.mail.inbox default {('scout.mail.inbox', ''): '*/15 * * * *'}",
+            "scout.mail.inbox scout.mail.inbox default {('scout.mail.inbox', ''): '*/15 * * * *', "
+            "('scout.mail.send', ''): '*/5 * * * *'}",
         )
 
     def test_one_env_var_moves_the_schedule(self):
@@ -647,13 +648,13 @@ class TaskTest(unittest.TestCase):
             'import django; django.setup()\n'
             'from jobs.app import app\n'
             'import jobs.tasks\n'
-            'print([p.cron for p in app.periodic_registry.periodic_tasks.values()])',
+            'print(app.periodic_registry.periodic_tasks[("scout.mail.inbox", "")].cron)',
             DATABASE_URL='postgres://probe:probe@127.0.0.1:5432/social',
             SECRET_KEY=DUMMY_SECRET,
             SCOUT_MAIL_INBOX_CRON='5 * * * *',
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "['5 * * * *']")
+        self.assertEqual(result.stdout.strip(), '5 * * * *')
 
     def test_two_deferrals_cannot_wait_in_the_queue_together(self):
         # The queueing lock is what keeps a stopped worker from coming back to a backlog of ticks.

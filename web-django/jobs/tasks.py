@@ -1,4 +1,5 @@
-"""Registered tasks: the smoke-test `scout.ping` and the scheduled inbox pass `scout.mail.inbox`."""
+"""Registered tasks: the smoke-test `scout.ping`, the scheduled inbox pass `scout.mail.inbox` and the
+send pass `scout.mail.send` (off unless `SCOUT_MAIL_SEND_ENABLED=true`)."""
 
 import os
 
@@ -14,6 +15,13 @@ INBOX_CRON = os.environ.get('SCOUT_MAIL_INBOX_CRON', '').strip() or '*/15 * * * 
 # a backlog of ticks; a periodic tick that finds one waiting is skipped. Both are task defaults,
 # which `@app.periodic` applies when it defers a tick.
 INBOX_LOCK = 'scout.mail.inbox'
+
+# The send pass: every five minutes by default. One Scout database sends through one relay and one
+# mailbox, so its lock is one fixed key too, and for the same two reasons: passes never overlap (two
+# of them could otherwise offer the same draft; the `mail_outbox` row would still stop a second
+# letter), and a stopped worker does not come back to a backlog of ticks.
+SEND_CRON = os.environ.get('SCOUT_MAIL_SEND_CRON', '').strip() or '*/5 * * * *'
+SEND_LOCK = 'scout.mail.send'
 
 
 @app.task(name='scout.ping')
@@ -37,5 +45,21 @@ def inbox_pass(timestamp):
         result = run_inbox_pass(connection.connection)
     finally:
         # The worker runs this in a thread of its own: leave no connection behind.
+        connection.close()
+    return result
+
+
+@app.periodic(cron=SEND_CRON)
+@app.task(name='scout.mail.send', lock=SEND_LOCK, queueing_lock=SEND_LOCK)
+def send_pass(timestamp):
+    """Send the approved email drafts the hand-out serves, once each (see `mailflow.send`). Off by default."""
+    from django.db import connection
+
+    from mailflow.send import run_mail_send_pass
+
+    try:
+        connection.ensure_connection()
+        result = run_mail_send_pass(connection.connection)
+    finally:
         connection.close()
     return result
