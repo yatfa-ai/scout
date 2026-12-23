@@ -2,9 +2,11 @@
 The native mail passes: what `mailflow` (the inbox, send and Sent-folder passes run by
 `manage.py jobs_worker`) left in `mail_cursors`, `mail_outbox`, `mail_held` and
 `unrecorded_sends`. Figures come from `social.mail_figures`; the page itself only reads. The only
-writes are the owner's three decisions, each a POST form (with `{% csrf_token %}`) to a guarded door
-(`social.mail_queue`): Confirm / Dismiss on an unrecorded send, Dismiss on held mail. The passes'
-bookkeeping (cursors, outbox) has no button. Filing a held reply onto a person is not part of this screen.
+writes are the owner's decisions, each a POST form (with `{% csrf_token %}`) to a guarded door
+(`social.mail_queue`): Confirm / Dismiss on an unrecorded send, Dismiss on held mail, and "It went
+out" / "It did not go out" on a `sending` or `failed` outbox row (a `sending` row younger than
+`outbox_min_age_minutes` may belong to a live send pass, so it shows no form yet). The cursors have
+no button. Filing a held reply onto a person is not part of this screen.
 
 Text from the mailbox is escaped by the template's autoescape and was cut to one line in the view.
 Every href is an in-app path minted by `{% url %}`: the page-wide rule in
@@ -107,9 +109,10 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
     {% for state, n in outbox_counts %}<span class="tag" data-outbox-state="{{ state }}">{{ state }}: {{ n }}</span>{% endfor %}
   </div>
   {% for state, meaning in outbox_meaning %}<p class="help"><b>{{ state }}</b>: {{ meaning }}</p>{% endfor %}
+  <p class="help"><b>It went out</b> records the send as the pass would have (the draft becomes sent, the ledger and the outgoing email are filed under the row's own Message-ID). <b>It did not go out</b> deletes the row, so the next pass sends the draft again. Check the Sent folder first.</p>
   {% if outbox %}
   <table>
-    <thead><tr><th>Draft</th><th>Message-ID</th><th>State</th><th>Updated</th><th>Error</th></tr></thead>
+    <thead><tr><th>Draft</th><th>Message-ID</th><th>State</th><th>Updated</th><th>Error</th><th></th></tr></thead>
     <tbody>
     {% for o in outbox %}
     <tr>
@@ -118,6 +121,20 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
       <td>{{ o.state }}</td>
       <td>{{ o.updated_at|date:"Y-m-d H:i" }}</td>
       <td>{{ o.error|default_if_none:"" }}</td>
+      <td class="actions">
+        {% if o.settleable %}
+        <form method="post" action="{% url 'queue_mail_outbox_sent' %}">{% csrf_token %}
+          <input type="hidden" name="draft_id" value="{{ o.draft_id }}">
+          <button class="btn go" type="submit">It went out</button>
+        </form>
+        <form method="post" action="{% url 'queue_mail_outbox_release' %}">{% csrf_token %}
+          <input type="hidden" name="draft_id" value="{{ o.draft_id }}">
+          <button class="btn stop" type="submit" onclick="return confirm('Check the Sent folder first. If this message did leave, releasing it sends the recipient a second one under a new Message-ID. Release draft {{ o.draft_id }}?');">It did not go out</button>
+        </form>
+        {% else %}
+        <span class="meta">A send pass may still have this message in flight. Settle it after {{ o.settleable_at|date:"H:i" }} (under {{ outbox_min_age_minutes }} minutes since it started).</span>
+        {% endif %}
+      </td>
     </tr>
     {% endfor %}
     </tbody>

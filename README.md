@@ -300,8 +300,8 @@ Sent depends on the provider; the pass is correct either way.
 
 Passes never overlap and at most one waits in the queue, as for the inbox pass; the two passes share
 neither a lock nor a cursor. The screen `/queue/mail/` lists `mail_held` and `unrecorded_sends`: the owner confirms an unrecorded send (it
-is filed as an out-interaction with the candidate person, or one named in the form) or dismisses it, and dismisses held mail. Not part of this yet:
-filing a held reply onto a chosen person, a pause switch, and retiring the add-on.
+is filed as an out-interaction with the candidate person, or one named in the form) or dismisses it, dismisses held mail, and settles a `sending` or `failed` outbox row of the send pass (see
+below). Not part of this yet: filing a held reply onto a chosen person, a pause switch, and retiring the add-on.
 
 #### Scheduled send pass (`scout.mail.send`)
 
@@ -330,12 +330,17 @@ if the pass dies between the SMTP call and the record, the draft stays `approved
 state <> 'sent'`). A delivery that ends ambiguously (a broken conversation) is marked `failed` with the
 scrubbed error and held for you the same way, and the pass stops. Only a delivery the server refused
 outright (every recipient refused, nothing accepted) deletes the row, so that draft is tried again.
-Nothing reconciles `sending` or `failed` rows yet: look at the mailbox's Sent folder, then either record
-the send (`soc mail-sent`) or delete the row. The task returns `{status, sent, skipped: {reason: n},
+Look at the mailbox's Sent folder first, then settle such a row on `/queue/mail/` (the Outbox card): **It
+went out** records the send as the pass would have (the draft `sent`, the ledger row, the out-interaction,
+the row `sent`, all under the row's own Message-ID); **It did not go out** deletes the row, so the next pass
+offers the draft again and sends it under a NEW Message-ID (if the first letter did leave, the recipient
+gets two). A `sending` row younger than 30 minutes may still belong to a live pass, so it shows neither
+button until it is older (a `failed` row can be settled at once). (`soc mail-sent` and a hand-deleted row
+still work.) The task returns `{status, sent, skipped: {reason: n},
 failed, stuck}`; its log lines carry counts only, never a body, an address or a secret.
 
 `mail_outbox` is not part of the backup (a restore of a backup taken while a send was in flight can offer
-that draft again: check the Sent folder first). The read-only screen `/queue/mail/` lists `sending` and `failed` rows. Not part of this yet: a
+that draft again: check the Sent folder first). The screen `/queue/mail/` lists `sending` and `failed` rows with the two buttons above. Not part of this yet: a
 pause switch, taking the subject from the draft or a template, and the switch-over from the add-on.
 
 Its tests:

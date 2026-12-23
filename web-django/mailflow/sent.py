@@ -32,7 +32,7 @@ inbound folder is a recorded `config_error` and nothing is read.
 
 The owner confirms or dismisses a flagged `unrecorded_sends` row, and dismisses a `mail_held` row, on
 `/queue/mail/` (`social.mail_queue`). Not here (later slices): appending the copy of a native send, filing a
-held reply onto a chosen person, a pause switch, reconciling `sending` / `failed` outbox rows.
+held reply onto a chosen person, a pause switch.
 """
 
 import logging
