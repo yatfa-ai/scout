@@ -652,6 +652,55 @@ CREATE TABLE IF NOT EXISTS unrecorded_sends (
 CREATE INDEX IF NOT EXISTS unrecorded_sends_status_idx ON unrecorded_sends(status, ts);
 
 -- ---------------------------------------------------------------------------------------------
+-- Native inbox pass (web-django/mailflow, run by the `scout.mail.inbox` Procrastinate task).
+--
+-- mail_cursors: where the scheduled pass stopped reading, one row per (mailbox, folder). `mailbox`
+-- is the IMAP login as user@host, `folder` the IMAP mailbox read (INBOX by default). `uidvalidity`
+-- and `after_uid` are the pair `scout_mail` hands back: the highest UID the pass has fully
+-- processed, valid only for that UIDVALIDITY. A row whose `after_uid` is NULL carries a status
+-- only (a pass that never fetched: `needs_start`, an error) and is NOT a cursor, so the first
+-- real pass still needs a start date. `last_status` is one of ok, needs_start, not_configured,
+-- config_error, uidvalidity_changed, fetch_error, error; `last_error` is the scrubbed message of
+-- the last failure (never a password or token), NULL after a clean pass.
+-- mail_held: every message the pass read and could not file as a reply: an unmatched or
+-- ambiguous reply, an auto-reply, a bounce (`bounced` names the failed addresses, `permanent`
+-- whether the failure is permanent), a matched reply with nothing to store. The cursor moves past
+-- a message only in the same transaction that filed it or inserted it here, so no message is
+-- dropped. `id` is the message's stable key (mail- plus sha256(Message-ID)[:16], the id a filed
+-- reply would get), so a rerun inserts nothing twice. `ts` is the Date header as UTC
+-- YYYY-MM-DD HH:MM, kept as text like interactions.ts. `status` is for the review step to come
+-- (nothing here reads or writes it yet). Unrelated mail (neither a reply, an auto-reply nor a
+-- bounce) is not kept at all.
+-- Neither table carries a foreign key: they are the pass's own bookkeeping.
+-- ---------------------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS mail_cursors (
+  mailbox      text NOT NULL,
+  folder       text NOT NULL,
+  uidvalidity  bigint,
+  after_uid    bigint,
+  last_pass_at timestamptz,
+  last_status  text,
+  last_error   text,
+  PRIMARY KEY (mailbox, folder)
+);
+
+CREATE TABLE IF NOT EXISTS mail_held (
+  id         text PRIMARY KEY,
+  kind       text NOT NULL,
+  message_id text,
+  from_addr  text,
+  subject    text,
+  text       text,
+  ts         text,
+  reason     text,
+  bounced    text[],
+  permanent  boolean,
+  status     text NOT NULL DEFAULT 'held' CHECK (status IN ('held','dismissed','filed')),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS mail_held_status_idx ON mail_held(status, created_at);
+
+-- ---------------------------------------------------------------------------------------------
 -- Background jobs (web-django/jobs): the Procrastinate 3.11.0 queue tables, Postgres-backed.
 --
 -- The block between the two `procrastinate` dollar-quote lines below is VENDORED VERBATIM from the

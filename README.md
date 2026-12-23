@@ -88,7 +88,8 @@ python3 -m unittest discover -s mail/tests -t mail
 builds an RFC 5322 message, renders it in a dry run that never opens a socket, and holds an SMTP
 transport, and `python3 -m scout_mail send` runs a send pass over a batch of approved items (a dry run
 unless `--send`; tested against a fake server; the opt-in `--append-sent` files a Sent copy by IMAP). It sits
-outside `web-django/` on purpose and the Django app never imports it; see `mail/README.md`.
+outside `web-django/` on purpose and is not packaged: only the scheduled inbox pass in `web-django/mailflow`
+reaches it, by path (see *Background jobs* and `mail/README.md`).
 
 ## web-django
 
@@ -217,7 +218,7 @@ admin pane can read it, and no `network` field is a foreign key to it on the Dja
 `web-django/jobs` is a Postgres-backed job queue ([Procrastinate](https://procrastinate.readthedocs.io/),
 pinned in `web-django/requirements.txt`; it is the one deliberate exception to "no Celery, no
 Redis" — queue and schedule live in the same Postgres, so there is no broker to run). This slice
-ships the queue only, with one trivial `scout.ping` task and no email task.
+carries a trivial `scout.ping` task and the scheduled inbox pass `scout.mail.inbox` (below).
 
 ```sh
 node bin/soc.mjs migrate                  # creates the procrastinate_* tables (schema.sql, idempotent)
@@ -237,6 +238,32 @@ cd web-django && python manage.py jobs_worker --once   # exits when the queue is
   because 3.12.0 requires Python 3.11+.
 - The job tables are transient work state, not records: `soc export` and `bin/import.mjs` do not
   carry them (see *Backup and restore*).
+
+#### Scheduled inbox pass (`scout.mail.inbox`)
+
+With the worker running (`manage.py jobs_worker`, the lines above) Scout reads its own mailbox every
+15 minutes: no add-on and no cron line. The task reads the inbox read-only with `scout_mail`
+(`web-django/mailflow`), matches each reply to a sent email draft by its Message-ID headers
+(`In-Reply-To` / `References` against `drafts.sent_url`, `mid:<Message-ID>`; never by address), files
+it as an inbound interaction (the row `soc inbound` writes, `in_reply_to` the draft's out-interaction,
+campaign copied) and keeps everything it cannot file (unmatched or ambiguous replies, auto-replies,
+bounces) in the `mail_held` table, with the reason. A bounce is only held: the address is not
+suppressed. Unrelated mail is not kept. The cursor lives in `mail_cursors`
+(`select * from mail_cursors` shows `last_pass_at`, `last_status`, `last_error`); the pass and the
+cursor move in one transaction, so a failed pass is simply read again.
+
+| Setting | Meaning |
+| --- | --- |
+| `SCOUT_IMAP_HOST`, `SCOUT_IMAP_USER`, `SCOUT_IMAP_PASSWORD` (or `SCOUT_IMAP_TOKEN`), `SCOUT_IMAP_PORT`, `SCOUT_IMAP_SECURITY`, `SCOUT_IMAP_MAILBOX` | the mailbox, as `mail/README.md` describes (environment or the `.env` file the worker reads). Without `SCOUT_IMAP_HOST` the task does nothing (`last_status = 'not_configured'`). |
+| `SCOUT_MAIL_START_SINCE` | `YYYY-MM-DD` (UTC): the first day to read. **Required for the first pass**: with no cursor and no start date nothing is fetched (`last_status = 'needs_start'`), so a mailbox is never read from the beginning by accident. Used once; afterwards the cursor decides. |
+| `SCOUT_MAIL_INBOX_CRON` | the schedule, a cron expression, default `*/15 * * * *` (read when the worker starts). |
+
+The worker must be running for any of this to happen. Passes never overlap and at most one waits in
+the queue, so a stopped worker does not come back to a backlog. A changed `UIDVALIDITY` stops the pass
+and is recorded (`last_status = 'uidvalidity_changed'`); it never restarts from UID 0, and neither does
+anything else here. Not part of this yet: reading the Sent folder, suppressing permanent bounces, a
+screen for `mail_held`, and retiring `examples/mail-sync-addon.mjs` (which keeps working, and does not
+double-file: both write the same `mail-` ids with `on conflict do nothing`).
 
 Its tests:
 
@@ -282,7 +309,9 @@ Scout still sends nothing on any channel: a channel is a place a record belongs 
 that something can send there.
 
 The background-job tables (`procrastinate_*`, see *Background jobs*) are not part of the backup: a
-queue is transient work state, so `soc export` skips them and a restore does not bring them back.
+queue is transient work state, so `soc export` skips them and a restore does not bring them back. The
+inbox pass's `mail_cursors` and `mail_held` are not either: after a restore the first pass needs
+`SCOUT_MAIL_START_SINCE` again, and what had been held is read from the mailbox once more.
 
 `data/` is git-ignored: it contains real contacts and message text, so it does not belong in
 this repository. Keep backups somewhere private.
