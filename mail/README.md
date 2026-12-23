@@ -172,6 +172,8 @@ sync-suppressed.txt` (`--file -` reads stdin, `--channel` defaults to `email`, `
 status reason). It marks the `active` contact points of the file's addresses `bounced`, leaves `bounced` and
 `opted_out` ones as they are, creates nothing for an address the ledger does not know (it is listed under
 `unknown`), and prints `{channel, count, updated, already, opted_out, unknown}`; a re-run changes nothing.
+The scheduled inbox pass in `web-django/mailflow` does the same for a permanent bounce it reads (the `suppress`
+addresses of the sync report), inside its own write transaction; a delayed bounce changes nothing.
 
 `scout_mail.run_send_pass(items, config=None, *, send=False, suppressed=(), limit=None,
 min_gap_seconds=0, initial_wait_seconds=0, deliver_fn=deliver, sleep=time.sleep, on_sent=None, on_delivered=None,
