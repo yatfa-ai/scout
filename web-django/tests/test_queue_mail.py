@@ -1,4 +1,4 @@
-"""`GET /queue/mail/`: the read-only screen over the native mail passes' tables.
+"""`GET /queue/mail/`: the screen over the native mail passes' tables, and its decision doors.
 
 Pinned here:
 
@@ -15,7 +15,12 @@ Pinned here:
   7. a constant number of statements for 1 row and for 30 rows per table;
   8. every anchor on the page starts with `/`;
   9. the decisions — confirm files exactly one out-interaction under the row's own id and marks it
-     `filed`, never on a guess and never twice; dismiss moves only a `flagged` / `held` row.
+     `filed`, never on a guess and never twice; dismiss moves only a `flagged` / `held` row;
+ 10. the outbox doors — "it went out" records a `sending` / `failed` row's send exactly as
+     `mailflow.send.record_sent` does (a drift test runs both over identical drafts), never twice and
+     never for a draft that is no longer `approved`; "it did not go out" deletes only a `failed` or
+     an aged `sending` row, after which the hand-out offers the draft again; a young `sending` row
+     (a pass may still have the SMTP call in flight) is refused by both and shows no form.
 
 The database is a scratch one built from `schema.sql` by `tests/_db.py`; with no reachable Postgres
 the examples skip honestly.
@@ -25,6 +30,7 @@ import json
 import os
 import re
 import unittest
+from datetime import datetime, timezone
 
 from . import _db
 from ._probe import DUMMY_SECRET, run_probe
@@ -120,6 +126,8 @@ print(json.dumps(out))
 CONFIRM = '/queue/mail/unrecorded/confirm/'
 DISMISS_UNRECORDED = '/queue/mail/unrecorded/dismiss/'
 DISMISS_HELD = '/queue/mail/held/dismiss/'
+OUTBOX_SENT = '/queue/mail/outbox/sent/'
+OUTBOX_RELEASE = '/queue/mail/outbox/release/'
 
 database = None
 
@@ -157,7 +165,9 @@ class MailPageTestCase(unittest.TestCase):
         for table in ('mail_cursors', 'mail_outbox', 'mail_held', 'unrecorded_sends'):
             database.sql(f'delete from {table}')
         database.sql('delete from interactions')
+        database.sql('delete from ledger')
         database.sql('delete from drafts')
+        database.sql('delete from campaigns')
         database.sql('delete from people')
 
     def probe(self, script):
@@ -205,6 +215,35 @@ class MailPageTestCase(unittest.TestCase):
             (f'user{n}@example.test', 'INBOX', after_uid, status, error),
         )
 
+    def approved_draft(self, n=1, network='email', **columns):
+        values = {'kind': 'dm', 'body': f'Hello {n}', 'target_note': f'note {n}',
+                  'target_url': f'https://example.test/{n}', 'target_person': None, 'campaign_id': None}
+        values.update(columns)
+        return database.sql(
+            """insert into drafts (network, kind, status, target_person, target_url, target_note, body,
+                                  campaign_id, approved_at)
+               values (%s, %s, 'approved', %s, %s, %s, %s, %s, now()) returning id""",
+            (network, values['kind'], values['target_person'], values['target_url'],
+             values['target_note'], values['body'], values['campaign_id']),
+        )[0]['id']
+
+    def outbox_row(self, state, age_minutes=0, message_id=None, error=None, **draft_columns):
+        """An approved email draft with an outbox row of `state` last touched `age_minutes` ago."""
+        draft_id = self.approved_draft(**draft_columns)
+        database.sql(
+            """insert into mail_outbox (draft_id, message_id, state, error, created_at, updated_at)
+               values (%s, %s, %s, %s, now() - make_interval(mins => %s), now() - make_interval(mins => %s))""",
+            (draft_id, message_id or f'<ob-{draft_id}@scout.example>', state, error, age_minutes, age_minutes),
+        )
+        return draft_id
+
+    def outbox_state(self, draft_id):
+        rows = database.sql('select state from mail_outbox where draft_id = %s', (draft_id,))
+        return rows[0]['state'] if rows else None
+
+    def draft_status(self, draft_id):
+        return database.sql('select status from drafts where id = %s', (draft_id,))[0]['status']
+
     def held_row(self, n, status='held', **overrides):
         values = {
             'kind': 'unmatched', 'from_addr': f'a{n}@example.test', 'subject': f'subject {n}',
@@ -238,19 +277,22 @@ class AccessTest(MailPageTestCase):
 
     def test_a_get_on_each_decision_door_is_a_405_for_everyone(self):
         out = self.decide(
-            [(who, 'get', path, {}) for path in (CONFIRM, DISMISS_UNRECORDED, DISMISS_HELD)
+            [(who, 'get', path, {}) for path in (CONFIRM, DISMISS_UNRECORDED, DISMISS_HELD, OUTBOX_SENT, OUTBOX_RELEASE)
              for who in ('staff', 'anonymous')]
         )
-        self.assertEqual([r['status'] for r in out], [405] * 6)
+        self.assertEqual([r['status'] for r in out], [405] * 10)
 
     def test_an_anonymous_post_goes_to_the_login_and_writes_nothing(self):
         database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
         self.unrecorded_row(1, person='p1')
         self.held_row(1)
+        stuck = self.outbox_row('failed', age_minutes=120)
         out = self.decide([
             ('anonymous', 'post', CONFIRM, {'id': 'unrec-1'}),
             ('anonymous', 'post', DISMISS_UNRECORDED, {'id': 'unrec-1'}),
             ('anonymous', 'post', DISMISS_HELD, {'id': 'held-1'}),
+            ('anonymous', 'post', OUTBOX_SENT, {'draft_id': stuck}),
+            ('anonymous', 'post', OUTBOX_RELEASE, {'draft_id': stuck}),
         ])
         for response in out:
             self.assertEqual(response['status'], 302)
@@ -258,6 +300,8 @@ class AccessTest(MailPageTestCase):
         self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'flagged')
         self.assertEqual(self.status('mail_held', 'held-1'), 'held')
         self.assertEqual(database.sql('select count(*) as n from interactions')[0]['n'], 0)
+        self.assertEqual(self.outbox_state(stuck), 'failed')
+        self.assertEqual(self.draft_status(stuck), 'approved')
 
     def test_the_page_has_a_confirm_and_dismiss_form_per_unrecorded_send_and_a_dismiss_per_held_row(self):
         database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
@@ -553,3 +597,197 @@ class DismissTest(MailPageTestCase):
             "insert into mail_held (id, kind, ts) values ('held-1', 'unmatched', 'x') on conflict (id) do nothing"
         )
         self.assertEqual(self.status('mail_held', 'held-1'), 'dismissed')
+
+
+PROBE_CONFIRM_AT = """
+import json
+import os
+from datetime import datetime
+import django
+django.setup()
+from social.mail_queue import outbox_confirm_sent
+print(json.dumps(outbox_confirm_sent(os.environ['PROBE_DRAFT'], now=datetime.fromisoformat(os.environ['PROBE_NOW']))))
+"""
+
+NOW = '2026-12-23T22:45:30+00:00'
+
+
+class OutboxConfirmSentTest(MailPageTestCase):
+    def written(self, draft_id):
+        """Every column the send's record wrote for `draft_id`, minus the keys that name the draft."""
+        draft = database.sql(
+            'select status, sent_url, sent_at is not null as has_sent_at from drafts where id = %s', (draft_id,)
+        )[0]
+        interactions = database.sql('select * from interactions where draft_id = %s', (draft_id,))
+        for row in interactions:
+            row.pop('id'), row.pop('draft_id')
+        outbox = database.sql('select message_id, state, error from mail_outbox where draft_id = %s', (draft_id,))
+        return {'draft': draft, 'interactions': interactions, 'outbox': outbox}
+
+    def test_a_sending_and_a_failed_row_each_file_one_out_interaction_and_become_sent(self):
+        for state, error in (('sending', None), ('failed', 'connection reset')):
+            with self.subTest(state=state):
+                self.clear()
+                draft_id = self.outbox_row(state, age_minutes=120, message_id='<abc@scout.example>', error=error)
+                html = self.post(OUTBOX_SENT, {'draft_id': draft_id})
+                self.assertNotIn('nothing was written', html)
+                self.assertEqual(self.draft_status(draft_id), 'sent')
+                draft = database.sql('select sent_url, sent_at from drafts where id = %s', (draft_id,))[0]
+                self.assertEqual(draft['sent_url'], 'mid:abc@scout.example')
+                self.assertIsNotNone(draft['sent_at'])
+                out = self.interactions()
+                self.assertEqual(len(out), 1)
+                self.assertEqual(out[0]['direction'], 'out')
+                self.assertEqual(out[0]['draft_id'], draft_id)
+                self.assertRegex(out[0]['id'], rf'^em-\d{{8}}-d{draft_id}$')
+                self.assertEqual(out[0]['post_url'], 'mid:abc@scout.example')
+                ledger = database.sql('select * from ledger')
+                self.assertEqual([(r['network'], r['url']) for r in ledger], [('email', 'mid:abc@scout.example')])
+                row = database.sql('select state, error from mail_outbox where draft_id = %s', (draft_id,))[0]
+                self.assertEqual((row['state'], row['error']), ('sent', None))
+
+    def test_a_second_confirm_is_refused_and_doubles_nothing(self):
+        draft_id = self.outbox_row('failed')
+        self.post(OUTBOX_SENT, {'draft_id': draft_id})
+        html = self.post(OUTBOX_SENT, {'draft_id': draft_id})
+        self.assertIn('is sent, not sending or failed', html)
+        self.assertEqual(len(self.interactions()), 1)
+        self.assertEqual(len(database.sql('select * from ledger')), 1)
+
+    def test_a_draft_that_is_no_longer_approved_is_refused_and_nothing_is_written(self):
+        draft_id = self.outbox_row('failed')
+        database.sql("update drafts set status = 'skipped' where id = %s", (draft_id,))
+        html = self.post(OUTBOX_SENT, {'draft_id': draft_id})
+        self.assertIn('is skipped, not approved', html)
+        self.assertEqual(self.outbox_state(draft_id), 'failed')
+        self.assertEqual(self.draft_status(draft_id), 'skipped')
+        self.assertEqual(self.interactions(), [])
+        self.assertEqual(database.sql('select * from ledger'), [])
+
+    def test_a_sent_row_a_young_sending_row_and_an_unknown_or_bad_draft_are_refused_and_untouched(self):
+        sent = self.outbox_row('sent', age_minutes=120)
+        young = self.outbox_row('sending', age_minutes=5)
+        for draft_id in (sent, young, 99999999, 'nope', ''):
+            with self.subTest(draft_id=draft_id):
+                html = self.post(OUTBOX_SENT, {'draft_id': draft_id})
+                self.assertIn('nothing was written', html)
+        self.assertEqual(self.outbox_state(young), 'sending')
+        self.assertEqual(self.draft_status(young), 'approved')
+        self.assertEqual(self.interactions(), [])
+        self.assertEqual(database.sql('select * from ledger'), [])
+        self.assertIn('may still be in flight', self.post(OUTBOX_SENT, {'draft_id': young}))
+
+    def test_a_pre_existing_interaction_with_the_same_id_stays_one_row_and_the_row_is_still_settled(self):
+        draft_id = self.outbox_row('failed')
+        database.sql(
+            """insert into interactions (id, ts, network, direction, kind)
+               values (%s, '2026-12-01 10:00', 'email', 'out', 'dm')""",
+            (f'em-{datetime.now(timezone.utc):%Y%m%d}-d{draft_id}',),
+        )
+        self.post(OUTBOX_SENT, {'draft_id': draft_id})
+        self.assertEqual(len(self.interactions()), 1)
+        self.assertEqual(self.outbox_state(draft_id), 'sent')
+
+    def test_the_door_writes_what_mailflow_send_record_sent_writes(self):
+        try:
+            from mailflow import send
+        except ImportError:
+            self.skipTest('scout_mail is not importable here')
+        for columns in (
+            {'target_person': 'p1', 'campaign_id': True},
+            {'target_person': None, 'campaign_id': None, 'target_note': None, 'target_url': None},
+            {'kind': 'reply', 'body': 'b' * 300, 'target_note': None},
+        ):
+            with self.subTest(columns=columns):
+                self.clear()
+                database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'email')")
+                campaign = database.sql("insert into campaigns (name) values ('c') returning id")[0]['id']
+                columns = {**columns, 'campaign_id': campaign if columns.get('campaign_id') else None}  # True: use the campaign
+                by_hand = self.outbox_row('failed', age_minutes=90, message_id='<same@scout.example>', **columns)
+                by_pass = self.outbox_row('failed', age_minutes=90, message_id='<same@scout.example>', **columns)
+                with _db.connect(database.url) as conn:
+                    names = ('id', 'network', 'kind', 'target_person', 'target_url', 'target_note', 'body', 'campaign_id')
+                    row = conn.execute(f'select {", ".join(names)} from drafts where id = %s', (by_pass,)).fetchone()
+                    send.record_sent(conn, row, '<same@scout.example>', datetime.fromisoformat(NOW))
+                result = run_probe(
+                    PROBE_CONFIRM_AT, DATABASE_URL=database.url, SECRET_KEY=DUMMY_SECRET,
+                    PROBE_DRAFT=str(by_hand), PROBE_NOW=NOW,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), None)
+                self.assertEqual(self.written(by_hand), self.written(by_pass))
+                self.assertEqual(self.written(by_hand)['draft']['status'], 'sent')
+                ledger = [{k: v for k, v in r.items() if k != 'id'} for r in database.sql('select * from ledger')]
+                self.assertEqual(len(ledger), 2)
+                self.assertEqual(ledger[0], ledger[1])
+
+    def test_the_sent_url_helper_is_the_one_mailflow_send_uses(self):
+        script = (
+            "import json\n"
+            "import django\n"
+            "django.setup()\n"
+            "from mailflow.send import mail_sent_url\n"
+            "from social.mail_queue import _sent_url\n"
+            "texts = ['<a@b.c>', ' <a@b.c> ', 'a@b.c', '<a@b.c']\n"
+            "print(json.dumps([_sent_url(t) == mail_sent_url(t) for t in texts]))\n"
+        )
+        result = run_probe(script, DATABASE_URL=database.url, SECRET_KEY=DUMMY_SECRET)
+        if result.returncode != 0 and 'scout_mail' in result.stderr:
+            self.skipTest('scout_mail is not importable here')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [True] * 4)
+
+
+class OutboxReleaseTest(MailPageTestCase):
+    def test_a_failed_row_and_an_aged_sending_row_are_deleted_and_the_draft_stays_approved(self):
+        for state, age in (('failed', 0), ('sending', 31), ('sending', 600)):
+            with self.subTest(state=state, age=age):
+                self.clear()
+                draft_id = self.outbox_row(state, age_minutes=age)
+                html = self.post(OUTBOX_RELEASE, {'draft_id': draft_id})
+                self.assertNotIn('nothing was written', html)
+                self.assertIsNone(self.outbox_state(draft_id))
+                self.assertEqual(self.draft_status(draft_id), 'approved')
+                self.assertEqual(self.interactions(), [])
+
+    def test_a_young_sending_row_a_sent_row_and_an_unknown_draft_are_refused_and_untouched(self):
+        young = self.outbox_row('sending', age_minutes=29)
+        sent = self.outbox_row('sent', age_minutes=600)
+        for draft_id in (young, sent, 99999999, 'nope', ''):
+            with self.subTest(draft_id=draft_id):
+                self.assertIn('nothing was written', self.post(OUTBOX_RELEASE, {'draft_id': draft_id}))
+        self.assertEqual(self.outbox_state(young), 'sending')
+        self.assertEqual(self.outbox_state(sent), 'sent')
+        self.assertIn('may still be in flight', self.post(OUTBOX_RELEASE, {'draft_id': young}))
+
+    def test_after_a_release_the_send_pass_hand_out_offers_the_draft_again(self):
+        try:
+            from mailflow import send
+        except ImportError:
+            self.skipTest('scout_mail is not importable here')
+        draft_id = self.outbox_row('failed', age_minutes=60)
+        with _db.connect(database.url) as conn:
+            self.assertEqual([r['id'] for r in send.handout(conn)], [])
+            self.post(OUTBOX_RELEASE, {'draft_id': draft_id})
+            self.assertEqual([r['id'] for r in send.handout(conn)], [draft_id])
+
+
+class OutboxPageTest(MailPageTestCase):
+    def test_a_settleable_row_has_both_forms_and_the_release_button_asks_first(self):
+        failed = self.outbox_row('failed')
+        aged = self.outbox_row('sending', age_minutes=45)
+        html = self.page()['html']
+        self.assertEqual(html.count(f'action="{OUTBOX_SENT}"'), 2)
+        self.assertEqual(html.count(f'action="{OUTBOX_RELEASE}"'), 2)
+        self.assertIn(f'name="draft_id" value="{failed}"', html)
+        self.assertIn(f'name="draft_id" value="{aged}"', html)
+        self.assertEqual(html.count('onclick="return confirm('), 2)
+        self.assertIn('Check the Sent folder first', html)
+
+    def test_a_young_sending_row_has_no_form_and_says_why(self):
+        self.outbox_row('sending', age_minutes=3)
+        html = self.page()['html']
+        self.assertNotIn(f'action="{OUTBOX_SENT}"', html)
+        self.assertNotIn(f'action="{OUTBOX_RELEASE}"', html)
+        self.assertIn('may still have this message in flight', html)
+        self.assertIn('under 30 minutes', html)

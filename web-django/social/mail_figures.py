@@ -4,10 +4,12 @@
 (`mailflow.inbox`, `mailflow.send`, `mailflow.sent`), not records, so none of them is a Django
 model (`tests/test_models_unmanaged.py` pins the exact set of `social` models, and
 `mail_cursors` has a composite key Django cannot model). This module reads them with plain SQL
-and writes nothing.
+and writes nothing; the owner's decisions on those rows live in `social.mail_queue`.
 
 Five statements however many rows there are: the cursors, the outbox counts by state, the
-`sending` / `failed` outbox rows, the held mail and the flagged unrecorded sends. The held,
+`sending` / `failed` outbox rows (each with `settleable`: whether the owner may confirm or release
+it now, decided on the database clock in the same statement, see `social.mail_queue`), the held mail
+and the flagged unrecorded sends. The held,
 outbox and unrecorded lists are capped at `LIST_LIMIT` rows each, and `count(*) over ()` rides the
 same statement so the page can say how many more there are without a second query.
 
@@ -16,6 +18,8 @@ Everything is returned raw: truncation and escaping belong to the view and the t
 """
 
 from django.db import connection
+
+from .mail_queue import OUTBOX_SENDING_MIN_AGE_MINUTES, OUTBOX_SETTLEABLE_SQL
 
 LIST_LIMIT = 50
 
@@ -53,9 +57,11 @@ def mail_figures():
         )}
         outbox = _rows(
             cursor,
-            f"""select draft_id, message_id, state, updated_at, error
-                  from mail_outbox where state in ('sending', 'failed')
-                 order by updated_at desc, draft_id limit {LIST_LIMIT}""",
+            f"""select o.draft_id, o.message_id, o.state, o.updated_at, o.error,
+                        {OUTBOX_SETTLEABLE_SQL} as settleable,
+                        o.updated_at + make_interval(mins => {OUTBOX_SENDING_MIN_AGE_MINUTES}) as settleable_at
+                  from mail_outbox o where o.state in ('sending', 'failed')
+                 order by o.updated_at desc, o.draft_id limit {LIST_LIMIT}""",
         )
         held = _rows(
             cursor,
@@ -75,6 +81,7 @@ def mail_figures():
         'outbox_counts': [(state, counts.get(state, 0)) for state in OUTBOX_STATES],
         'outbox_meaning': [(state, OUTBOX_STATE_MEANING[state]) for state in ('sending', 'failed')],
         'outbox': outbox,
+        'outbox_min_age_minutes': OUTBOX_SENDING_MIN_AGE_MINUTES,
         'outbox_more': max(counts.get('sending', 0) + counts.get('failed', 0) - len(outbox), 0),
         'held': held,
         'held_more': max((held[0]['total'] if held else 0) - len(held), 0),

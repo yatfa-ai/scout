@@ -38,8 +38,11 @@ pass stops (the transport is not working).
 Result: `{'status', 'sent', 'skipped': {reason: n}, 'failed', 'stuck'}`. Logs carry counts and
 reasons only: never a body, an address, a password or a token.
 
-Not here (later slices): a pause switch (`/queue/mail/` only reads), reconciling `sending`
-and `failed` rows, the subject and the sender taken from the draft, the campaign or a template.
+Settling a `sending` or `failed` row is the owner's, on `/queue/mail/` (`social.mail_queue`:
+"it went out" repeats `record_sent`, "it did not go out" deletes the row so the draft is offered again).
+
+Not here (later slices): a pause switch, the subject and the sender taken from the draft, the
+campaign or a template.
 """
 
 import dataclasses

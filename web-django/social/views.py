@@ -657,8 +657,9 @@ def addons_page(request):
 # page and template like `/queue/addons/`; the figures come from `social.mail_figures` (plain
 # SQL: the tables are not models). The page itself only reads (a POST to it is a 405); the three
 # decisions are guarded POST doors beside it (`social.mail_queue` carries the write rules):
-# confirm or dismiss an unrecorded send, dismiss held mail. Each redirects back to the page and
-# says why on a refusal.
+# confirm or dismiss an unrecorded send, dismiss held mail, and settle a `sending` / `failed` outbox
+# row ("it went out" / "it did not go out"). Each redirects back to the page and says why on a
+# refusal.
 
 
 @require_GET
@@ -719,6 +720,20 @@ def dismiss_unrecorded_send(request):
 def dismiss_held_mail(request):
     """`POST /queue/mail/held/dismiss/` (`id`): dismiss a held message."""
     return _mail_decision(request, mail_queue.dismiss_held, _posted_id(request))
+
+
+@require_POST
+@staff_member_required
+def confirm_outbox_sent(request):
+    """`POST /queue/mail/outbox/sent/` (`draft_id`): the stuck message did go out; record the send."""
+    return _mail_decision(request, mail_queue.outbox_confirm_sent, request.POST.get('draft_id', ''))
+
+
+@require_POST
+@staff_member_required
+def release_outbox(request):
+    """`POST /queue/mail/outbox/release/` (`draft_id`): it did not go out; let the next pass re-send it."""
+    return _mail_decision(request, mail_queue.outbox_release, request.POST.get('draft_id', ''))
 
 
 def _addon_name(request):
