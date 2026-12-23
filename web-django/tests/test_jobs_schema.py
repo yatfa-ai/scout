@@ -206,13 +206,16 @@ class WorkerTest(DatabaseTestCase):
         worked = self.manage('jobs_worker', '--once')
         self.assertEqual(worked.returncode, 0, worked.stdout + worked.stderr)
 
-        rows = self.database.sql('select task_name, status::text as status from procrastinate_jobs')
+        # The worker also defers each periodic mail task once when it starts; only the ping is this test's.
+        rows = self.database.sql("select task_name, status::text as status from procrastinate_jobs where task_name = 'scout.ping'")
         self.assertEqual([(r['task_name'], r['status']) for r in rows], [('scout.ping', 'succeeded')])
 
     def test_jobs_worker_once_on_an_empty_queue_exits_zero(self):
         worked = self.manage('jobs_worker', '--once')
         self.assertEqual(worked.returncode, 0, worked.stdout + worked.stderr)
-        self.assertEqual(self.database.sql('select count(*) as n from procrastinate_jobs')[0]['n'], 0)
+        self.assertEqual(
+            self.database.sql("select count(*) as n from procrastinate_jobs where task_name = 'scout.ping'")[0]['n'], 0
+        )
 
 
 if __name__ == '__main__':

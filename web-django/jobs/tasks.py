@@ -1,5 +1,6 @@
-"""Registered tasks: the smoke-test `scout.ping`, the scheduled inbox pass `scout.mail.inbox` and the
-send pass `scout.mail.send` (off unless `SCOUT_MAIL_SEND_ENABLED=true`)."""
+"""Registered tasks: the smoke-test `scout.ping`, the scheduled inbox pass `scout.mail.inbox`, the
+Sent-folder pass `scout.mail.sent` and the send pass `scout.mail.send` (off unless
+`SCOUT_MAIL_SEND_ENABLED=true`)."""
 
 import os
 
@@ -22,6 +23,13 @@ INBOX_LOCK = 'scout.mail.inbox'
 # letter), and a stopped worker does not come back to a backlog of ticks.
 SEND_CRON = os.environ.get('SCOUT_MAIL_SEND_CRON', '').strip() or '*/5 * * * *'
 SEND_LOCK = 'scout.mail.send'
+
+
+# The Sent-folder pass: every 15 minutes by default, its own fixed lock and queueing lock for the same
+# two reasons as the inbox pass (it reads the one mailbox of this database). It shares neither lock nor
+# cursor with the inbox pass: the two never wait for each other.
+SENT_CRON = os.environ.get('SCOUT_MAIL_SENT_CRON', '').strip() or '*/15 * * * *'
+SENT_LOCK = 'scout.mail.sent'
 
 
 @app.task(name='scout.ping')
@@ -60,6 +68,22 @@ def send_pass(timestamp):
     try:
         connection.ensure_connection()
         result = run_mail_send_pass(connection.connection)
+    finally:
+        connection.close()
+    return result
+
+
+@app.periodic(cron=SENT_CRON)
+@app.task(name='scout.mail.sent', lock=SENT_LOCK, queueing_lock=SENT_LOCK)
+def sent_pass(timestamp):
+    """Read the Sent folder, file hand-sent messages, flag unrecorded sends, hold the rest (see `mailflow.sent`)."""
+    from django.db import connection
+
+    from mailflow.sent import run_sent_pass_for_base
+
+    try:
+        connection.ensure_connection()
+        result = run_sent_pass_for_base(connection.connection)
     finally:
         connection.close()
     return result
