@@ -212,13 +212,39 @@ through `schema.sql`, and it covers twelve tables, one model each: the `channels
 `network` vocabulary of `people`, `drafts`, `interactions` and `templates` — is modelled so its
 admin pane can read it, and no `network` field is a foreign key to it on the Django side.
 
+### Background jobs
+
+`web-django/jobs` is a Postgres-backed job queue ([Procrastinate](https://procrastinate.readthedocs.io/),
+pinned in `web-django/requirements.txt`; it is the one deliberate exception to "no Celery, no
+Redis" — queue and schedule live in the same Postgres, so there is no broker to run). This slice
+ships the queue only, with one trivial `scout.ping` task and no email task.
+
+```sh
+node bin/soc.mjs migrate                  # creates the procrastinate_* tables (schema.sql, idempotent)
+cd web-django && python manage.py jobs_worker          # runs until Ctrl+C / SIGTERM
+cd web-django && python manage.py jobs_worker --once   # exits when the queue is drained
+```
+
+- The job tables come from `schema.sql`, like every other table, and **not** from
+  `manage.py migrate`: `procrastinate.contrib.django` is deliberately not installed (its
+  migrations would re-run the same non-idempotent DDL). The block in `schema.sql` is vendored from
+  the pinned package; a version bump needs a deliberate migration block there, because Procrastinate
+  keeps no schema-version table and a re-run of `schema.sql` never upgrades an existing install.
+- The worker runs under Django, so later tasks can use the ORM. It reads the same `DATABASE_URL`
+  as the web app. `--queue <name>` (repeatable) limits it to some queues.
+- The web app never needs the worker running: deferring a job is one `INSERT`.
+- Python 3.10 or newer, the floor `mail/README.md` states: Procrastinate is pinned to 3.11.0
+  because 3.12.0 requires Python 3.11+.
+- The job tables are transient work state, not records: `soc export` and `bin/import.mjs` do not
+  carry them (see *Backup and restore*).
+
 Its tests:
 
 ```sh
 cd web-django && python -m unittest discover -s tests -t .
 ```
 
-They pin the environment contract and the fail-fast, the loopback-only `ALLOWED_HOSTS`, that
+They pin the environment contract and the fail-fast, that the vendored job-queue schema matches the pinned Procrastinate package and the worker runs a deferred job, the loopback-only `ALLOWED_HOSTS`, that
 every model stays unmanaged, that no HTTP client is imported anywhere under `web-django/`, that
 `.env` stays git-ignored with no secrets in tracked files, that `drafts` stays view-only in the
 admin, that the admin's add forms ask for no machine timestamp while the three operator-supplied
@@ -254,6 +280,9 @@ nothing, with `--label` it relabels; `soc channels` lists them) or with plain SQ
 `insert into channels (name, label) values ('mastodon', 'Mastodon')`, which is the same row — and
 Scout still sends nothing on any channel: a channel is a place a record belongs to, never a promise
 that something can send there.
+
+The background-job tables (`procrastinate_*`, see *Background jobs*) are not part of the backup: a
+queue is transient work state, so `soc export` skips them and a restore does not bring them back.
 
 `data/` is git-ignored: it contains real contacts and message text, so it does not belong in
 this repository. Keep backups somewhere private.
