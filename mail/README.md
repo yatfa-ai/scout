@@ -302,7 +302,8 @@ failed delivery: the items not attempted are `deferred` with a detail naming `SC
 the token or the command's output), the exit is 1, and what was already sent is already in the `--sent-out`
 journal. Choosing N is the operator's: N times `--min-gap-seconds` (plus the time a send takes) must stay under
 the token's lifetime; Scout does not compute it. A dry run never runs the command. The IMAP login of
-`--append-sent` and `sync` is not covered: it still uses a fixed token. `run_send_pass(...,
+`--append-sent` and `sync` has its own `SCOUT_IMAP_TOKEN_COMMAND` (see "Inbound fetch"), run once per IMAP
+connection. `run_send_pass(...,
 config_for_attempt=callback, chunk=N)` is the hook: `callback(attempt)` (the 1-based attempt number of the first
 attempt of each chunk) returns the config for that chunk, and raises `DeliveryError` to stop the pass.
 
@@ -360,7 +361,7 @@ approved.
 `scout_mail.load_imap_config(environ)` reads `SCOUT_IMAP_HOST`, `SCOUT_IMAP_PORT` (default 993 for
 `ssl`, 143 for `starttls` and `none`), `SCOUT_IMAP_SECURITY` (`ssl` default, `starttls`, `none`;
 `none` only for a loopback host), `SCOUT_IMAP_USER` with exactly one of `SCOUT_IMAP_PASSWORD` or
-`SCOUT_IMAP_TOKEN` (setting both is refused), and
+`SCOUT_IMAP_TOKEN` or `SCOUT_IMAP_TOKEN_COMMAND` (setting more than one is refused), and
 `SCOUT_IMAP_MAILBOX` (default `INBOX`; `SCOUT_IMAP_SENT_MAILBOX` is covered under "Sent copy"), with the same env-file and empty-is-unset rules as the SMTP
 settings. A token authenticates as XOAUTH2 (SASL `AUTHENTICATE XOAUTH2` instead of `LOGIN`); it
 comes from the caller — Scout performs no OAuth exchange, and never stores or refreshes a token.
@@ -374,6 +375,19 @@ below covers the sync pass, which never appends. A token without the read scope 
 `AUTHENTICATE`, before anything is fetched; one without `APPEND` fails only the copy, under the
 Sent-copy contract: the item stays `sent`, its result carries the scrubbed `"sent_copy"`
 failure, and the exit is 4 when no item failed (1 wins when one did).
+
+An OAuth access token lives about an hour, so a fixed `SCOUT_IMAP_TOKEN` stops working under the scheduled
+inbox pass. `SCOUT_IMAP_TOKEN_COMMAND` is the IMAP counterpart of `SCOUT_SMTP_TOKEN_COMMAND`: a command line
+the operator configures that prints a fresh access token on the first line of its stdout. It needs
+`SCOUT_IMAP_USER` and is refused beside `SCOUT_IMAP_PASSWORD` or `SCOUT_IMAP_TOKEN`; a value that cannot be
+parsed as a command line is refused at load. `fetch_new` and `append_sent` run it once for every connection
+they open, before connecting, and log in (and scrub errors) with that token; nothing is cached or stored, so
+the next connection runs it again (`run_inbox_pass` opens up to one connection per batch). The command is run
+without a shell (split with `shlex.split`), its first stdout line stripped is the token, and it has 30 seconds.
+A non-zero exit, a timeout, a command that cannot be started or one that prints no usable token raises
+`FetchError` naming `SCOUT_IMAP_TOKEN_COMMAND` and the exit status or reason only, never the command's output
+or a token, before any connection is opened; `sync`, the sent pass and the scheduled inbox pass treat it as an
+ordinary fetch failure (the inbox pass records `fetch_error` and leaves the cursor where it was).
 
 `scout_mail.fetch_new(config, after_uid=0, limit=100, since=None)` logs in, opens the mailbox read-only and
 returns a `FetchResult(uidvalidity, messages, start_after_uid)`: `start_after_uid` is the UID the fetch started

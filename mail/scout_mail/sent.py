@@ -29,6 +29,7 @@ from .imap import (
     _imap_scrubber,
     _login,
     _quote,
+    fresh_config,
 )
 from .transport import DEFAULT_TIMEOUT
 
@@ -60,6 +61,7 @@ def append_sent(config, raw, mailbox=None, timeout=DEFAULT_TIMEOUT):
         raise FetchError(
             'refusing to append to %r: it is the mailbox that is read for inbound mail' % target
         )
+    config = fresh_config(config)
     scrub = _imap_scrubber(config)
     connection = None
     try:

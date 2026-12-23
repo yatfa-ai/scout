@@ -451,6 +451,24 @@ class CursorTest(DatabaseTestCase):
         self.assertEqual((row['last_status'], row['after_uid']), ('fetch_error', None))
         self.assertNotIn('wrong-secret-9', row['last_error'])
 
+    def test_a_failing_token_command_records_a_fetch_error_and_the_cursor_stays(self):
+        self.seed_sent_draft()
+        server = self.server({1: reply()}, token='tok')
+        self.run_pass(server, env={'SCOUT_IMAP_PASSWORD': '', 'SCOUT_IMAP_TOKEN_COMMAND': '%s -c "print(\'tok\')"' % sys.executable})
+        before = self.cursor_row()
+        self.assertEqual(before['last_status'], 'ok')
+        sessions = len(server.sessions)
+        secret = 'ya29.leak-sentinel'
+        failing = '%s -c "import sys; print(\'%s\'); sys.exit(7)"' % (sys.executable, secret)
+        result = self.run_pass(server, env={'SCOUT_IMAP_PASSWORD': '', 'SCOUT_IMAP_TOKEN_COMMAND': failing})
+        after = self.cursor_row()
+        self.assertEqual(result['status'], 'fetch_error')
+        self.assertEqual(after['last_status'], 'fetch_error')
+        self.assertEqual((after['uidvalidity'], after['after_uid']), (before['uidvalidity'], before['after_uid']))
+        self.assertIn('SCOUT_IMAP_TOKEN_COMMAND failed with exit status 7', after['last_error'])
+        self.assertNotIn(secret, after['last_error'])
+        self.assertEqual(len(server.sessions), sessions)  # no connection was opened
+
     def test_a_failure_inside_the_write_transaction_does_not_advance_the_cursor(self):
         self.seed_sent_draft()
         server = self.server({1: reply(), 2: auto_reply()})
