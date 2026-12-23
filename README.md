@@ -218,8 +218,8 @@ admin pane can read it, and no `network` field is a foreign key to it on the Dja
 `web-django/jobs` is a Postgres-backed job queue ([Procrastinate](https://procrastinate.readthedocs.io/),
 pinned in `web-django/requirements.txt`; it is the one deliberate exception to "no Celery, no
 Redis" — queue and schedule live in the same Postgres, so there is no broker to run). This slice
-carries a trivial `scout.ping` task, the scheduled inbox pass `scout.mail.inbox` and the send pass
-`scout.mail.send` (both below).
+carries a trivial `scout.ping` task, the scheduled inbox pass `scout.mail.inbox`, the Sent-folder pass
+`scout.mail.sent` and the send pass `scout.mail.send` (all below).
 
 ```sh
 node bin/soc.mjs migrate                  # creates the procrastinate_* tables (schema.sql, idempotent)
@@ -264,9 +264,44 @@ cursor move in one transaction, so a failed pass is simply read again.
 The worker must be running for any of this to happen. Passes never overlap and at most one waits in
 the queue, so a stopped worker does not come back to a backlog. A changed `UIDVALIDITY` stops the pass
 and is recorded (`last_status = 'uidvalidity_changed'`); it never restarts from UID 0, and neither does
-anything else here. Not part of this yet: reading the Sent folder, a
+anything else here. The Sent folder is read by its own pass (below). Not part of this yet: a
 screen for `mail_held`, and retiring `examples/mail-sync-addon.mjs` (which keeps working, and does not
 double-file: both write the same `mail-` ids with `on conflict do nothing`).
+
+#### Scheduled Sent-folder pass (`scout.mail.sent`)
+
+The twin of the inbox pass over the Sent folder: with the worker running, Scout reads what you sent
+**by hand** every 15 minutes, so it no longer depends on `examples/mail-sync-addon.mjs`. It reads the
+folder read-only (`SCOUT_IMAP_SENT_MAILBOX`, default `Sent`; it must differ from `SCOUT_IMAP_MAILBOX`,
+otherwise the pass records `config_error` and reads nothing) with the same IMAP settings and the same
+`SCOUT_MAIL_START_SINCE` rule as the inbox pass; its own cursor is the `mail_cursors` row for the Sent
+folder, and a changed `UIDVALIDITY` stops it the same way. It files, in one transaction per batch together
+with the cursor:
+
+- a message that answers something Scout sent (its `In-Reply-To` / `References` name a sent draft's
+  Message-ID) as an **out** interaction, the row `soc outbound` writes (no campaign, no draft, no add-on,
+  id `mailout-…` from the Message-ID, so a rerun stores nothing twice);
+- any other message you sent that has a Message-ID, a recipient and a Date is **flagged** in
+  `unrecorded_sends` for you to confirm or dismiss (`soc unrecorded`), never filed on a guess: a recipient
+  on a free-mail domain matches a contact point by the full address, any other by its domain; exactly one
+  person becomes the `candidate_person`, several leave it empty, none are not stored;
+- a hand-sent reply it cannot file (its person does not exist, its address has no contact point) is kept
+  in `mail_held` with `kind = 'sent'` and the reason, never dropped.
+
+Messages Scout sent itself are skipped: the pass knows their Message-IDs from `drafts.sent_url` and from
+every `mail_outbox` row, whatever its state, so a `sending` or `failed` row whose message really left is
+not flagged as unrecorded. The task returns the counts (`filed`, `held`, `flagged`, `already_known`,
+`already_flagged`, `no_contact_point`, `own_sends`, `omitted`). Whether an SMTP relay also files a copy in
+Sent depends on the provider; the pass is correct either way.
+
+| Setting | Meaning |
+| --- | --- |
+| `SCOUT_IMAP_SENT_MAILBOX` | the folder to read, default `Sent`. |
+| `SCOUT_MAIL_SENT_CRON` | the schedule, default `*/15 * * * *` (read when the worker starts). |
+
+Passes never overlap and at most one waits in the queue, as for the inbox pass; the two passes share
+neither a lock nor a cursor. Not part of this yet: a screen for `mail_held` and `unrecorded_sends`, a
+pause switch, and retiring the add-on.
 
 #### Scheduled send pass (`scout.mail.send`)
 
@@ -300,7 +335,7 @@ the send (`soc mail-sent`) or delete the row. The task returns `{status, sent, s
 failed, stuck}`; its log lines carry counts only, never a body, an address or a secret.
 
 `mail_outbox` is not part of the backup (a restore of a backup taken while a send was in flight can offer
-that draft again: check the Sent folder first). Not part of this yet: the Sent-folder read, a screen and a
+that draft again: check the Sent folder first). Not part of this yet: a screen and a
 pause switch, taking the subject from the draft or a template, and the switch-over from the add-on.
 
 Its tests:

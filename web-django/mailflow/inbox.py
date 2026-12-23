@@ -24,7 +24,8 @@ and the cursor, with the reason `soc bounced` uses. A delayed bounce does not. `
 `opted_out` contact points are left as they are, and an address with no contact point is not
 created. The bounce is still held (`status = 'held'`): it is not marked filed.
 
-Not here (later slices): reading the Sent folder, a screen for `mail_held`.
+The Sent folder is read by its own pass (`mailflow.sent`, the `scout.mail.sent` task). Not here (later
+slices): a screen for `mail_held`.
 """
 
 import hashlib

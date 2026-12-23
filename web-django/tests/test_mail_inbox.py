@@ -640,7 +640,7 @@ class TaskTest(unittest.TestCase):
         self.assertEqual(
             result.stdout.strip(),
             "scout.mail.inbox scout.mail.inbox default {('scout.mail.inbox', ''): '*/15 * * * *', "
-            "('scout.mail.send', ''): '*/5 * * * *'}",
+            "('scout.mail.send', ''): '*/5 * * * *', ('scout.mail.sent', ''): '*/15 * * * *'}",
         )
 
     def test_one_env_var_moves_the_schedule(self):
