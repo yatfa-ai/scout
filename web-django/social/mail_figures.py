@@ -59,14 +59,14 @@ def mail_figures():
         )
         held = _rows(
             cursor,
-            f"""select kind, from_addr, subject, reason, bounced, permanent, ts,
+            f"""select id, kind, from_addr, subject, reason, bounced, permanent, ts,
                         count(*) over () as total
                   from mail_held where status = 'held'
                  order by created_at desc, id limit {LIST_LIMIT}""",
         )
         unrecorded = _rows(
             cursor,
-            f"""select to_addrs, subject, ts, candidate_person, count(*) over () as total
+            f"""select id, to_addrs, subject, ts, candidate_person, count(*) over () as total
                   from unrecorded_sends where status = 'flagged'
                  order by created_at desc, id limit {LIST_LIMIT}""",
         )
