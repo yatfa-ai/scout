@@ -1,0 +1,174 @@
+{% comment %}
+The native mail passes, read-only: what `mailflow` (the inbox, send and Sent-folder passes run by
+`manage.py jobs_worker`) left in `mail_cursors`, `mail_outbox`, `mail_held` and
+`unrecorded_sends`. Figures come from `social.mail_figures`; nothing here writes, so there is no
+form and no button. Held mail and unrecorded sends are for the owner to read; confirming or
+dismissing them is not part of this screen.
+
+Text from the mailbox is escaped by the template's autoescape and was cut to one line in the view.
+Every href is an in-app path minted by `{% url %}`: the page-wide rule in
+`tests/test_queue_target_url_link.py` is that an anchor starts with `/` or an http(s) scheme.
+{% endcomment %}{% load admin_urls %}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scout — email</title>
+<style>
+  :root { --bg:#f6f6f3; --card:#fff; --ink:#161614; --mute:#6b6b64; --line:#e3e2da; --accent:#2a78d6; --ok:#0a7a2f; --warn:#b45309; --bad:#b42318; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141413; --card:#1d1d1b; --ink:#ecebe6; --mute:#9a9a92; --line:#2e2e2b; --accent:#6aa8ff; --ok:#4cc77a; --warn:#e0a24a; --bad:#ff7a6e; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 "Segoe UI",system-ui,sans-serif; }
+  header { padding:20px 24px 0; display:flex; align-items:baseline; gap:16px; flex-wrap:wrap; }
+  h1 { margin:0; font-size:20px; }
+  h2 { margin:0; font-size:17px; }
+  main { padding:20px 24px 60px; max-width:960px; }
+  .sub, .meta { color:var(--mute); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin-bottom:16px; }
+  .card.paused { border-color:var(--warn); }
+  .head { display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; }
+  .state { border:1px solid var(--line); border-radius:6px; padding:0 8px; font-size:13px; }
+  .state.on { color:var(--ok); border-color:var(--ok); }
+  .state.off { color:var(--warn); border-color:var(--warn); font-weight:600; }
+  .meta { display:flex; gap:10px; flex-wrap:wrap; margin:8px 0; }
+  .tag { border:1px solid var(--line); border-radius:6px; padding:0 8px; }
+  .reason, .handout { margin:8px 0; }
+  .actions { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; align-items:flex-start; }
+  .actions form { display:flex; gap:6px; align-items:flex-start; margin:0; flex-wrap:wrap; }
+  .btn { border:1px solid var(--line); background:var(--card); color:var(--ink); border-radius:8px; padding:8px 14px; font:inherit; cursor:pointer; }
+  .btn.go { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  .btn.stop { background:var(--warn); border-color:var(--warn); color:#fff; font-weight:600; }
+  input[type=text] { border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; background:var(--bg); color:var(--ink); min-width:260px; }
+  .limits { margin:8px 0 0; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .limits label { color:var(--mute); font-size:13px; }
+  .limits input[type=text] { min-width:0; width:6em; }
+  .help { color:var(--mute); font-size:13px; margin:0 0 16px; }
+  .unattributed { font-size:13px; margin:0 0 16px; }
+  nav { display:flex; gap:4px; padding:12px 24px 0; flex-wrap:wrap; border-bottom:1px solid var(--line); }
+  nav a, nav span.on { padding:8px 14px; color:var(--mute); border-bottom:2px solid transparent; text-decoration:none; }
+  nav span.on { color:var(--ink); border-color:var(--accent); font-weight:600; }
+  .messages { list-style:none; margin:16px 24px 0; padding:0; max-width:960px; }
+  .messages li { border:1px solid var(--line); border-left:4px solid var(--warn); border-radius:8px; background:var(--card); padding:10px 14px; margin-bottom:8px; }
+  .messages li.error { border-left-color:var(--bad); }
+  .empty { color:var(--mute); padding:30px 0; text-align:center; }
+  a { color:var(--accent); }
+  @media (max-width:640px) { main, header, nav, .messages { padding-left:14px; padding-right:14px; margin-left:0; margin-right:0; } }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th, td { text-align:left; padding:4px 8px; border-bottom:1px solid var(--line); vertical-align:top; word-break:break-word; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Scout — email</h1>
+  <span class="sub">read-only · the passes run with <code>manage.py jobs_worker</code></span>
+</header>
+
+<nav>
+  <a href="{% url 'queue' %}">Waiting</a>
+  <a href="{% url 'queue_addons' %}">Add-ons</a>
+  <span class="on">Email</span>
+  <a href="{% url 'admin:index' %}">Admin</a>
+</nav>
+
+<main>
+<section class="card" id="passes">
+  <h2>Mail passes</h2>
+  {% if passes %}
+  <table>
+    <thead><tr><th>Mailbox</th><th>Folder</th><th>Last pass</th><th>Status</th><th>Position</th><th>Error</th></tr></thead>
+    <tbody>
+    {% for p in passes %}
+    <tr data-status="{{ p.last_status|default_if_none:'' }}">
+      <td>{{ p.mailbox }}</td>
+      <td>{{ p.folder }}</td>
+      <td>{% if p.last_pass_at %}{{ p.last_pass_at|date:"Y-m-d H:i" }}{% else %}never{% endif %}</td>
+      <td>{{ p.last_status|default_if_none:"no status" }}</td>
+      <td>{% if p.after_uid is None %}no start date yet{% else %}after UID {{ p.after_uid }}{% endif %}</td>
+      <td>{{ p.last_error|default_if_none:"" }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="empty">No pass has run yet. Passes are run by the worker: <code>manage.py jobs_worker</code>.</p>
+  {% endif %}
+</section>
+
+<section class="card" id="outbox">
+  <h2>Outbox</h2>
+  <div class="meta">
+    {% for state, n in outbox_counts %}<span class="tag" data-outbox-state="{{ state }}">{{ state }}: {{ n }}</span>{% endfor %}
+  </div>
+  {% for state, meaning in outbox_meaning %}<p class="help"><b>{{ state }}</b>: {{ meaning }}</p>{% endfor %}
+  {% if outbox %}
+  <table>
+    <thead><tr><th>Draft</th><th>Message-ID</th><th>State</th><th>Updated</th><th>Error</th></tr></thead>
+    <tbody>
+    {% for o in outbox %}
+    <tr>
+      <td><a href="{% url 'admin:social_drafts_change' o.draft_id|admin_urlquote %}">{{ o.draft_id }}</a></td>
+      <td>{{ o.message_id }}</td>
+      <td>{{ o.state }}</td>
+      <td>{{ o.updated_at|date:"Y-m-d H:i" }}</td>
+      <td>{{ o.error|default_if_none:"" }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if outbox_more %}<p class="help">{{ outbox_more }} more not shown.</p>{% endif %}
+  {% else %}
+  <p class="empty">Nothing is stuck: no <code>sending</code> or <code>failed</code> row.</p>
+  {% endif %}
+</section>
+
+<section class="card" id="held">
+  <h2>Held mail</h2>
+  <p class="help">Messages the inbox pass read and could not file as a reply. Newest first.</p>
+  {% if held %}
+  <table>
+    <thead><tr><th>Kind</th><th>From</th><th>Subject</th><th>Reason</th><th>Bounced</th><th>Permanent</th><th>Date</th></tr></thead>
+    <tbody>
+    {% for h in held %}
+    <tr>
+      <td>{{ h.kind }}</td>
+      <td>{{ h.from_addr|default_if_none:"" }}</td>
+      <td>{{ h.subject|default_if_none:"" }}</td>
+      <td>{{ h.reason|default_if_none:"" }}</td>
+      <td>{{ h.bounced|default_if_none:""|join:", " }}</td>
+      <td>{% if h.permanent is None %}{% elif h.permanent %}yes{% else %}no{% endif %}</td>
+      <td>{{ h.ts|default_if_none:"" }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if held_more %}<p class="help">{{ held_more }} more not shown.</p>{% endif %}
+  {% else %}
+  <p class="empty">No held mail.</p>
+  {% endif %}
+</section>
+
+<section class="card" id="unrecorded">
+  <h2>Unrecorded sends</h2>
+  <p class="help">Messages found in the Sent folder that no draft accounts for. Flagged ones only.</p>
+  {% if unrecorded %}
+  <table>
+    <thead><tr><th>To</th><th>Subject</th><th>Date</th><th>Candidate person</th></tr></thead>
+    <tbody>
+    {% for u in unrecorded %}
+    <tr>
+      <td>{{ u.to_addrs|join:", " }}</td>
+      <td>{{ u.subject|default_if_none:"" }}</td>
+      <td>{{ u.ts }}</td>
+      <td>{% if u.person_href %}<a href="{{ u.person_href }}">{{ u.candidate_person }}</a>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if unrecorded_more %}<p class="help">{{ unrecorded_more }} more not shown.</p>{% endif %}
+  {% else %}
+  <p class="empty">No unrecorded send is flagged.</p>
+  {% endif %}
+</section>
+</main>
+</body>
+</html>

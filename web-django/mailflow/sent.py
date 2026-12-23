@@ -30,8 +30,8 @@ transaction, one batch is written in ONE transaction together with its cursor, a
 the cursor where it was. The cursor row is `(user@host, config.sent_mailbox)`. A Sent folder that is the
 inbound folder is a recorded `config_error` and nothing is read.
 
-Not here (later slices): appending the copy of a native send, a screen for `mail_held` and
-`unrecorded_sends`, a pause switch, reconciling `sending` / `failed` outbox rows.
+Not here (later slices): appending the copy of a native send, confirming or dismissing `mail_held` and
+`unrecorded_sends` rows (`/queue/mail/` only reads them), a pause switch, reconciling `sending` / `failed` outbox rows.
 """
 
 import logging

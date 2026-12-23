@@ -59,13 +59,14 @@ from django.contrib.admin.views.decorators import staff_member_required
 from django.db.models import Count, F, Max
 from django.shortcuts import redirect, render
 from django.urls import reverse
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 
 from . import queue
-from .admin import _contact_channels, _reached_on
+from .admin import _contact_channels, _preview, _reached_on
 from .campaign_pace import apply_pace_holds, pace_annotations
 from .addon_figures import annotate_figures, handout_now, unattributed_figures
 from .links import web_href
+from .mail_figures import mail_figures
 from .models import Addons, Drafts, Interactions, Templates
 from .send_window import SendWindowClosed
 
@@ -648,6 +649,40 @@ def addons_page(request):
         'social/addons.html',
         {'addons': addons, 'unattributed': unattributed},
     )
+
+
+# --- /queue/mail/ -------------------------------------------------------------
+#
+# Read-only: what the native mail passes (`mailflow`) left behind. Its own page
+# and template like `/queue/addons/`; the figures come from
+# `social.mail_figures` (plain SQL: the tables are not models). No write route,
+# so a POST is a 405.
+
+
+@require_GET
+@staff_member_required
+def mail_page(request):
+    """`GET /queue/mail/`: passes, outbox, held mail and flagged unrecorded sends.
+
+    A constant number of statements however many rows there are (see
+    `social.mail_figures`). Free text from the mailbox (subjects, reasons, errors) is cut to
+    one line by the admin's `_preview` and escaped by the template.
+    """
+    figures = mail_figures()
+    for row in figures['outbox']:
+        row['error'] = _preview(row['error'])
+    for row in figures['held']:
+        row['subject'] = _preview(row['subject'])
+        row['reason'] = _preview(row['reason'])
+        row['from_addr'] = _preview(row['from_addr'])
+    for row in figures['unrecorded']:
+        row['subject'] = _preview(row['subject'])
+        row['person_href'] = (
+            _person_href(row['candidate_person']) if row['candidate_person'] else None
+        )
+    for row in figures['passes']:
+        row['last_error'] = _preview(row['last_error'])
+    return render(request, 'social/mail.html', figures)
 
 
 def _addon_name(request):

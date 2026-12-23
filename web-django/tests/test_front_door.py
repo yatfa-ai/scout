@@ -61,6 +61,7 @@ NAV = {
     # the `templates` tab of `web/index.html`.
     'Templates': '/queue/templates/',
     'Add-ons': '/queue/addons/',
+    'Email': '/queue/mail/',
     'Admin': ADMIN_INDEX,
 }
 
