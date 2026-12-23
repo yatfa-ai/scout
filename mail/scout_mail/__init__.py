@@ -35,7 +35,7 @@ messages `send` sent itself; `sentpass.hand_lines` (pure) turns the report into 
 `template.fill_spec` (pure) fills `{{field}}` placeholders in a spec from one target's fields; a send
 item may carry `template` + `fields` instead of a ready `spec`.
 
-The only importer outside this directory is `web-django/mailflow` (the scheduled inbox pass), which reaches the package by path.
+The only importer outside this directory is `web-django/mailflow` (the scheduled inbox and send passes), which reaches the package by path.
 """
 
 from .imap import FetchError, FetchResult, ImapConfig, UidValidityChanged, fetch_new, load_imap_config

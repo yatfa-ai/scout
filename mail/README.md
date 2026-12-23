@@ -2,8 +2,8 @@
 
 Slices 1 to 11 of the email channel. Python standard library only (smtplib, imaplib, email,
 mimetypes, socketserver for the tests); needs Python 3.10 or newer. Nothing here touches the database: the
-only importer is the scheduled inbox pass in `web-django/mailflow` (`scout.mail.inbox`, see the root README), which puts
-`mail/` on `sys.path` and passes the sent drafts in as `SentRecord`s.
+only importer is `web-django/mailflow`, the scheduled inbox pass (`scout.mail.inbox`) and the send pass (`scout.mail.send`, see the root
+README), which puts `mail/` on `sys.path`, passes the sent drafts in as `SentRecord`s and hands approved drafts to `run_send_pass`.
 
 ## Dry run (never sends)
 

@@ -218,7 +218,8 @@ admin pane can read it, and no `network` field is a foreign key to it on the Dja
 `web-django/jobs` is a Postgres-backed job queue ([Procrastinate](https://procrastinate.readthedocs.io/),
 pinned in `web-django/requirements.txt`; it is the one deliberate exception to "no Celery, no
 Redis" — queue and schedule live in the same Postgres, so there is no broker to run). This slice
-carries a trivial `scout.ping` task and the scheduled inbox pass `scout.mail.inbox` (below).
+carries a trivial `scout.ping` task, the scheduled inbox pass `scout.mail.inbox` and the send pass
+`scout.mail.send` (both below).
 
 ```sh
 node bin/soc.mjs migrate                  # creates the procrastinate_* tables (schema.sql, idempotent)
@@ -266,6 +267,41 @@ and is recorded (`last_status = 'uidvalidity_changed'`); it never restarts from 
 anything else here. Not part of this yet: reading the Sent folder, a
 screen for `mail_held`, and retiring `examples/mail-sync-addon.mjs` (which keeps working, and does not
 double-file: both write the same `mail-` ids with `on conflict do nothing`).
+
+#### Scheduled send pass (`scout.mail.send`)
+
+With the worker running, Scout can also send the approved `email` drafts itself, every 5 minutes. It is
+**off by default**: unless `SCOUT_MAIL_SEND_ENABLED=true` the task reports `disabled`, reads no SMTP
+settings and sends nothing. The drafts it sends are the ones `soc approved` hands out for the `email`
+network (the same hand-out as `soc mail-batch`: an `approved` draft of an active campaign, inside its
+send window, within the daily cap (with its ramp) and the minimum gap, all on the database clock), and
+the recipient is the one active `email` contact point of the draft's person. A draft with no person, of
+kind `post` or `thread`, or whose person has no address or several, is skipped and counted with its
+reason, never guessed at.
+
+| Setting | Meaning |
+| --- | --- |
+| `SCOUT_MAIL_SEND_ENABLED` | `true` turns the pass on. Anything else (or nothing) is off. |
+| `SCOUT_MAIL_FROM`, `SCOUT_MAIL_SUBJECT` | required when on: the sender and the one subject of every message (the interim form of `soc mail-batch --from/--subject`; a draft carries neither). |
+| `SCOUT_SMTP_HOST`, `SCOUT_SMTP_USER`, `SCOUT_SMTP_PASSWORD` (or `SCOUT_SMTP_TOKEN`, or `SCOUT_SMTP_TOKEN_COMMAND`: a fresh token per message), `SCOUT_SMTP_PORT`, `SCOUT_SMTP_SECURITY` | the relay, as `mail/README.md` describes. |
+| `SCOUT_MAIL_SEND_CRON` | the schedule, default `*/5 * * * *` (read when the worker starts). At most 25 messages go out per pass. |
+
+**Once only.** Before the SMTP call a `mail_outbox` row (`sending`, with the Message-ID) is committed;
+after the server accepted the message the send is recorded as `soc mail-sent` records it (the draft
+`sent` with `sent_url = mid:<Message-ID>`, the `ledger` row, the out-interaction) and the row becomes
+`sent`. A draft that has an outbox row is never offered again, so a crash cannot produce a second letter:
+if the pass dies between the SMTP call and the record, the draft stays `approved`, its row stays
+`sending`, and every later pass reports it as `stuck` in the task result (`select * from mail_outbox where
+state <> 'sent'`). A delivery that ends ambiguously (a broken conversation) is marked `failed` with the
+scrubbed error and held for you the same way, and the pass stops. Only a delivery the server refused
+outright (every recipient refused, nothing accepted) deletes the row, so that draft is tried again.
+Nothing reconciles `sending` or `failed` rows yet: look at the mailbox's Sent folder, then either record
+the send (`soc mail-sent`) or delete the row. The task returns `{status, sent, skipped: {reason: n},
+failed, stuck}`; its log lines carry counts only, never a body, an address or a secret.
+
+`mail_outbox` is not part of the backup (a restore of a backup taken while a send was in flight can offer
+that draft again: check the Sent folder first). Not part of this yet: the Sent-folder read, a screen and a
+pause switch, taking the subject from the draft or a template, and the switch-over from the add-on.
 
 Its tests:
 

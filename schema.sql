@@ -701,6 +701,31 @@ CREATE TABLE IF NOT EXISTS mail_held (
 CREATE INDEX IF NOT EXISTS mail_held_status_idx ON mail_held(status, created_at);
 
 -- ---------------------------------------------------------------------------------------------
+-- Native send pass (web-django/mailflow/send.py, run by the `scout.mail.send` Procrastinate task).
+--
+-- mail_outbox: the once-only guard of the send pass, one row per draft the pass has taken up. The
+-- row is inserted (state `sending`, with the Message-ID the message will carry) and committed
+-- BEFORE the SMTP call, so a crash at any later point can never produce a second letter: a draft
+-- that has a row is never offered by the hand-out again. After the server accepted the message the
+-- same pass records the send (drafts.status `sent`, the ledger row, the out-interaction) and sets
+-- the row `sent`. `sending` older than a pass is therefore a message that may or may not have left
+-- (the pass died between the SMTP call and the record); `failed` is a delivery that ended
+-- ambiguously (`error` is the scrubbed text). Both are held for the owner and never retried by the
+-- pass. A delivery the server refused outright (every recipient refused, nothing accepted) deletes
+-- the row instead, so that draft can be offered again. `message_id` is the Message-ID header with
+-- its angle brackets. The REFERENCES has no ON DELETE, like every other one in this file.
+-- ---------------------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS mail_outbox (
+  draft_id    bigint PRIMARY KEY REFERENCES drafts(id),
+  message_id  text NOT NULL,
+  state       text NOT NULL CHECK (state IN ('sending','sent','failed')),
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  error       text
+);
+CREATE INDEX IF NOT EXISTS mail_outbox_state_idx ON mail_outbox(state, updated_at);
+
+-- ---------------------------------------------------------------------------------------------
 -- Background jobs (web-django/jobs): the Procrastinate 3.11.0 queue tables, Postgres-backed.
 --
 -- The block between the two `procrastinate` dollar-quote lines below is VENDORED VERBATIM from the
