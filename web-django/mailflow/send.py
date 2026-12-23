@@ -38,7 +38,7 @@ pass stops (the transport is not working).
 Result: `{'status', 'sent', 'skipped': {reason: n}, 'failed', 'stuck'}`. Logs carry counts and
 reasons only: never a body, an address, a password or a token.
 
-Not here (later slices): a screen and a pause switch, reconciling `sending`
+Not here (later slices): a pause switch (`/queue/mail/` only reads), reconciling `sending`
 and `failed` rows, the subject and the sender taken from the draft, the campaign or a template.
 """
 

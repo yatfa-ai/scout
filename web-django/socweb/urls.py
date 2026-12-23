@@ -4,7 +4,7 @@ Two surfaces: the Django admin (the ops surface for people, leads, questions
 and the ledger) and the approval queue at `/queue/`, which owns every write to
 `drafts`, with `/queue/templates/` beside it for approving a template's text and
 `/queue/addons/` (the add-on pause lever, limits form and note form, which own the web's writes to the add-on
-registry). The remaining `/api/state` panes of `web/index.html` (sent, ledger,
+registry) and the read-only `/queue/mail/` (what the native mail passes left behind). The remaining `/api/state` panes of `web/index.html` (sent, ledger,
 questions, people, leads, inbound) are covered by the admin's changelists; the
 Node app (`npm run web`, port 4177) stays Roman's UI until the
 acceptance-parity slice.
@@ -59,6 +59,7 @@ urlpatterns = [
     path('queue/templates/approve/', views.approve_template, name='queue_template_approve'),
     path('queue/templates/unapprove/', views.unapprove_template, name='queue_template_unapprove'),
     path('queue/addons/', views.addons_page, name='queue_addons'),
+    path('queue/mail/', views.mail_page, name='queue_mail'),
     path('queue/addons/pause/', views.pause_addon, name='queue_addons_pause'),
     path('queue/addons/resume/', views.resume_addon, name='queue_addons_resume'),
     path('queue/addons/limits/', views.set_addon_limits, name='queue_addons_limits'),

@@ -25,7 +25,7 @@ and the cursor, with the reason `soc bounced` uses. A delayed bounce does not. `
 created. The bounce is still held (`status = 'held'`): it is not marked filed.
 
 The Sent folder is read by its own pass (`mailflow.sent`, the `scout.mail.sent` task). Not here (later
-slices): a screen for `mail_held`.
+slices): confirming or dismissing held mail (the screen `/queue/mail/` only reads it).
 """
 
 import hashlib
