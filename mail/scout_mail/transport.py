@@ -60,7 +60,7 @@ class DeliveryError(Exception):
 
 
 class TokenCommandError(DeliveryError):
-    """SCOUT_SMTP_TOKEN_COMMAND failed. The message names the exit status or the reason class only:
+    """SCOUT_SMTP_TOKEN_COMMAND (or SCOUT_IMAP_TOKEN_COMMAND) failed. The message names the exit status or the reason class only:
     never the command's output and never the token."""
 
 
@@ -191,8 +191,11 @@ def token_command_setting(environ=None):
     return value.strip() if value and value.strip() else None
 
 
-def fetch_token(config, run=subprocess.run, timeout=None):
+def fetch_token(config, run=subprocess.run, timeout=None, setting='SCOUT_SMTP_TOKEN_COMMAND'):
     """Run the operator's `config.token_command` and return the access token it prints.
+
+    `setting` is the name of the environment variable the command came from; it is what every
+    `TokenCommandError` message names (SMTP by default, `SCOUT_IMAP_TOKEN_COMMAND` for the IMAP login).
 
     The command is split with `shlex.split` and run WITHOUT a shell; the first line of its stdout,
     stripped, is the token. A non-zero exit, a timeout, a command that cannot be started and an empty
@@ -203,19 +206,19 @@ def fetch_token(config, run=subprocess.run, timeout=None):
     try:
         done = run(shlex.split(config.token_command), capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND timed out after %g seconds' % timeout) from None
+        raise TokenCommandError('%s timed out after %g seconds' % (setting, timeout)) from None
     except UnicodeDecodeError:
-        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND printed output that is not text') from None
+        raise TokenCommandError('%s printed output that is not text' % setting) from None
     except (OSError, ValueError):
-        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND could not be run') from None
+        raise TokenCommandError('%s could not be run' % setting) from None
     if done.returncode != 0:
-        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND failed with exit status %d' % done.returncode)
+        raise TokenCommandError('%s failed with exit status %d' % (setting, done.returncode))
     lines = (done.stdout or '').splitlines()
     token = lines[0].strip() if lines else ''
     if not token:
-        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND printed no token')
+        raise TokenCommandError('%s printed no token' % setting)
     if not token.isascii() or not token.isprintable():
-        raise TokenCommandError('SCOUT_SMTP_TOKEN_COMMAND printed a token that is not printable ASCII')
+        raise TokenCommandError('%s printed a token that is not printable ASCII' % setting)
     return token
 
 

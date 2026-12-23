@@ -18,6 +18,11 @@ as unset.
     SCOUT_IMAP_PASSWORD   the mailbox password; or SCOUT_IMAP_TOKEN, never both
     SCOUT_IMAP_TOKEN      an OAuth access token the caller already holds (XOAUTH2; Scout
                           performs no OAuth exchange of its own)
+    SCOUT_IMAP_TOKEN_COMMAND
+                          a command the OPERATOR configures that prints a fresh access token on the first
+                          line of its stdout (run without a shell, see `transport.fetch_token`), once per
+                          connection `fetch_new` / `sent.append_sent` opens; needs SCOUT_IMAP_USER and
+                          excludes SCOUT_IMAP_TOKEN and SCOUT_IMAP_PASSWORD
     SCOUT_IMAP_MAILBOX    default INBOX
     SCOUT_IMAP_SENT_MAILBOX  default Sent; the folder `sent.append_sent` files Scout's mail into
 
@@ -36,14 +41,17 @@ import dataclasses
 import datetime
 import imaplib
 import os
+import shlex
 import ssl
 from typing import List, Optional, Tuple
 
 from .transport import (
     DEFAULT_TIMEOUT,
     ConfigError,
+    TokenCommandError,
     _is_loopback,
     _scrubber,
+    fetch_token,
     read_settings,
     xoauth2_sasl,
 )
@@ -84,6 +92,9 @@ class ImapConfig:
     token: str = dataclasses.field(default=None, repr=False)
     mailbox: str = DEFAULT_MAILBOX
     sent_mailbox: str = DEFAULT_SENT_MAILBOX
+    # The operator's SCOUT_IMAP_TOKEN_COMMAND (a command line). When it is set `token` starts None and
+    # `fresh_config` supplies a fresh one for each connection.
+    token_command: str = dataclasses.field(default=None, repr=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -129,12 +140,26 @@ def load_imap_config(environ=None):
     user = get('SCOUT_IMAP_USER')
     password = merged.get('SCOUT_IMAP_PASSWORD') or None
     token = merged.get('SCOUT_IMAP_TOKEN') or None
+    token_command = get('SCOUT_IMAP_TOKEN_COMMAND')
     if password is not None and token is not None:
         raise ConfigError('SCOUT_IMAP_PASSWORD and SCOUT_IMAP_TOKEN must not both be set')
-    if user is None:
-        raise ConfigError('SCOUT_IMAP_USER is required with SCOUT_IMAP_PASSWORD or SCOUT_IMAP_TOKEN')
-    if password is None and token is None:
-        raise ConfigError('SCOUT_IMAP_PASSWORD or SCOUT_IMAP_TOKEN is required beside SCOUT_IMAP_USER')
+    if token_command is not None:
+        if password is not None or token is not None:
+            raise ConfigError(
+                'SCOUT_IMAP_TOKEN_COMMAND must not be set together with SCOUT_IMAP_PASSWORD or SCOUT_IMAP_TOKEN'
+            )
+        if user is None:
+            raise ConfigError('SCOUT_IMAP_USER is required with SCOUT_IMAP_TOKEN_COMMAND')
+        try:
+            if not shlex.split(token_command):
+                raise ValueError
+        except ValueError:
+            raise ConfigError('SCOUT_IMAP_TOKEN_COMMAND is not a usable command line') from None
+    else:
+        if user is None:
+            raise ConfigError('SCOUT_IMAP_USER is required with SCOUT_IMAP_PASSWORD or SCOUT_IMAP_TOKEN')
+        if password is None and token is None:
+            raise ConfigError('SCOUT_IMAP_PASSWORD or SCOUT_IMAP_TOKEN is required beside SCOUT_IMAP_USER')
     mailbox = get('SCOUT_IMAP_MAILBOX') or DEFAULT_MAILBOX
     if not all(' ' <= c <= '~' for c in mailbox):
         raise ConfigError('SCOUT_IMAP_MAILBOX must be printable ASCII')
@@ -150,7 +175,25 @@ def load_imap_config(environ=None):
         token=token,
         mailbox=mailbox,
         sent_mailbox=sent_mailbox,
+        token_command=token_command,
     )
+
+
+def fresh_config(config):
+    """`config` with a token from its `token_command`, for ONE connection; otherwise `config` itself.
+
+    Runs the command only when `config.token_command` is set and `config.token` is None, so the
+    password and fixed-token paths never run anything. The fetched token lives only in the returned
+    config (nothing is cached or stored); build the scrubber from the config returned here. A failing
+    command raises `FetchError` naming SCOUT_IMAP_TOKEN_COMMAND, never the command's output or the token.
+    """
+    if not config.token_command or config.token is not None:
+        return config
+    try:
+        token = fetch_token(config, setting='SCOUT_IMAP_TOKEN_COMMAND')
+    except TokenCommandError as error:
+        raise FetchError(str(error)) from None
+    return dataclasses.replace(config, token=token)
 
 
 def _quote(text):
@@ -269,6 +312,7 @@ def fetch_new(config, after_uid=0, limit=DEFAULT_LIMIT, timeout=DEFAULT_TIMEOUT,
             raise ValueError('since must be a date')
         if after_uid:
             raise ValueError('since cannot be combined with an after_uid above 0')
+    config = fresh_config(config)
     scrub = _imap_scrubber(config)
     connection = None
     try:

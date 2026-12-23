@@ -254,7 +254,7 @@ cursor move in one transaction, so a failed pass is simply read again.
 
 | Setting | Meaning |
 | --- | --- |
-| `SCOUT_IMAP_HOST`, `SCOUT_IMAP_USER`, `SCOUT_IMAP_PASSWORD` (or `SCOUT_IMAP_TOKEN`), `SCOUT_IMAP_PORT`, `SCOUT_IMAP_SECURITY`, `SCOUT_IMAP_MAILBOX` | the mailbox, as `mail/README.md` describes (environment or the `.env` file the worker reads). Without `SCOUT_IMAP_HOST` the task does nothing (`last_status = 'not_configured'`). |
+| `SCOUT_IMAP_HOST`, `SCOUT_IMAP_USER`, `SCOUT_IMAP_PASSWORD` (or `SCOUT_IMAP_TOKEN`, or `SCOUT_IMAP_TOKEN_COMMAND` for an OAuth token that expires: run once per connection), `SCOUT_IMAP_PORT`, `SCOUT_IMAP_SECURITY`, `SCOUT_IMAP_MAILBOX` | the mailbox, as `mail/README.md` describes (environment or the `.env` file the worker reads). Without `SCOUT_IMAP_HOST` the task does nothing (`last_status = 'not_configured'`). |
 | `SCOUT_MAIL_START_SINCE` | `YYYY-MM-DD` (UTC): the first day to read. **Required for the first pass**: with no cursor and no start date nothing is fetched (`last_status = 'needs_start'`), so a mailbox is never read from the beginning by accident. Used once; afterwards the cursor decides. |
 | `SCOUT_MAIL_INBOX_CRON` | the schedule, a cron expression, default `*/15 * * * *` (read when the worker starts). |
 
