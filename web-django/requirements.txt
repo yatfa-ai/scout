@@ -1,6 +1,13 @@
 # Yatfa Scout v2 (web-django). Minimal dependency set by decision: no Celery,
-# no Redis, no HTMX, no docker.
+# no Redis, no HTMX, no docker. The one deliberate exception to "no Celery, no
+# Redis" is Procrastinate below: the job queue and its schedule live in the same
+# Postgres as everything else, so there is still no broker to run.
 Django==5.2.19
 # The binary wheel ships libpq, so installing needs no local Postgres headers.
 psycopg[binary]==3.3.9
 django-environ==0.14.0
+# Background jobs. Pinned to 3.11.0: 3.12.0 requires Python 3.11+, and the
+# project's floor is 3.10 (mail/README.md). Its job tables are vendored into the
+# repo-root schema.sql (tests/test_jobs_schema.py pins that text to this exact
+# version), so a bump here needs a deliberate schema.sql migration block.
+procrastinate==3.11.0

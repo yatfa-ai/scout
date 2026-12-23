@@ -46,6 +46,10 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'social',
+    # Background jobs: a management command and the Procrastinate app, no models.
+    # NOT procrastinate.contrib.django: its migrations would re-run the job-table
+    # DDL that schema.sql already owns.
+    'jobs',
 ]
 
 MIDDLEWARE = [
