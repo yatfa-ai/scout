@@ -264,13 +264,12 @@ cursor move in one transaction, so a failed pass is simply read again.
 The worker must be running for any of this to happen. Passes never overlap and at most one waits in
 the queue, so a stopped worker does not come back to a backlog. A changed `UIDVALIDITY` stops the pass
 and is recorded (`last_status = 'uidvalidity_changed'`); it never restarts from UID 0, and neither does
-anything else here. The Sent folder is read by its own pass (below). The screen `/queue/mail/` (the *Email* tab) shows the passes, stuck outbox rows, held mail and flagged unrecorded sends, and lets the owner confirm or dismiss the unrecorded sends dismiss held mail, and file a held reply onto a person (the form names the person, used when the field is left blank only if exactly one person has the sender's address as an `email` contact point, and optionally a draft id, whose earliest outgoing email becomes the reply's `in_reply_to` and gives it its campaign; a held auto-reply, bounce, empty reply or message without a Message-ID can only be dismissed, and the filed reply is the same `mail-` row the pass would have written). Not part of this yet: retiring `examples/mail-sync-addon.mjs` (which keeps working, and does not
-double-file: both write the same `mail-` ids with `on conflict do nothing`).
+anything else here. The Sent folder is read by its own pass (below). The screen `/queue/mail/` (the *Email* tab) shows the passes, stuck outbox rows, held mail and flagged unrecorded sends, and lets the owner confirm or dismiss the unrecorded sends dismiss held mail, and file a held reply onto a person (the form names the person, used when the field is left blank only if exactly one person has the sender's address as an `email` contact point, and optionally a draft id, whose earliest outgoing email becomes the reply's `in_reply_to` and gives it its campaign; a held auto-reply, bounce, empty reply or message without a Message-ID can only be dismissed, and the filed reply is the same `mail-` row the pass would have written). Setting this up from nothing, or moving to it from an add-on, is [`docs/email.md`](docs/email.md).
 
 #### Scheduled Sent-folder pass (`scout.mail.sent`)
 
 The twin of the inbox pass over the Sent folder: with the worker running, Scout reads what you sent
-**by hand** every 15 minutes, so it no longer depends on `examples/mail-sync-addon.mjs`. It reads the
+**by hand** every 15 minutes, with no add-on involved. It reads the
 folder read-only (`SCOUT_IMAP_SENT_MAILBOX`, default `Sent`; it must differ from `SCOUT_IMAP_MAILBOX`,
 otherwise the pass records `config_error` and reads nothing) with the same IMAP settings and the same
 `SCOUT_MAIL_START_SINCE` rule as the inbox pass; its own cursor is the `mail_cursors` row for the Sent
@@ -301,7 +300,7 @@ Sent depends on the provider; the pass is correct either way.
 Passes never overlap and at most one waits in the queue, as for the inbox pass; the two passes share
 neither a lock nor a cursor. The screen `/queue/mail/` lists `mail_held` and `unrecorded_sends`: the owner confirms an unrecorded send (it
 is filed as an out-interaction with the candidate person, or one named in the form) or dismisses it, dismisses held mail or files a held reply onto a chosen person, and settles a `sending` or `failed` outbox row of the send pass (see
-below), and pauses or resumes the send pass (below). Not part of this yet: retiring the add-on.
+below), and pauses or resumes the send pass (below).
 
 #### Scheduled send pass (`scout.mail.send`)
 
@@ -351,8 +350,8 @@ and the first reason and time are kept. While paused the pass returns `{status: 
 reads the switch again before every message, so a pause pressed during a pass stops the sends that remain. A
 message the pass already took up (its `mail_outbox` row) is not recalled. The card shows only the stored pause:
 it cannot read the worker's `SCOUT_MAIL_SEND_ENABLED`, and says the pass needs it too. Pausing does not stop the
-inbox pass or the Sent pass. Not part of this yet: taking the subject from the draft or a template, and the
-switch-over from the add-on.
+inbox pass or the Sent pass. Not part of this yet: taking the subject from the draft or a template. The order in which
+to switch everything on, and how to move from an add-on, is in [`docs/email.md`](docs/email.md).
 
 Its tests:
 
@@ -691,8 +690,7 @@ by the full address, any other domain by the domain; one person is the `candidat
 with none, no contact point is not stored and counted), and nothing is filed on a guess: `soc unrecorded` lists the
 flagged ones, `soc unrecorded confirm <id> [--person <id>]` files ONE out interaction (the same `mailout-` id) and
 `soc unrecorded dismiss <id>` retires it. A replay never re-flags a dismissed or filed item. Console only,
-`contract_version` is unchanged (`mail/README.md`, "Unrecorded sends"). `examples/mail-sync-addon.mjs` runs the flagging
-unattended with `MAIL_UNRECORDED_OUT` (only with its Sent-folder pair) and prints how many await you; confirming and
+`contract_version` is unchanged (`mail/README.md`, "Unrecorded sends"). The scheduled Sent pass (above) does the flagging unattended; confirming and
 dismissing stay yours.
 
 `soc waiting-on-them [--campaign <id|name>] [--network <n>] [--quiet-days <n>] [--limit <n>]` is the other half of
@@ -931,7 +929,7 @@ web/index.html   approval screen
 test/            node:test suites
 web-django/      Django 5 rebuild (v2): unmanaged models over the same database + admin
 examples/        teaching add-ons, each complete in one file (documentation: never installed or run by Scout)
-docs/            the add-on contract and the authoring guide: docs/add-ons.md, docs/writing-an-add-on.md
+docs/            the add-on contract and the authoring guide (docs/add-ons.md, docs/writing-an-add-on.md), and the email setup guide (docs/email.md)
 ```
 
 The interface and CLI messages are currently in Russian.
