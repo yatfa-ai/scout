@@ -31,8 +31,9 @@ the cursor where it was. The cursor row is `(user@host, config.sent_mailbox)`. A
 inbound folder is a recorded `config_error` and nothing is read.
 
 The owner confirms or dismisses a flagged `unrecorded_sends` row, and dismisses or files (a reply, onto a chosen person) a `mail_held` row, on
-`/queue/mail/` (`social.mail_queue`). Not here (later slices): appending the copy of a native send,
-a pause switch.
+`/queue/mail/` (`social.mail_queue`). The owner's Pause switch on that page stops the send pass only
+(`mailflow.send`); this pass keeps running while sending is paused. Not here (later slices): appending
+the copy of a native send.
 """
 
 import logging

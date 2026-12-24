@@ -20,7 +20,11 @@ Pinned here:
      `mailflow.send.record_sent` does (a drift test runs both over identical drafts), never twice and
      never for a draft that is no longer `approved`; "it did not go out" deletes only a `failed` or
      an aged `sending` row, after which the hand-out offers the draft again; a young `sending` row
-     (a pass may still have the SMTP call in flight) is refused by both and shows no form.
+     (a pass may still have the SMTP call in flight) is refused by both and shows no form;
+ 11. the send switch — Pause stores the stripped reason (blank is NULL) and the stamp, pausing a paused
+     switch and resuming one that is not paused are refused with the first reason and stamp kept,
+     Resume clears both; no row is "not paused"; the card states only the stored pause and that the
+     worker's own switch is also needed.
 
 The database is a scratch one built from `schema.sql` by `tests/_db.py`; with no reachable Postgres
 the examples skip honestly.
@@ -129,6 +133,8 @@ DISMISS_UNRECORDED = '/queue/mail/unrecorded/dismiss/'
 DISMISS_HELD = '/queue/mail/held/dismiss/'
 OUTBOX_SENT = '/queue/mail/outbox/sent/'
 OUTBOX_RELEASE = '/queue/mail/outbox/release/'
+SEND_PAUSE = '/queue/mail/send/pause/'
+SEND_RESUME = '/queue/mail/send/resume/'
 
 database = None
 
@@ -163,7 +169,7 @@ class MailPageTestCase(unittest.TestCase):
             self.clear()
 
     def clear(self):
-        for table in ('mail_cursors', 'mail_outbox', 'mail_held', 'unrecorded_sends'):
+        for table in ('mail_cursors', 'mail_outbox', 'mail_held', 'unrecorded_sends', 'mail_send_pause'):
             database.sql(f'delete from {table}')
         database.sql('delete from interactions')
         database.sql('delete from ledger')
@@ -287,10 +293,11 @@ class AccessTest(MailPageTestCase):
 
     def test_a_get_on_each_decision_door_is_a_405_for_everyone(self):
         out = self.decide(
-            [(who, 'get', path, {}) for path in (CONFIRM, DISMISS_UNRECORDED, DISMISS_HELD, CONFIRM_HELD, OUTBOX_SENT, OUTBOX_RELEASE)
+            [(who, 'get', path, {}) for path in (CONFIRM, DISMISS_UNRECORDED, DISMISS_HELD, CONFIRM_HELD, OUTBOX_SENT, OUTBOX_RELEASE,
+                          SEND_PAUSE, SEND_RESUME)
              for who in ('staff', 'anonymous')]
         )
-        self.assertEqual([r['status'] for r in out], [405] * 12)
+        self.assertEqual([r['status'] for r in out], [405] * 16)
 
     def test_an_anonymous_post_goes_to_the_login_and_writes_nothing(self):
         database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
@@ -305,6 +312,7 @@ class AccessTest(MailPageTestCase):
             ('anonymous', 'post', CONFIRM_HELD, {'id': 'held-2', 'person': 'p1'}),
             ('anonymous', 'post', OUTBOX_SENT, {'draft_id': stuck}),
             ('anonymous', 'post', OUTBOX_RELEASE, {'draft_id': stuck}),
+            ('anonymous', 'post', SEND_PAUSE, {'reason': 'nope'}),
         ])
         for response in out:
             self.assertEqual(response['status'], 302)
@@ -315,6 +323,7 @@ class AccessTest(MailPageTestCase):
         self.assertEqual(database.sql('select count(*) as n from interactions')[0]['n'], 0)
         self.assertEqual(self.outbox_state(stuck), 'failed')
         self.assertEqual(self.draft_status(stuck), 'approved')
+        self.assertEqual(database.sql('select count(*) as n from mail_send_pause')[0]['n'], 0)
 
     def test_the_page_has_a_confirm_and_dismiss_form_per_unrecorded_send_and_a_dismiss_per_held_row(self):
         database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
@@ -326,7 +335,7 @@ class AccessTest(MailPageTestCase):
         self.assertEqual(html.count(f'action="{DISMISS_UNRECORDED}"'), 2)
         self.assertEqual(html.count(f'action="{DISMISS_HELD}"'), 1)
         self.assertEqual(html.count(f'action="{CONFIRM_HELD}"'), 0)
-        self.assertEqual(html.count('name="csrfmiddlewaretoken"'), 5)
+        self.assertEqual(html.count('name="csrfmiddlewaretoken"'), 6)  # five row forms + the Pause form
         self.assertIn('name="id" value="unrec-1"', html)
         self.assertIn('Person (default p1)', html)
         self.assertIn('Person id (required: no single candidate)', html)
@@ -585,7 +594,7 @@ class HeldReplyFormTest(MailPageTestCase):
         self.assertEqual(html.count(f'action="{CONFIRM_HELD}"'), 1)
         self.assertEqual(html.count(f'action="{DISMISS_HELD}"'), 6)
         self.assertEqual(html.count('name="id" value="held-1"'), 2)
-        self.assertEqual(html.count('name="csrfmiddlewaretoken"'), 7)
+        self.assertEqual(html.count('name="csrfmiddlewaretoken"'), 8)  # + the Pause form
         self.assertEqual(html.count('name="draft"'), 1)
 
     def test_one_exact_address_candidate_is_named_as_the_default_and_none_or_several_make_the_person_required(self):
@@ -1020,3 +1029,87 @@ class OutboxPageTest(MailPageTestCase):
         self.assertNotIn(f'action="{OUTBOX_RELEASE}"', html)
         self.assertIn('may still have this message in flight', html)
         self.assertIn('under 30 minutes', html)
+
+
+class SendPauseTest(MailPageTestCase):
+    def row(self):
+        rows = database.sql('select paused, reason, paused_at from mail_send_pause')
+        return rows[0] if rows else None
+
+    def test_no_row_is_not_paused_and_the_card_offers_pause_with_a_reason_box_and_a_csrf_form(self):
+        self.assertIsNone(self.row())
+        html = self.page()['html']
+        self.assertIn('data-send-state="active"', html)
+        self.assertEqual(html.count(f'action="{SEND_PAUSE}"'), 1)
+        self.assertEqual(html.count(f'action="{SEND_RESUME}"'), 0)
+        self.assertIn('name="reason"', html)
+        form = html[html.index(f'action="{SEND_PAUSE}"'):]
+        self.assertIn('name="csrfmiddlewaretoken"', form[:form.index('</form>')])
+        self.assertNotIn('Sending is paused since', html)
+
+    def test_the_card_says_the_pass_also_needs_the_worker_switch_and_that_inbox_and_sent_keep_running(self):
+        html = self.page()['html']
+        self.assertIn('SCOUT_MAIL_SEND_ENABLED=true', html)
+        self.assertIn('cannot read', html)
+        self.assertIn('inbox and Sent passes keep running', html)
+
+    def test_pause_stores_the_stripped_reason_and_the_stamp_and_the_card_shows_them_with_resume(self):
+        html = self.post(SEND_PAUSE, {'reason': '  relay maintenance  '})
+        row = self.row()
+        self.assertEqual((row['paused'], row['reason']), (True, 'relay maintenance'))
+        self.assertIsNotNone(row['paused_at'])
+        self.assertIn('data-send-state="paused"', html)
+        self.assertIn('Sending is paused since', html)
+        self.assertIn('relay maintenance', html)
+        self.assertEqual(html.count(f'action="{SEND_RESUME}"'), 1)
+        self.assertEqual(html.count(f'action="{SEND_PAUSE}"'), 0)
+
+    def test_a_blank_or_missing_reason_is_stored_as_null_not_an_empty_string(self):
+        self.post(SEND_PAUSE, {'reason': '   '})
+        self.assertIsNone(self.row()['reason'])
+        self.post(SEND_RESUME, {})
+        self.post(SEND_PAUSE, {})
+        self.assertEqual((self.row()['paused'], self.row()['reason']), (True, None))
+
+    def test_pausing_when_already_paused_is_refused_and_keeps_the_first_reason_and_stamp(self):
+        self.post(SEND_PAUSE, {'reason': 'first'})
+        first = self.row()
+        html = self.post(SEND_PAUSE, {'reason': 'second'})
+        self.assertIn('sending is already paused', html)
+        self.assertEqual(self.row(), first)
+
+    def test_resume_clears_the_reason_and_the_stamp_and_the_switch_can_be_paused_again(self):
+        self.post(SEND_PAUSE, {'reason': 'first'})
+        html = self.post(SEND_RESUME, {})
+        self.assertEqual(self.row(), {'paused': False, 'reason': None, 'paused_at': None})
+        self.assertIn('data-send-state="active"', html)
+        self.assertNotIn('sending is not paused', html)
+        self.post(SEND_PAUSE, {'reason': 'again'})
+        self.assertEqual((self.row()['paused'], self.row()['reason']), (True, 'again'))
+
+    def test_resuming_when_not_paused_is_refused_with_no_row_and_with_a_resumed_row(self):
+        self.assertIn('sending is not paused', self.post(SEND_RESUME, {}))
+        self.assertIsNone(self.row())
+        self.post(SEND_PAUSE, {})
+        self.post(SEND_RESUME, {})
+        self.assertIn('sending is not paused', self.post(SEND_RESUME, {}))
+        self.assertEqual(self.row()['paused'], False)
+
+    def test_the_reason_is_escaped_and_cut_to_one_line(self):
+        self.post(SEND_PAUSE, {'reason': '<script>alert(1)</script>\nsecond line'})
+        html = self.page()['html']
+        self.assertNotIn('<script>alert(1)</script>', html)
+        self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt; second line', html)
+
+    def test_a_paused_page_keeps_every_anchor_a_path_and_the_worker_side_reads_the_same_row(self):
+        try:
+            from mailflow import send
+        except ImportError:
+            self.skipTest('scout_mail is not importable here')
+        html = self.post(SEND_PAUSE, {'reason': 'x'})
+        for href in re.findall(r'<a\b[^>]*\bhref="([^"]*)"', html):
+            self.assertTrue(href.startswith('/'), href)
+        with _db.connect(database.url) as conn:
+            self.assertTrue(send.is_paused(conn))
+            self.post(SEND_RESUME, {})
+            self.assertFalse(send.is_paused(conn))

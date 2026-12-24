@@ -301,7 +301,7 @@ Sent depends on the provider; the pass is correct either way.
 Passes never overlap and at most one waits in the queue, as for the inbox pass; the two passes share
 neither a lock nor a cursor. The screen `/queue/mail/` lists `mail_held` and `unrecorded_sends`: the owner confirms an unrecorded send (it
 is filed as an out-interaction with the candidate person, or one named in the form) or dismisses it, dismisses held mail or files a held reply onto a chosen person, and settles a `sending` or `failed` outbox row of the send pass (see
-below). Not part of this yet: a pause switch, and retiring the add-on.
+below), and pauses or resumes the send pass (below). Not part of this yet: retiring the add-on.
 
 #### Scheduled send pass (`scout.mail.send`)
 
@@ -340,8 +340,19 @@ still work.) The task returns `{status, sent, skipped: {reason: n},
 failed, stuck}`; its log lines carry counts only, never a body, an address or a secret.
 
 `mail_outbox` is not part of the backup (a restore of a backup taken while a send was in flight can offer
-that draft again: check the Sent folder first). The screen `/queue/mail/` lists `sending` and `failed` rows with the two buttons above. Not part of this yet: a
-pause switch, taking the subject from the draft or a template, and the switch-over from the add-on.
+that draft again: check the Sent folder first). The screen `/queue/mail/` lists `sending` and `failed` rows with the two buttons above.
+
+**Pause / Resume.** `SCOUT_MAIL_SEND_ENABLED` stays the install-level master switch (off by default); the *Sending*
+card at the top of `/queue/mail/` is a runtime lever on top of it, so the owner can stop native sending without
+editing the worker's environment. **Pause sending** (with an optional reason) stores one row in `mail_send_pause`
+(no row means not paused; the row is operational state like `mail_outbox`, not part of the backup); **Resume
+sending** clears it. Pausing a paused switch or resuming one that is not paused is refused and writes nothing,
+and the first reason and time are kept. While paused the pass returns `{status: paused}` and sends nothing; it
+reads the switch again before every message, so a pause pressed during a pass stops the sends that remain. A
+message the pass already took up (its `mail_outbox` row) is not recalled. The card shows only the stored pause:
+it cannot read the worker's `SCOUT_MAIL_SEND_ENABLED`, and says the pass needs it too. Pausing does not stop the
+inbox pass or the Sent pass. Not part of this yet: taking the subject from the draft or a template, and the
+switch-over from the add-on.
 
 Its tests:
 

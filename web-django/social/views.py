@@ -655,11 +655,11 @@ def addons_page(request):
 #
 # What the native mail passes (`mailflow`) left behind, and the owner's decisions on it. Its own
 # page and template like `/queue/addons/`; the figures come from `social.mail_figures` (plain
-# SQL: the tables are not models). The page itself only reads (a POST to it is a 405); the three
+# SQL: the tables are not models). The page itself only reads (a POST to it is a 405); the
 # decisions are guarded POST doors beside it (`social.mail_queue` carries the write rules):
 # confirm or dismiss an unrecorded send, dismiss held mail or file a held reply onto a person, and settle a `sending` / `failed` outbox
-# row ("it went out" / "it did not go out"). Each redirects back to the page and says why on a
-# refusal.
+# row ("it went out" / "it did not go out"), plus Pause / Resume of the send pass. Each redirects
+# back to the page and says why on a refusal.
 
 
 @require_GET
@@ -686,6 +686,8 @@ def mail_page(request):
         )
     for row in figures['passes']:
         row['last_error'] = _preview(row['last_error'])
+    if figures['send_pause'] is not None:
+        figures['send_pause']['reason'] = _preview(figures['send_pause']['reason'])
     return render(request, 'social/mail.html', figures)
 
 
@@ -748,6 +750,20 @@ def confirm_outbox_sent(request):
 def release_outbox(request):
     """`POST /queue/mail/outbox/release/` (`draft_id`): it did not go out; let the next pass re-send it."""
     return _mail_decision(request, mail_queue.outbox_release, request.POST.get('draft_id', ''))
+
+
+@require_POST
+@staff_member_required
+def pause_mail_send(request):
+    """`POST /queue/mail/send/pause/` (optional `reason`): stop the send pass until it is resumed."""
+    return _mail_decision(request, mail_queue.pause_mail_send, request.POST.get('reason', ''))
+
+
+@require_POST
+@staff_member_required
+def resume_mail_send(request):
+    """`POST /queue/mail/send/resume/`: let the send pass send again."""
+    return _mail_decision(request, mail_queue.resume_mail_send)
 
 
 def _addon_name(request):
