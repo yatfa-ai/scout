@@ -657,7 +657,7 @@ def addons_page(request):
 # page and template like `/queue/addons/`; the figures come from `social.mail_figures` (plain
 # SQL: the tables are not models). The page itself only reads (a POST to it is a 405); the three
 # decisions are guarded POST doors beside it (`social.mail_queue` carries the write rules):
-# confirm or dismiss an unrecorded send, dismiss held mail, and settle a `sending` / `failed` outbox
+# confirm or dismiss an unrecorded send, dismiss held mail or file a held reply onto a person, and settle a `sending` / `failed` outbox
 # row ("it went out" / "it did not go out"). Each redirects back to the page and says why on a
 # refusal.
 
@@ -678,6 +678,7 @@ def mail_page(request):
         row['subject'] = _preview(row['subject'])
         row['reason'] = _preview(row['reason'])
         row['from_addr'] = _preview(row['from_addr'])
+        row['candidate'] = row['candidates'][0] if len(row['candidates']) == 1 else None
     for row in figures['unrecorded']:
         row['subject'] = _preview(row['subject'])
         row['person_href'] = (
@@ -720,6 +721,19 @@ def dismiss_unrecorded_send(request):
 def dismiss_held_mail(request):
     """`POST /queue/mail/held/dismiss/` (`id`): dismiss a held message."""
     return _mail_decision(request, mail_queue.dismiss_held, _posted_id(request))
+
+
+@require_POST
+@staff_member_required
+def confirm_held_reply(request):
+    """`POST /queue/mail/held/confirm/` (`id`, optional `person`, optional `draft`): file a held reply."""
+    return _mail_decision(
+        request,
+        mail_queue.confirm_held_reply,
+        _posted_id(request),
+        request.POST.get('person', ''),
+        request.POST.get('draft', ''),
+    )
 
 
 @require_POST

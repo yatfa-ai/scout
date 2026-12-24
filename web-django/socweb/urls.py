@@ -62,6 +62,7 @@ urlpatterns = [
     path('queue/mail/', views.mail_page, name='queue_mail'),
     path('queue/mail/unrecorded/confirm/', views.confirm_unrecorded_send, name='queue_mail_unrecorded_confirm'),
     path('queue/mail/unrecorded/dismiss/', views.dismiss_unrecorded_send, name='queue_mail_unrecorded_dismiss'),
+    path('queue/mail/held/confirm/', views.confirm_held_reply, name='queue_mail_held_confirm'),
     path('queue/mail/held/dismiss/', views.dismiss_held_mail, name='queue_mail_held_dismiss'),
     path('queue/mail/outbox/sent/', views.confirm_outbox_sent, name='queue_mail_outbox_sent'),
     path('queue/mail/outbox/release/', views.release_outbox, name='queue_mail_outbox_release'),

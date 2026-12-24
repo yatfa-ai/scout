@@ -25,8 +25,9 @@ and the cursor, with the reason `soc bounced` uses. A delayed bounce does not. `
 created. The bounce is still held (`status = 'held'`): it is not marked filed.
 
 The Sent folder is read by its own pass (`mailflow.sent`, the `scout.mail.sent` task). Held mail is
-dismissed by the owner on `/queue/mail/` (`social.mail_queue`); a held reply cannot yet be filed onto a
-chosen person from there (a later slice).
+dismissed by the owner on `/queue/mail/` (`social.mail_queue`), and a held reply is filed there onto a
+chosen person (`confirm_held_reply`: the `INBOUND_INSERT` below under the held row's own id, the row
+then `filed`).
 """
 
 import hashlib

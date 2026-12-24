@@ -9,7 +9,9 @@ and writes nothing; the owner's decisions on those rows live in `social.mail_que
 Five statements however many rows there are: the cursors, the outbox counts by state, the
 `sending` / `failed` outbox rows (each with `settleable`: whether the owner may confirm or release
 it now, decided on the database clock in the same statement, see `social.mail_queue`), the held mail
-and the flagged unrecorded sends. The held,
+(each with `eligible`: whether it is a reply the owner may file onto a person, and `candidates`: the
+persons whose `email` contact point address equals the sender's exactly, a hint only) and the
+flagged unrecorded sends. The held,
 outbox and unrecorded lists are capped at `LIST_LIMIT` rows each, and `count(*) over ()` rides the
 same statement so the page can say how many more there are without a second query.
 
@@ -19,7 +21,12 @@ Everything is returned raw: truncation and escaping belong to the view and the t
 
 from django.db import connection
 
-from .mail_queue import OUTBOX_SENDING_MIN_AGE_MINUTES, OUTBOX_SETTLEABLE_SQL
+from .mail_queue import (
+    HELD_CANDIDATES_SQL,
+    HELD_REPLY_ELIGIBLE_SQL,
+    OUTBOX_SENDING_MIN_AGE_MINUTES,
+    OUTBOX_SETTLEABLE_SQL,
+)
 
 LIST_LIMIT = 50
 
@@ -65,10 +72,12 @@ def mail_figures():
         )
         held = _rows(
             cursor,
-            f"""select id, kind, from_addr, subject, reason, bounced, permanent, ts,
+            f"""select h.id, h.kind, h.from_addr, h.subject, h.reason, h.bounced, h.permanent, h.ts,
+                        {HELD_REPLY_ELIGIBLE_SQL} as eligible,
+                        array({HELD_CANDIDATES_SQL}) as candidates,
                         count(*) over () as total
-                  from mail_held where status = 'held'
-                 order by created_at desc, id limit {LIST_LIMIT}""",
+                  from mail_held h where h.status = 'held'
+                 order by h.created_at desc, h.id limit {LIST_LIMIT}""",
         )
         unrecorded = _rows(
             cursor,
