@@ -3,7 +3,7 @@
 Pinned here:
 
   1. access — anonymous is sent to the admin login and a POST to the page itself is a 405; the three
-     decision doors (confirm / dismiss an unrecorded send, dismiss held mail) answer GET with a 405
+     decision doors (confirm / dismiss an unrecorded send, dismiss held mail, file a held reply) answer GET with a 405
      for everyone, send an anonymous POST to the login without writing, and act for staff;
   2. empty tables render the "no pass has run" copy naming `manage.py jobs_worker`, no error;
   3. passes — one row per `mail_cursors` row with its status and error, `after_uid` NULL reading
@@ -124,6 +124,7 @@ print(json.dumps(out))
 """
 
 CONFIRM = '/queue/mail/unrecorded/confirm/'
+CONFIRM_HELD = '/queue/mail/held/confirm/'
 DISMISS_UNRECORDED = '/queue/mail/unrecorded/dismiss/'
 DISMISS_HELD = '/queue/mail/held/dismiss/'
 OUTBOX_SENT = '/queue/mail/outbox/sent/'
@@ -168,6 +169,7 @@ class MailPageTestCase(unittest.TestCase):
         database.sql('delete from ledger')
         database.sql('delete from drafts')
         database.sql('delete from campaigns')
+        database.sql('delete from contact_points')
         database.sql('delete from people')
 
     def probe(self, script):
@@ -248,14 +250,22 @@ class MailPageTestCase(unittest.TestCase):
         values = {
             'kind': 'unmatched', 'from_addr': f'a{n}@example.test', 'subject': f'subject {n}',
             'reason': f'reason {n}', 'bounced': None, 'permanent': None,
+            'message_id': None, 'text': None, 'ts': '2026-12-01 10:00',
         }
         values.update(overrides)
         database.sql(
-            """insert into mail_held (id, kind, from_addr, subject, reason, bounced, permanent, ts, status)
-               values (%s, %s, %s, %s, %s, %s, %s, '2026-12-01 10:00', %s)""",
-            (f'held-{n}', values['kind'], values['from_addr'], values['subject'], values['reason'],
-             values['bounced'], values['permanent'], status),
+            """insert into mail_held (id, kind, message_id, from_addr, subject, text, reason, bounced, permanent, ts, status)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (f'held-{n}', values['kind'], values['message_id'], values['from_addr'], values['subject'],
+             values['text'], values['reason'], values['bounced'], values['permanent'], values['ts'], status),
         )
+
+    def held_reply(self, n, status='held', **overrides):
+        """A held reply the owner may file: kind `reply`, a Message-ID and a text."""
+        values = {'kind': 'reply', 'message_id': f'<r{n}@example.test>', 'text': f'reply text {n}',
+                  'reason': 'no thread'}
+        values.update(overrides)
+        self.held_row(n, status=status, **values)
 
     def unrecorded_row(self, n, status='flagged', person=None, subject=None, text='hand-written text'):
         database.sql(
@@ -277,20 +287,22 @@ class AccessTest(MailPageTestCase):
 
     def test_a_get_on_each_decision_door_is_a_405_for_everyone(self):
         out = self.decide(
-            [(who, 'get', path, {}) for path in (CONFIRM, DISMISS_UNRECORDED, DISMISS_HELD, OUTBOX_SENT, OUTBOX_RELEASE)
+            [(who, 'get', path, {}) for path in (CONFIRM, DISMISS_UNRECORDED, DISMISS_HELD, CONFIRM_HELD, OUTBOX_SENT, OUTBOX_RELEASE)
              for who in ('staff', 'anonymous')]
         )
-        self.assertEqual([r['status'] for r in out], [405] * 10)
+        self.assertEqual([r['status'] for r in out], [405] * 12)
 
     def test_an_anonymous_post_goes_to_the_login_and_writes_nothing(self):
         database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
         self.unrecorded_row(1, person='p1')
         self.held_row(1)
+        self.held_reply(2)
         stuck = self.outbox_row('failed', age_minutes=120)
         out = self.decide([
             ('anonymous', 'post', CONFIRM, {'id': 'unrec-1'}),
             ('anonymous', 'post', DISMISS_UNRECORDED, {'id': 'unrec-1'}),
             ('anonymous', 'post', DISMISS_HELD, {'id': 'held-1'}),
+            ('anonymous', 'post', CONFIRM_HELD, {'id': 'held-2', 'person': 'p1'}),
             ('anonymous', 'post', OUTBOX_SENT, {'draft_id': stuck}),
             ('anonymous', 'post', OUTBOX_RELEASE, {'draft_id': stuck}),
         ])
@@ -299,6 +311,7 @@ class AccessTest(MailPageTestCase):
             self.assertTrue(response['location'].startswith('/admin/login/'), response)
         self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'flagged')
         self.assertEqual(self.status('mail_held', 'held-1'), 'held')
+        self.assertEqual(self.status('mail_held', 'held-2'), 'held')
         self.assertEqual(database.sql('select count(*) as n from interactions')[0]['n'], 0)
         self.assertEqual(self.outbox_state(stuck), 'failed')
         self.assertEqual(self.draft_status(stuck), 'approved')
@@ -312,6 +325,7 @@ class AccessTest(MailPageTestCase):
         self.assertEqual(html.count(f'action="{CONFIRM}"'), 2)
         self.assertEqual(html.count(f'action="{DISMISS_UNRECORDED}"'), 2)
         self.assertEqual(html.count(f'action="{DISMISS_HELD}"'), 1)
+        self.assertEqual(html.count(f'action="{CONFIRM_HELD}"'), 0)
         self.assertEqual(html.count('name="csrfmiddlewaretoken"'), 5)
         self.assertIn('name="id" value="unrec-1"', html)
         self.assertIn('Person (default p1)', html)
@@ -437,9 +451,13 @@ class EscapingTest(MailPageTestCase):
 class AnchorsAndCostTest(MailPageTestCase):
     def seed(self, rows):
         database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
+        database.sql(
+            "insert into contact_points (person, channel, address) values ('p1', 'email', 'Pat@example.test')"
+        )
         for n in range(rows):
             self.cursor_row(n)
             self.held_row(n)
+            self.held_reply(1000 + n, from_addr='pat@example.test')
             self.unrecorded_row(n, person='p1')
             draft_id = self.draft(n)
             database.sql(
@@ -553,6 +571,217 @@ class ConfirmUnrecordedTest(MailPageTestCase):
             self.skipTest('scout_mail is not importable here')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), True)
+
+
+class HeldReplyFormTest(MailPageTestCase):
+    def test_only_an_eligible_held_reply_has_a_file_form_and_every_held_row_keeps_dismiss(self):
+        self.held_reply(1)
+        self.held_row(2, kind='auto_reply')
+        self.held_row(3, kind='bounce', bounced=['gone@example.test'], permanent=True)
+        self.held_reply(4, text='')
+        self.held_reply(5, message_id=None)
+        self.held_row(6, kind='reply', reason='no thread')
+        html = self.page()['html']
+        self.assertEqual(html.count(f'action="{CONFIRM_HELD}"'), 1)
+        self.assertEqual(html.count(f'action="{DISMISS_HELD}"'), 6)
+        self.assertEqual(html.count('name="id" value="held-1"'), 2)
+        self.assertEqual(html.count('name="csrfmiddlewaretoken"'), 7)
+        self.assertEqual(html.count('name="draft"'), 1)
+
+    def test_one_exact_address_candidate_is_named_as_the_default_and_none_or_several_make_the_person_required(self):
+        database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
+        database.sql("insert into people (id, name, network) values ('p2', 'Sam', 'linkedin')")
+        database.sql(
+            "insert into contact_points (person, channel, address, status) values "
+            "('p1', 'email', 'Pat@Example.test', 'bounced'), ('p2', 'linkedin', 'sam@example.test', 'active')"
+        )
+        self.held_reply(1, from_addr='pat@example.test')
+        self.held_reply(2, from_addr='sam@example.test')
+        self.held_reply(3, from_addr='patty@example.test')
+        html = self.page()['html']
+        self.assertEqual(html.count('Person (default p1)'), 1)
+        self.assertEqual(html.count('Person id (required: no single candidate)'), 2)
+
+    def test_the_candidate_matches_the_address_exactly_not_by_domain_or_substring(self):
+        database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
+        database.sql("insert into contact_points (person, channel, address) values ('p1', 'email', 'pat@example.test')")
+        self.held_reply(1, from_addr='xpat@example.test')
+        self.held_reply(2, from_addr='pat@other.test')
+        html = self.page()['html']
+        self.assertNotIn('Person (default', html)
+        self.assertEqual(html.count('Person id (required: no single candidate)'), 2)
+
+
+class ConfirmHeldReplyTest(MailPageTestCase):
+    def setUp(self):
+        super().setUp()
+        database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
+        database.sql("insert into people (id, name, network) values ('p2', 'Sam', 'linkedin')")
+        self.campaign = database.sql("insert into campaigns (name) values ('Campaign one') returning id")[0]['id']
+
+    def outgoing(self, draft_id, interaction_id='em-20261201-d1', ts='2026-12-01 09:00', campaign=None):
+        database.sql(
+            """insert into interactions (id, ts, network, direction, kind, person, draft_id, campaign_id)
+               values (%s, %s, 'email', 'out', 'dm', 'p1', %s, %s)""",
+            (interaction_id, ts, draft_id, campaign or self.campaign),
+        )
+        return interaction_id
+
+    def test_confirm_files_one_in_interaction_under_the_rows_own_id_with_the_thread_and_campaign_of_the_draft(self):
+        self.held_reply(1)
+        draft = self.draft()
+        self.outgoing(draft, 'out-late', ts='2026-12-02 09:00')
+        first = self.outgoing(draft, 'out-early', ts='2026-12-01 09:00')
+        html = self.post(CONFIRM_HELD, {'id': 'held-1', 'person': 'p1', 'draft': str(draft)})
+        self.assertNotIn('class="error"', html)
+        rows = [r for r in self.interactions() if r['direction'] == 'in']
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row['id'], row['direction'], row['network'], row['kind'], row['person']),
+                         ('held-1', 'in', 'email', 'reply', 'p1'))
+        self.assertEqual((row['ts'], row['text'], row['in_reply_to'], row['campaign_id']),
+                         ('2026-12-01 10:00', 'reply text 1', first, self.campaign))
+        self.assertIsNone(row['post_url'])
+        self.assertIsNone(row['note'])
+        self.assertIsNone(row['draft_id'])
+        self.assertIsNone(row['addon'])
+        self.assertEqual(self.status('mail_held', 'held-1'), 'filed')
+        self.assertNotIn('subject 1', html)
+
+    def test_without_a_draft_the_reply_has_no_thread_and_no_campaign(self):
+        self.held_reply(1)
+        self.post(CONFIRM_HELD, {'id': 'held-1', 'person': 'p2'})
+        row = self.interactions()[0]
+        self.assertEqual((row['person'], row['in_reply_to'], row['campaign_id']), ('p2', None, None))
+        self.assertEqual(self.status('mail_held', 'held-1'), 'filed')
+
+    def test_a_blank_person_uses_the_single_exact_address_candidate(self):
+        database.sql("insert into contact_points (person, channel, address) values ('p2', 'email', 'SAM@example.test')")
+        self.held_reply(1, from_addr='sam@example.test')
+        self.post(CONFIRM_HELD, {'id': 'held-1', 'person': '  '})
+        self.assertEqual([r['person'] for r in self.interactions()], ['p2'])
+
+    def test_a_blank_person_with_no_candidate_is_refused_with_nothing_written(self):
+        self.held_reply(1)
+        html = self.post(CONFIRM_HELD, {'id': 'held-1'})
+        self.assertIn('name the person', html)
+        self.assertEqual(self.interactions(), [])
+        self.assertEqual(self.status('mail_held', 'held-1'), 'held')
+
+    def test_a_named_person_overrides_the_candidate(self):
+        database.sql("insert into contact_points (person, channel, address) values ('p2', 'email', 'sam@example.test')")
+        self.held_reply(1, from_addr='sam@example.test')
+        self.post(CONFIRM_HELD, {'id': 'held-1', 'person': 'p1'})
+        self.assertEqual([r['person'] for r in self.interactions()], ['p1'])
+
+    def test_a_missing_ts_is_the_current_utc_minute(self):
+        self.held_reply(1, ts=None)
+        script = (
+            "import json\nfrom datetime import datetime, timezone\nimport django\ndjango.setup()\n"
+            "from social.mail_queue import confirm_held_reply\n"
+            "print(json.dumps(confirm_held_reply('held-1', 'p1', now=datetime(2026, 12, 23, 22, 45, 59, tzinfo=timezone.utc))))\n"
+        )
+        self.assertIsNone(self.probe(script))
+        self.assertEqual(self.interactions()[0]['ts'], '2026-12-23 22:45')
+
+    def test_a_second_confirm_is_refused_and_inserts_nothing_more(self):
+        self.held_reply(1)
+        self.post(CONFIRM_HELD, {'id': 'held-1', 'person': 'p1'})
+        html = self.post(CONFIRM_HELD, {'id': 'held-1', 'person': 'p2'})
+        self.assertIn('is filed, not held', html)
+        rows = self.interactions()
+        self.assertEqual([(r['id'], r['person']) for r in rows], [('held-1', 'p1')])
+
+    def test_a_dismissed_or_unknown_row_is_refused_and_inserts_nothing(self):
+        self.held_reply(1, status='dismissed')
+        self.assertIn('is dismissed, not held', self.post(CONFIRM_HELD, {'id': 'held-1', 'person': 'p1'}))
+        self.assertIn('no held message nope', self.post(CONFIRM_HELD, {'id': 'nope', 'person': 'p1'}))
+        self.assertIn('no held message', self.post(CONFIRM_HELD, {'person': 'p1'}))
+        self.assertEqual(self.interactions(), [])
+        self.assertEqual(self.status('mail_held', 'held-1'), 'dismissed')
+
+    def test_an_unknown_person_is_refused_with_nothing_written(self):
+        self.held_reply(1)
+        html = self.post(CONFIRM_HELD, {'id': 'held-1', 'person': 'nobody'})
+        self.assertIn('no such person nobody', html)
+        self.assertEqual(self.interactions(), [])
+        self.assertEqual(self.status('mail_held', 'held-1'), 'held')
+
+    def test_a_row_that_is_not_a_reply_with_a_message_id_and_a_text_is_refused_with_nothing_written(self):
+        self.held_row(1, kind='auto_reply', message_id='<a@example.test>', text='ooo')
+        self.held_row(2, kind='bounce', message_id='<b@example.test>', text='gone')
+        self.held_row(3, kind='sent', message_id='<s@example.test>', text='sent text')
+        self.held_reply(4, text='')
+        self.held_reply(5, text=None)
+        self.held_reply(6, message_id=None)
+        self.held_reply(7, message_id='  ')
+        for n in range(1, 8):
+            with self.subTest(row=n):
+                html = self.post(CONFIRM_HELD, {'id': f'held-{n}', 'person': 'p1'})
+                self.assertIn('is not a reply with a Message-ID and a text', html)
+                self.assertEqual(self.status('mail_held', f'held-{n}'), 'held')
+        self.assertEqual(self.interactions(), [])
+
+    def test_an_unknown_draft_or_one_without_an_out_interaction_is_refused_with_nothing_written(self):
+        self.held_reply(1)
+        bare = self.draft()
+        for value, expected in (
+            ('999999', 'no such draft 999999'),
+            ('abc', 'no such draft abc'),
+            ('1' * 19, 'no such draft'),
+            (str(bare), f'draft {bare} has no outgoing email filed yet'),
+        ):
+            with self.subTest(draft=value):
+                html = self.post(CONFIRM_HELD, {'id': 'held-1', 'person': 'p1', 'draft': value})
+                self.assertIn(expected, html)
+        self.assertEqual(self.interactions(), [])
+        self.assertEqual(self.status('mail_held', 'held-1'), 'held')
+
+    def test_an_incoming_interaction_of_the_draft_is_not_a_thread_target(self):
+        self.held_reply(1)
+        draft = self.draft()
+        database.sql(
+            """insert into interactions (id, ts, network, direction, kind, person, draft_id)
+               values ('in-only', '2026-12-01 09:00', 'email', 'in', 'reply', 'p1', %s)""",
+            (draft,),
+        )
+        html = self.post(CONFIRM_HELD, {'id': 'held-1', 'person': 'p1', 'draft': str(draft)})
+        self.assertIn('has no outgoing email filed yet', html)
+        self.assertEqual([r['id'] for r in self.interactions()], ['in-only'])
+
+    def test_a_pre_existing_interaction_with_the_same_id_stays_one_row_and_the_row_is_still_filed(self):
+        self.held_reply(1)
+        database.sql(
+            "insert into interactions (id, ts, network, direction, kind, person) "
+            "values ('held-1', '2026-11-01 09:00', 'email', 'in', 'reply', 'p2')"
+        )
+        self.post(CONFIRM_HELD, {'id': 'held-1', 'person': 'p1'})
+        rows = self.interactions()
+        self.assertEqual([(r['id'], r['person']) for r in rows], [('held-1', 'p2')])
+        self.assertEqual(self.status('mail_held', 'held-1'), 'filed')
+
+    def test_a_filed_row_is_not_held_again_by_the_pass_insert(self):
+        self.held_reply(1)
+        self.post(CONFIRM_HELD, {'id': 'held-1', 'person': 'p1'})
+        database.sql(
+            "insert into mail_held (id, kind, ts) values ('held-1', 'reply', 'x') on conflict (id) do nothing"
+        )
+        self.assertEqual(self.status('mail_held', 'held-1'), 'filed')
+
+    def test_the_insert_and_the_lookup_are_the_ones_mailflow_inbox_uses(self):
+        script = (
+            "import json\n"
+            "import django\n"
+            "django.setup()\n"
+            "from mailflow.inbox import INBOUND_INSERT as a, OUT_INTERACTION as c\n"
+            "from social.mail_queue import INBOUND_INSERT as b, OUT_INTERACTION as d\n"
+            "print(json.dumps([a == b, c == d]))\n"
+        )
+        result = run_probe(script, DATABASE_URL=database.url, SECRET_KEY=DUMMY_SECRET)
+        if result.returncode != 0 and 'scout_mail' in result.stderr:
+            self.skipTest('scout_mail is not importable here')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [True, True])
 
 
 class DismissTest(MailPageTestCase):

@@ -1,9 +1,10 @@
-"""The owner's decisions on mail the native passes left waiting: five guarded transitions.
+"""The owner's decisions on mail the native passes left waiting: six guarded transitions.
 
 `mailflow.sent` flags a hand-sent message no draft accounts for in `unrecorded_sends`, and
 `mailflow.inbox` / `mailflow.sent` keep what they could not file in `mail_held`. These functions
 are the web twins of `soc unrecorded confirm|dismiss` in `bin/soc.mjs`, which remain the
-behavioural reference, plus the held-mail dismissal that has no CLI verb. The tables are the passes'
+behavioural reference, plus the two held-mail decisions (dismiss, and filing a held reply onto a
+person, the web twin of what `soc inbound` does with a reply line). The tables are the passes'
 own bookkeeping and deliberately not Django models (`tests/test_models_unmanaged.py` pins the model
 set), so everything here is raw SQL.
 
@@ -19,6 +20,17 @@ refused (and then nothing was written):
 * `dismiss_unrecorded` is one UPDATE guarded by `status = 'flagged'`; it stamps `decided_at`.
 * `dismiss_held` is one UPDATE guarded by `status = 'held'`. `mail_held` has no `decided_at`. The row
   stays, so the passes' `on conflict (id) do nothing` never holds the same message again.
+* `confirm_held_reply` files a held REPLY onto a person the owner names. ONE transaction: it locks the
+  row (`for update`), refuses unless it is `held`, and unless it is a `reply` with a Message-ID and
+  a non-empty text (an auto-reply, a bounce, an empty reply and a message without a Message-ID stay
+  dismiss-only). The person is the posted one, else the single person whose `email` contact point
+  address equals the sender's address exactly (a hint only: the inbox pass itself never matches by
+  address), else the owner must name one; an unknown person is refused. An optional draft id
+  resolves to that draft's earliest out-interaction (`mailflow.inbox.OUT_INTERACTION`), which
+  becomes `in_reply_to` and whose campaign the reply inherits, exactly as the pass files a matched
+  reply; without a draft both stay NULL. It then inserts ONE in-interaction with the
+  `mailflow.inbox.INBOUND_INSERT` statement under the held row's own id (so the pass's own
+  `on conflict (id) do nothing` and this insert never produce two rows) and marks the row `filed`.
 * `outbox_confirm_sent` ("it went out") settles a `sending` / `failed` `mail_outbox` row of the
   send pass (`mailflow.send`) the owner has seen in the Sent folder. ONE transaction: it locks the
   outbox row (`for update`), refuses unless it is `sending` or `failed` (and, for `sending`, older
@@ -66,6 +78,34 @@ insert into interactions (id, ts, network, direction, kind, person, post_url, te
 values (%s, %s, %s, 'out', 'dm', %s, NULL, %s, NULL, NULL, NULL)
 on conflict (id) do nothing
 """
+
+# The row `mailflow.inbox.INBOUND_INSERT` writes and the lookup `mailflow.inbox.OUT_INTERACTION`
+# makes, repeated here for the same reason (the pass lives in `mailflow.inbox`, which pulls the IMAP
+# reader into the web process). `tests/test_queue_mail.py` pins both strings equal.
+INBOUND_INSERT = """
+insert into interactions (id, ts, network, direction, kind, person, post_url, in_reply_to, text, note, addon, campaign_id)
+values (%s, %s, %s, 'in', %s, %s, %s, %s, %s, %s, NULL, (select p.campaign_id from interactions p where p.id = %s::text))
+on conflict (id) do nothing
+"""
+
+OUT_INTERACTION = """
+select i.id from interactions i
+ where i.draft_id = %s and i.direction = 'out'
+ order by i.ts, i.id limit 1
+"""
+
+# Which held rows the owner may file onto a person, with the row's alias spelled `h`: only a reply
+# that carries a Message-ID and a text (the pass's own `no thread` / `ambiguous thread` /
+# `no out-interaction` holds). `social.mail_figures` and `confirm_held_reply` share it.
+HELD_REPLY_ELIGIBLE_SQL = (
+    "(h.kind = 'reply' and coalesce(btrim(h.message_id), '') <> '' and coalesce(h.text, '') <> '')"
+)
+# The persons whose `email` contact point address equals the sender's exactly (any contact point
+# status). `(channel, lower(address))` is unique, so there is at most one.
+HELD_CANDIDATES_SQL = (
+    "select distinct cp.person from contact_points cp "
+    "where cp.channel = 'email' and lower(cp.address) = lower(h.from_addr) order by cp.person"
+)
 
 
 def confirm_unrecorded(row_id, person=None):
@@ -117,6 +157,57 @@ def dismiss_held(row_id):
         "update mail_held set status = 'dismissed' where id = %s and status = 'held'",
         row_id,
     )
+
+
+def confirm_held_reply(row_id, person=None, draft=None, now=None):
+    """File the held reply `row_id` as an in-interaction with `person`, optionally threaded on `draft`.
+
+    `now` is the process clock that stamps `ts` when the held row has none (as the pass does); tests
+    pass a fixed one.
+    """
+    person = (person or '').strip() or None
+    draft_text = str(draft or '').strip()
+    with transaction.atomic(), connection.cursor() as cursor:
+        cursor.execute(
+            f"""select h.status, {HELD_REPLY_ELIGIBLE_SQL}, h.message_id, h.text, h.ts,
+                       array({HELD_CANDIDATES_SQL})
+                  from mail_held h where h.id = %s for update""",
+            (row_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return f'no held message {row_id}'
+        status, eligible, _message_id, text, ts, candidates = row
+        if status != 'held':
+            return f'held message {row_id} is {status}, not held: nothing was written'
+        if not eligible:
+            return f'held message {row_id} is not a reply with a Message-ID and a text: dismiss it (nothing was written)'
+        if person is None and len(candidates) == 1:
+            person = candidates[0]
+        if person is None:
+            return 'no single person has the sender address: name the person (nothing was written)'
+        cursor.execute('select 1 from people where id = %s', (person,))
+        if cursor.fetchone() is None:
+            return f'no such person {person} (nothing was written)'
+        out_id = None
+        if draft_text:
+            key = _draft_key(draft_text)
+            if key is None:
+                return f'no such draft {draft_text} (nothing was written)'
+            cursor.execute('select 1 from drafts where id = %s', (key,))
+            if cursor.fetchone() is None:
+                return f'no such draft {draft_text} (nothing was written)'
+            cursor.execute(OUT_INTERACTION, (key,))
+            found = cursor.fetchone()
+            if found is None:
+                return f'draft {key} has no outgoing email filed yet: nothing was written'
+            out_id = found[0]
+        stamp = ts or (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M')
+        cursor.execute(
+            INBOUND_INSERT, (row_id, stamp, 'email', 'reply', person, None, out_id, text, None, out_id)
+        )
+        cursor.execute("update mail_held set status = 'filed' where id = %s", (row_id,))
+    return None
 
 
 _DRAFT_KEY = re.compile(r'^[0-9]{1,18}$')

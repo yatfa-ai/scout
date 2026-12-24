@@ -3,10 +3,12 @@ The native mail passes: what `mailflow` (the inbox, send and Sent-folder passes 
 `manage.py jobs_worker`) left in `mail_cursors`, `mail_outbox`, `mail_held` and
 `unrecorded_sends`. Figures come from `social.mail_figures`; the page itself only reads. The only
 writes are the owner's decisions, each a POST form (with `{% csrf_token %}`) to a guarded door
-(`social.mail_queue`): Confirm / Dismiss on an unrecorded send, Dismiss on held mail, and "It went
+(`social.mail_queue`): Confirm / Dismiss on an unrecorded send, Dismiss on held mail plus "File reply"
+(a person and an optional draft id) on a held reply, and "It went
 out" / "It did not go out" on a `sending` or `failed` outbox row (a `sending` row younger than
 `outbox_min_age_minutes` may belong to a live send pass, so it shows no form yet). The cursors have
-no button. Filing a held reply onto a person is not part of this screen.
+no button. A held row that is not a reply (an auto-reply, a bounce, a reply with no text or no
+Message-ID) can only be dismissed.
 
 Text from the mailbox is escaped by the template's autoescape and was cut to one line in the view.
 Every href is an in-app path minted by `{% url %}`: the page-wide rule in
@@ -147,7 +149,7 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
 
 <section class="card" id="held">
   <h2>Held mail</h2>
-  <p class="help">Messages the inbox pass read and could not file as a reply. Newest first.</p>
+  <p class="help">Messages the inbox pass read and could not file as a reply. Newest first. <b>File reply</b> (replies only) files the message as one incoming email from the person you name, so it is not left unattached; add the draft id it answers to thread it on that draft's outgoing email and inherit its campaign. The person field may be left blank only when exactly one person has the sender's address as an email contact point. Dismiss files nothing.</p>
   {% if held %}
   <table>
     <thead><tr><th>Kind</th><th>From</th><th>Subject</th><th>Reason</th><th>Bounced</th><th>Permanent</th><th>Date</th><th></th></tr></thead>
@@ -162,6 +164,16 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
       <td>{% if h.permanent is None %}{% elif h.permanent %}yes{% else %}no{% endif %}</td>
       <td>{{ h.ts|default_if_none:"" }}</td>
       <td class="actions">
+        {% if h.eligible %}
+        <form method="post" action="{% url 'queue_mail_held_confirm' %}">{% csrf_token %}
+          <input type="hidden" name="id" value="{{ h.id }}">
+          <label class="meta" for="held-person-{{ h.id }}">{% if h.candidate %}Person (default {{ h.candidate }}){% else %}Person id (required: no single candidate){% endif %}</label>
+          <input type="text" id="held-person-{{ h.id }}" name="person" autocomplete="off">
+          <label class="meta" for="held-draft-{{ h.id }}">Draft id (optional)</label>
+          <input type="text" id="held-draft-{{ h.id }}" name="draft" autocomplete="off" inputmode="numeric" size="8">
+          <button class="btn go" type="submit">File reply</button>
+        </form>
+        {% endif %}
         <form method="post" action="{% url 'queue_mail_held_dismiss' %}">{% csrf_token %}
           <input type="hidden" name="id" value="{{ h.id }}">
           <button class="btn" type="submit">Dismiss</button>

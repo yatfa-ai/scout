@@ -668,8 +668,9 @@ CREATE INDEX IF NOT EXISTS unrecorded_sends_status_idx ON unrecorded_sends(statu
 -- a message only in the same transaction that filed it or inserted it here, so no message is
 -- dropped. `id` is the message's stable key (mail- plus sha256(Message-ID)[:16], the id a filed
 -- reply would get), so a rerun inserts nothing twice. `ts` is the Date header as UTC
--- YYYY-MM-DD HH:MM, kept as text like interactions.ts. `status` is for the review step to come
--- (nothing here reads or writes it yet). Unrelated mail (neither a reply, an auto-reply nor a
+-- YYYY-MM-DD HH:MM, kept as text like interactions.ts. `status` is the owner's decision on
+-- /queue/mail/: `held` until they dismiss it (`dismissed`) or file a held reply onto a person
+-- (`filed`, which writes the in-interaction under this row's own id). Unrelated mail (neither a reply, an auto-reply nor a
 -- bounce) is not kept at all.
 -- Neither table carries a foreign key: they are the pass's own bookkeeping.
 -- ---------------------------------------------------------------------------------------------
