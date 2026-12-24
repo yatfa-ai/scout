@@ -17,6 +17,15 @@ refused (and then nothing was written):
   unknown person, files ONE out-interaction carrying the row's own id with the
   `mailflow.sent.OUTBOUND_INSERT` statement (so the pass's own `on conflict (id) do nothing` and this
   insert never produce two rows), and marks the row `filed`.
+  With a `draft` (the message IS the send of an approved draft that nobody marked sent) it instead
+  locks that draft (`for update`) in the same transaction and refuses (nothing written) unless it is
+  `approved`, an `email` draft, targeted at the resolved person and without a `mail_outbox` row (that
+  is the "it went out" door below). It then does what `mailflow.send.record_sent` does, with the
+  message's own facts: the draft `sent` (`sent_url = mid:<Message-ID>`, `sent_at` the row's `ts`, which
+  the Sent pass stores as UTC `YYYY-MM-DD HH:MM`), the `ledger` row (`at` = `ts`) and the out-interaction
+  `em-<YYYYMMDD of ts>-d<draft>` carrying `draft_id`, and NOT the loose out-interaction above; then the
+  row is `filed`. Because `sent_url` is set, the Sent pass's `already_known` check holds on later passes
+  and the send pass's hand-out no longer offers the draft.
 * `dismiss_unrecorded` is one UPDATE guarded by `status = 'flagged'`; it stamps `decided_at`.
 * `dismiss_held` is one UPDATE guarded by `status = 'held'`. `mail_held` has no `decided_at`. The row
   stays, so the passes' `on conflict (id) do nothing` never holds the same message again.
@@ -117,18 +126,91 @@ HELD_CANDIDATES_SQL = (
 )
 
 
-def confirm_unrecorded(row_id, person=None):
-    """File the flagged unrecorded send `row_id` as an out-interaction with `person`."""
+# The approved email drafts that may be the send behind an unrecorded row of `candidate_person`
+# (with the row's alias spelled `u`): approved, an email draft, targeted at that person and without a
+# `mail_outbox` row. `social.mail_figures` uses it for the hint, capped at `CANDIDATE_DRAFT_LIMIT` per
+# row; `_confirm_as_draft` applies the same conditions to the draft the owner names.
+CANDIDATE_DRAFT_LIMIT = 5
+CANDIDATE_DRAFTS_SQL = (
+    "select d.id from drafts d "
+    "where d.status = 'approved' and d.network = 'email' and d.target_person = u.candidate_person "
+    "and not exists (select 1 from mail_outbox o where o.draft_id = d.id) "
+    f"order by d.approved_at, d.id limit {CANDIDATE_DRAFT_LIMIT}"
+)
+
+# `unrecorded_sends.ts` as `mailflow.sent` stores it: the Date header in UTC, minute resolution.
+_UNRECORDED_TS = '%Y-%m-%d %H:%M'
+
+
+def _confirm_as_draft(cursor, draft_text, person, row_id, ts, message_id):
+    """The `draft` arm of `confirm_unrecorded`: `record_sent` with the message's own facts.
+
+    Runs inside the caller's transaction; returns the refusal sentence, or None when it wrote.
+    """
+    key = _draft_key(draft_text)
+    if key is None:
+        return f'no such draft {draft_text} (nothing was written)'
+    try:
+        sent_at = datetime.strptime(ts, _UNRECORDED_TS).replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return f'unrecorded send {row_id} has no usable date: nothing was written'
+    cursor.execute(
+        """select status, network, kind, target_person, target_url, target_note, body, campaign_id
+             from drafts where id = %s for update""",
+        (key,),
+    )
+    draft = cursor.fetchone()
+    if draft is None:
+        return f'no such draft {draft_text} (nothing was written)'
+    status, network, kind, target_person, target_url, target_note, body, campaign_id = draft
+    if status != 'approved':
+        return f'draft {key} is {status}, not approved: nothing was written'
+    if network != 'email':
+        return f'draft {key} is a {network} draft, not an email: nothing was written'
+    if target_person != person:
+        return f'draft {key} is not addressed to {person}: nothing was written'
+    cursor.execute('select 1 from mail_outbox where draft_id = %s', (key,))
+    if cursor.fetchone() is not None:
+        return (
+            f'draft {key} has an outbox row: settle it in the outbox card with "It went out" '
+            f'(nothing was written)'
+        )
+    url = _sent_url(message_id)
+    interaction_id = '%s-%s-d%s' % (network[:2], ts[:10].replace('-', ''), key)
+    cursor.execute(
+        "update drafts set status = 'sent', sent_at = %s, sent_url = %s where id = %s",
+        (sent_at, url, key),
+    )
+    cursor.execute(
+        'insert into ledger (at, network, topic, url, outcome, addon) values (%s, %s, %s, %s, NULL, NULL)',
+        (ts, network, (target_note or body)[:140], url),
+    )
+    cursor.execute(
+        """
+        insert into interactions (id, ts, network, direction, kind, person, post_url, parent_url, text, draft_id, addon, campaign_id)
+        values (%s, %s, %s, 'out', %s, %s, %s, %s, %s, %s, NULL, %s) on conflict (id) do nothing
+        """,
+        (interaction_id, ts, network, kind, person, url, target_url, body, key, campaign_id),
+    )
+    return None
+
+
+def confirm_unrecorded(row_id, person=None, draft=None):
+    """File the flagged unrecorded send `row_id` as an out-interaction with `person`.
+
+    With `draft` (an id), record the send against that approved draft instead (see the module docstring).
+    """
     person = (person or '').strip() or None
+    draft_text = str(draft or '').strip()
     with transaction.atomic(), connection.cursor() as cursor:
         cursor.execute(
-            'select status, candidate_person, ts, text from unrecorded_sends where id = %s for update',
+            'select status, candidate_person, ts, text, message_id from unrecorded_sends where id = %s for update',
             (row_id,),
         )
         row = cursor.fetchone()
         if row is None:
             return f'no unrecorded send {row_id}'
-        status, candidate, ts, text = row
+        status, candidate, ts, text, message_id = row
         if status != 'flagged':
             return f'unrecorded send {row_id} is {status}, not flagged: nothing was written'
         person = person or candidate
@@ -137,7 +219,12 @@ def confirm_unrecorded(row_id, person=None):
         cursor.execute('select 1 from people where id = %s', (person,))
         if cursor.fetchone() is None:
             return f'no such person {person} (nothing was written)'
-        cursor.execute(OUTBOUND_INSERT, (row_id, ts, 'email', person, text or ''))
+        if draft_text:
+            refusal = _confirm_as_draft(cursor, draft_text, person, row_id, ts, message_id)
+            if refusal is not None:
+                return refusal
+        else:
+            cursor.execute(OUTBOUND_INSERT, (row_id, ts, 'email', person, text or ''))
         cursor.execute(
             "update unrecorded_sends set status = 'filed', decided_at = now() where id = %s",
             (row_id,),

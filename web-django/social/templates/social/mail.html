@@ -219,7 +219,7 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
 
 <section class="card" id="unrecorded">
   <h2>Unrecorded sends</h2>
-  <p class="help">Messages found in the Sent folder that no draft accounts for. Flagged ones only. Confirm files the message as one outgoing email to the person (the candidate, or the person id you type when there is none); Dismiss files nothing.</p>
+  <p class="help">Messages found in the Sent folder that no draft accounts for. Flagged ones only. Confirm files the message as one outgoing email to the person (the candidate, or the person id you type when there is none); Dismiss files nothing. If the message is the send of an approved draft that was never marked sent, type that draft id: Confirm then records the draft as sent, as the send pass would have (with this message's own date and Message-ID), so the send pass does not send it a second time. The draft must be an approved email draft addressed to that person, with no outbox row.</p>
   {% if unrecorded %}
   <table>
     <thead><tr><th>To</th><th>Subject</th><th>Date</th><th>Candidate person</th><th></th></tr></thead>
@@ -235,6 +235,8 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
           <input type="hidden" name="id" value="{{ u.id }}">
           <label class="meta" for="person-{{ u.id }}">{% if u.candidate_person %}Person (default {{ u.candidate_person }}){% else %}Person id (required: no single candidate){% endif %}</label>
           <input type="text" id="person-{{ u.id }}" name="person" autocomplete="off">
+          <label class="meta" for="unrec-draft-{{ u.id }}">Draft id (optional){% if u.candidate_drafts %}; approved drafts of {{ u.candidate_person }}: {{ u.candidate_drafts|join:", " }}{% endif %}</label>
+          <input type="text" id="unrec-draft-{{ u.id }}" name="draft" autocomplete="off" inputmode="numeric" size="8">
           <button class="btn go" type="submit">Confirm</button>
         </form>
         <form method="post" action="{% url 'queue_mail_unrecorded_dismiss' %}">{% csrf_token %}

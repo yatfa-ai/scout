@@ -705,9 +705,16 @@ def _posted_id(request):
 @require_POST
 @staff_member_required
 def confirm_unrecorded_send(request):
-    """`POST /queue/mail/unrecorded/confirm/` (`id`, optional `person`): file it as an out-interaction."""
+    """`POST /queue/mail/unrecorded/confirm/` (`id`, optional `person`, optional `draft`).
+
+    Without a draft: file it as an out-interaction. With one: record it as the send of that approved draft.
+    """
     return _mail_decision(
-        request, mail_queue.confirm_unrecorded, _posted_id(request), request.POST.get('person', '')
+        request,
+        mail_queue.confirm_unrecorded,
+        _posted_id(request),
+        request.POST.get('person', ''),
+        request.POST.get('draft', ''),
     )
 
 
