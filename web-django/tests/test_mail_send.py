@@ -17,7 +17,11 @@ Pinned here:
      refused outright releases the draft, any other failure holds it as `failed`;
   6. THE RECIPIENT is never guessed: no person, a post, no address and several addresses are
      skipped with their reason; a suppressed address is refused without an outbox row;
-  7. the task is periodic (`*/5 * * * *`, `SCOUT_MAIL_SEND_CRON`), locked, and `jobs_worker --once`
+  7. PAUSE: with the owner's `mail_send_pause` row paused the pass returns `paused` and sends
+     nothing (no outbox row, the draft stays `approved`) and, once resumed, sends that draft; a pause
+     pressed between two sends of one pass stops the second; `disabled` is still returned before any
+     database read; no row means not paused;
+  8. the task is periodic (`*/5 * * * *`, `SCOUT_MAIL_SEND_CRON`), locked, and `jobs_worker --once`
      runs it to `succeeded`.
 
 The database examples use a scratch database from `tests/_db.py` and skip honestly when no
@@ -140,6 +144,24 @@ class DatabaseTestCase(unittest.TestCase):
 
 
 class SchemaTest(DatabaseTestCase):
+    def test_applying_schema_sql_twice_leaves_one_mail_send_pause_and_no_row(self):
+        self.assertEqual(self.database.tables().count('mail_send_pause'), 1)
+        self.assertEqual(self.rows('select * from mail_send_pause'), [])
+        self.conn.execute(_db.SCHEMA_SQL.read_text(encoding='utf-8'))
+        self.assertEqual(self.database.tables().count('mail_send_pause'), 1)
+        self.assertEqual(self.rows('select * from mail_send_pause'), [])
+
+    def test_mail_send_pause_holds_one_row_at_most_and_starts_unpaused(self):
+        import psycopg
+
+        self.conn.execute('insert into mail_send_pause (id) values (true)')
+        row = self.rows('select * from mail_send_pause')[0]
+        self.assertEqual((row['id'], row['paused'], row['reason'], row['paused_at']), (True, False, None, None))
+        with self.assertRaises(psycopg.errors.UniqueViolation):
+            self.conn.execute('insert into mail_send_pause (id) values (true)')
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.conn.execute('insert into mail_send_pause (id) values (false)')
+
     def test_applying_schema_sql_twice_leaves_one_mail_outbox(self):
         self.conn.execute(_db.SCHEMA_SQL.read_text(encoding='utf-8'))
         self.assertEqual(self.database.tables().count('mail_outbox'), 1)
@@ -208,6 +230,90 @@ class SwitchTest(DatabaseTestCase):
         self.assertEqual(server.sessions, [])
         self.assertEqual(self.draft(draft)['status'], 'approved')
         self.assertEqual(self.outbox(), [])
+
+
+class PauseTest(DatabaseTestCase):
+    def pause(self, paused=True, reason='holiday'):
+        self.conn.execute(
+            'insert into mail_send_pause (id, paused, reason, paused_at) values (true, %s, %s, now()) '
+            'on conflict (id) do update set paused = excluded.paused, reason = excluded.reason',
+            (paused, reason),
+        )
+
+    def test_no_row_and_an_unpaused_row_are_not_paused(self):
+        self.assertFalse(send.is_paused(self.conn))
+        self.pause(paused=False, reason=None)
+        self.assertFalse(send.is_paused(self.conn))
+        self.pause()
+        self.assertTrue(send.is_paused(self.conn))
+
+    def test_a_paused_pass_returns_paused_and_sends_nothing_then_the_same_draft_goes_after_resume(self):
+        server = self.server()
+        self.person()
+        draft = self.approved_draft()
+        self.pause()
+        with mock.patch.object(send, 'load_config') as load_config:
+            result = self.run_pass(server)
+        self.assertEqual(result, {'status': 'paused'})
+        load_config.assert_not_called()
+        self.assertEqual(server.sessions, [])
+        self.assertEqual(self.outbox(), [])
+        self.assertEqual(self.draft(draft)['status'], 'approved')
+
+        self.conn.execute('update mail_send_pause set paused = false, reason = NULL, paused_at = NULL')
+        result = self.run_pass(server)
+        self.assertEqual(result, {'status': 'ok', 'sent': 1, 'skipped': {}, 'failed': 0, 'stuck': 0})
+        self.assertEqual(self.draft(draft)['status'], 'sent')
+        self.assertEqual(len(self.messages(server)), 1)
+
+    def test_a_paused_pass_never_calls_the_deliver_seam(self):
+        server = self.server()
+        self.person()
+        self.approved_draft()
+        self.pause()
+        calls = []
+        result = self.run_pass(server, deliver_fn=lambda *args, **kwargs: calls.append(args))
+        self.assertEqual(result['status'], 'paused')
+        self.assertEqual(calls, [])
+
+    def test_disabled_is_returned_before_the_pause_row_or_any_database_read(self):
+        # `None` for the connection: with the switch off the pass touches neither the pause row nor anything else.
+        self.assertEqual(send.run_mail_send_pass(None, {'SCOUT_ENV_FILE': self.env_file}), {'status': 'disabled'})
+        self.pause()
+        server = self.server()
+        result = self.run_pass(server, env={'SCOUT_MAIL_SEND_ENABLED': 'false'})
+        self.assertEqual(result, {'status': 'disabled'})
+
+    def test_a_pause_pressed_between_two_sends_of_one_pass_stops_the_second(self):
+        server = self.server()
+        for key, address in (('p-a', 'a@example.net'), ('p-b', 'b@example.net')):
+            self.person(key, address)
+        first = self.approved_draft(person='p-a', minutes_ago=30)
+        second = self.approved_draft(person='p-b', minutes_ago=20)
+
+        def deliver_then_pause(message, config, suppressed=()):
+            outcome = send.deliver(message, config, suppressed=suppressed)
+            self.pause()  # the owner presses Pause while the first message is being sent
+            return outcome
+
+        result = self.run_pass(server, deliver_fn=deliver_then_pause)
+        self.assertEqual(result, {'status': 'paused', 'sent': 1, 'skipped': {}, 'failed': 0, 'stuck': 0})
+        self.assertEqual([m['To'] for m in self.messages(server)], ['a@example.net'])
+        self.assertEqual(self.draft(first)['status'], 'sent')
+        self.assertEqual(self.draft(second)['status'], 'approved')
+        self.assertEqual([(r['draft_id'], r['state']) for r in self.outbox()], [(first, 'sent')])
+
+    def test_a_message_already_claimed_in_the_outbox_is_untouched_by_a_pause(self):
+        server = self.server()
+        self.person()
+        draft = self.approved_draft()
+        self.conn.execute(
+            "insert into mail_outbox (draft_id, message_id, state) values (%s, '<held@x.example>', 'sending')", (draft,)
+        )
+        self.pause()
+        self.assertEqual(self.run_pass(server), {'status': 'paused'})
+        self.assertEqual([(r['state'], r['message_id']) for r in self.outbox()], [('sending', '<held@x.example>')])
+        self.assertEqual(self.draft(draft)['status'], 'approved')
 
 
 class SendTest(DatabaseTestCase):

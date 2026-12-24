@@ -1,17 +1,19 @@
 """The figures of `/queue/mail/`: what the native mail passes left in their own tables.
 
-`mail_cursors`, `mail_outbox`, `mail_held` and `unrecorded_sends` are the passes' bookkeeping
+`mail_cursors`, `mail_outbox`, `mail_held`, `unrecorded_sends` and `mail_send_pause` are the passes' bookkeeping
 (`mailflow.inbox`, `mailflow.send`, `mailflow.sent`), not records, so none of them is a Django
 model (`tests/test_models_unmanaged.py` pins the exact set of `social` models, and
 `mail_cursors` has a composite key Django cannot model). This module reads them with plain SQL
 and writes nothing; the owner's decisions on those rows live in `social.mail_queue`.
 
-Five statements however many rows there are: the cursors, the outbox counts by state, the
+Six statements however many rows there are: the cursors, the outbox counts by state, the
 `sending` / `failed` outbox rows (each with `settleable`: whether the owner may confirm or release
 it now, decided on the database clock in the same statement, see `social.mail_queue`), the held mail
 (each with `eligible`: whether it is a reply the owner may file onto a person, and `candidates`: the
 persons whose `email` contact point address equals the sender's exactly, a hint only) and the
-flagged unrecorded sends. The held,
+flagged unrecorded sends and the send pass's pause (`mail_send_pause`, one row at most: `send_pause` is
+`{paused, reason, paused_at}` while sending is paused, else None, which covers both no row and a resumed
+one). The held,
 outbox and unrecorded lists are capped at `LIST_LIMIT` rows each, and `count(*) over ()` rides the
 same statement so the page can say how many more there are without a second query.
 
@@ -85,7 +87,9 @@ def mail_figures():
                   from unrecorded_sends where status = 'flagged'
                  order by created_at desc, id limit {LIST_LIMIT}""",
         )
+        pause = _rows(cursor, 'select paused, reason, paused_at from mail_send_pause where paused')
     return {
+        'send_pause': pause[0] if pause else None,
         'passes': passes,
         'outbox_counts': [(state, counts.get(state, 0)) for state in OUTBOX_STATES],
         'outbox_meaning': [(state, OUTBOX_STATE_MEANING[state]) for state in ('sending', 'failed')],

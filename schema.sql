@@ -727,6 +727,23 @@ CREATE TABLE IF NOT EXISTS mail_outbox (
 CREATE INDEX IF NOT EXISTS mail_outbox_state_idx ON mail_outbox(state, updated_at);
 
 -- ---------------------------------------------------------------------------------------------
+-- mail_send_pause: the owner's runtime stop for the send pass, ONE row at most (`id` is a boolean
+-- primary key that can only be true). No row means not paused, so nothing is seeded. While
+-- `paused` is true the `scout.mail.send` pass sends nothing (`mailflow.send` reads it before each
+-- hand-out; a message already claimed in `mail_outbox` is untouched). `reason` is the owner's own
+-- words (NULL when blank) and `paused_at` the database clock of the moment the pause was set; a
+-- resume clears both. The install-level master switch stays SCOUT_MAIL_SEND_ENABLED in the worker
+-- environment: this is a lever on top of it, and it stops neither the inbox nor the Sent pass.
+-- Operational state like mail_outbox: not part of the backup, not a Django model.
+-- ---------------------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS mail_send_pause (
+  id        boolean PRIMARY KEY DEFAULT true CHECK (id),
+  paused    boolean NOT NULL DEFAULT false,
+  reason    text,
+  paused_at timestamptz
+);
+
+-- ---------------------------------------------------------------------------------------------
 -- Background jobs (web-django/jobs): the Procrastinate 3.11.0 queue tables, Postgres-backed.
 --
 -- The block between the two `procrastinate` dollar-quote lines below is VENDORED VERBATIM from the

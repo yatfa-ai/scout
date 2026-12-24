@@ -2,10 +2,20 @@
 
 `run_mail_send_pass(conn)` is what the scheduled `scout.mail.send` task runs. It is OFF unless
 `SCOUT_MAIL_SEND_ENABLED=true`: with the switch off the pass reports `disabled` and reads no SMTP
-configuration (nor the database). With it on, `SCOUT_MAIL_FROM` and `SCOUT_MAIL_SUBJECT` (one sender
+configuration (nor the database). With it on, the owner's pause switch is read next (below), and
+`SCOUT_MAIL_FROM` and `SCOUT_MAIL_SUBJECT` (one sender
 and one subject for every send, the interim form of `soc mail-batch --from/--subject`) and the SMTP
 settings of `scout_mail.load_config` (`SCOUT_SMTP_*`, including `SCOUT_SMTP_TOKEN_COMMAND`) are
 required; a missing one is a `config_error` and nothing is sent.
+
+Pause. `SCOUT_MAIL_SEND_ENABLED` is the install-level master switch, off by default; on top of it
+the owner has a runtime lever on `/queue/mail/` (Pause / Resume, `social.mail_queue`), stored in the
+one-row table `mail_send_pause` (no row = not paused). The pass reads it right after the `enabled`
+check (so `disabled` still reads no database) and before any SMTP configuration is loaded; while
+paused it returns `{'status': 'paused'}` and sends nothing. It reads it again before every hand-out,
+so a pause pressed while a pass runs stops the sends that remain (that pass then reports `paused`
+with the counts it had reached). A message already claimed in `mail_outbox` is untouched: the pause
+stops the NEXT send, it does not recall one in flight. It does not stop the inbox pass or the Sent pass.
 
 Hand-out. `HANDOUT_SQL` is `handoutSql("r.network = 'email'")` of `bin/soc.mjs` ported to one
 statement: an `approved` draft of an active campaign (or of none), inside the campaign's send
@@ -41,8 +51,7 @@ reasons only: never a body, an address, a password or a token.
 Settling a `sending` or `failed` row is the owner's, on `/queue/mail/` (`social.mail_queue`:
 "it went out" repeats `record_sent`, "it did not go out" deletes the row so the draft is offered again).
 
-Not here (later slices): a pause switch, the subject and the sender taken from the draft, the
-campaign or a template.
+Not here (later slices): the subject and the sender taken from the draft, the campaign or a template.
 """
 
 import dataclasses
@@ -76,6 +85,7 @@ ERROR_LIMIT = 500
 
 OK = 'ok'
 DISABLED = 'disabled'
+PAUSED = 'paused'
 CONFIG_ERROR = 'config_error'
 TOKEN_ERROR = 'token_error'
 ERROR = 'error'
@@ -193,6 +203,14 @@ def _settings(environ):
     return (get(ENABLED_ENV) or '').lower() == 'true', get(FROM_ENV), get(SUBJECT_ENV)
 
 
+def is_paused(conn):
+    """Whether the owner has paused sending (`mail_send_pause.paused`); no row means not paused."""
+    with conn.cursor(row_factory=tuple_row) as cursor:
+        cursor.execute('select paused from mail_send_pause')
+        row = cursor.fetchone()
+    return bool(row and row[0])
+
+
 def _recipient(conn, draft):
     """`(address, None)` or `(None, skip reason)`: never a guess."""
     if draft['target_person'] is None:
@@ -297,7 +315,8 @@ def run_mail_send_pass(
     """Run one send pass on `conn` (an autocommit psycopg connection) and return a result dict.
 
     `{'status', 'sent', 'skipped': {reason: n}, 'failed', 'stuck'}`. `status` is `disabled` (the
-    switch is off: only `status` is returned, nothing was read), `config_error` (plus `error`, a
+    switch is off: only `status` is returned, nothing was read), `paused` (the owner's pause switch
+    is on: nothing was sent; when it was pressed mid-pass, the counts so far are kept), `config_error` (plus `error`, a
     text that names variables only), `token_error` (SCOUT_SMTP_TOKEN_COMMAND failed before a send;
     plus `error`), `error` (the database failed after a message may have left; plus `error`, the
     exception class only) or `ok`. `stuck` counts the `sending` rows left by earlier passes, plus
@@ -310,6 +329,9 @@ def run_mail_send_pass(
         return {'status': CONFIG_ERROR, 'error': str(error)}
     if not enabled:
         return {'status': DISABLED}
+    if is_paused(conn):
+        log.info('send pass paused: sending is paused by the owner')
+        return {'status': PAUSED}
     missing = [name for name, value in ((FROM_ENV, from_address), (SUBJECT_ENV, subject)) if not value]
     if missing:
         return {'status': CONFIG_ERROR, 'error': '%s must be set when %s is true' % (' and '.join(missing), ENABLED_ENV)}
@@ -331,6 +353,9 @@ def run_mail_send_pass(
 
     attempted = []
     while result['sent'] < max_sends:
+        if is_paused(conn):
+            result['status'] = PAUSED
+            break
         rows = handout(conn, attempted)
         if not rows:
             break

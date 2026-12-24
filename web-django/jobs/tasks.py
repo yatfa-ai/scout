@@ -1,6 +1,6 @@
 """Registered tasks: the smoke-test `scout.ping`, the scheduled inbox pass `scout.mail.inbox`, the
 Sent-folder pass `scout.mail.sent` and the send pass `scout.mail.send` (off unless
-`SCOUT_MAIL_SEND_ENABLED=true`)."""
+`SCOUT_MAIL_SEND_ENABLED=true`; the owner can pause it from `/queue/mail/`)."""
 
 import os
 
@@ -60,7 +60,11 @@ def inbox_pass(timestamp):
 @app.periodic(cron=SEND_CRON)
 @app.task(name='scout.mail.send', lock=SEND_LOCK, queueing_lock=SEND_LOCK)
 def send_pass(timestamp):
-    """Send the approved email drafts the hand-out serves, once each (see `mailflow.send`). Off by default."""
+    """Send the approved email drafts the hand-out serves, once each (see `mailflow.send`).
+
+    Off by default (`SCOUT_MAIL_SEND_ENABLED`); returns `{'status': 'paused'}` and sends nothing while
+    the owner's Pause switch on `/queue/mail/` is on.
+    """
     from django.db import connection
 
     from mailflow.send import run_mail_send_pass

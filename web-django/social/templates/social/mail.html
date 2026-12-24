@@ -11,6 +11,9 @@ no button. A held row that is not a reply (an auto-reply, a bounce, a reply with
 Message-ID) can only be dismissed.
 
 Text from the mailbox is escaped by the template's autoescape and was cut to one line in the view.
+The "Sending" card at the top shows only the stored pause (`send_pause`): Pause (with an optional
+reason) or Resume, each a POST form to `queue_mail_send_pause` / `queue_mail_send_resume`. It cannot
+know whether the worker's `SCOUT_MAIL_SEND_ENABLED` master switch is on, and says so.
 Every href is an in-app path minted by `{% url %}`: the page-wide rule in
 `tests/test_queue_target_url_link.py` is that an anchor starts with `/` or an http(s) scheme.
 {% endcomment %}{% load admin_urls %}<!doctype html>
@@ -82,6 +85,31 @@ Every href is an in-app path minted by `{% url %}`: the page-wide rule in
 {% endif %}
 
 <main>
+<section class="card{% if send_pause %} paused{% endif %}" id="send-pause">
+  <div class="head">
+    <h2>Sending</h2>
+    {% if send_pause %}<span class="state off" data-send-state="paused">Paused</span>{% else %}<span class="state on" data-send-state="active">Not paused</span>{% endif %}
+  </div>
+  {% if send_pause %}
+  <p class="reason">Sending is paused since {{ send_pause.paused_at|date:"Y-m-d H:i" }}{% if send_pause.reason %} — {{ send_pause.reason }}{% endif %}.</p>
+  <div class="actions">
+    <form method="post" action="{% url 'queue_mail_send_resume' %}">{% csrf_token %}
+      <button class="btn go" type="submit">Resume sending</button>
+    </form>
+  </div>
+  {% else %}
+  <p class="reason">The send pass sends approved email drafts as soon as it runs, if it is switched on in the worker.</p>
+  <div class="actions">
+    <form method="post" action="{% url 'queue_mail_send_pause' %}">{% csrf_token %}
+      <label class="meta" for="send-pause-reason">Reason (optional)</label>
+      <input type="text" id="send-pause-reason" name="reason" autocomplete="off">
+      <button class="btn stop" type="submit">Pause sending</button>
+    </form>
+  </div>
+  {% endif %}
+  <p class="help">This page shows only this pause. The send pass also needs <code>SCOUT_MAIL_SEND_ENABLED=true</code> in the worker's environment, which this page cannot read. Pausing stops the next send only: a message already taken up is not recalled, and the inbox and Sent passes keep running.</p>
+</section>
+
 <section class="card" id="passes">
   <h2>Mail passes</h2>
   {% if passes %}

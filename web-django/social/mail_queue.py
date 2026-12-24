@@ -1,4 +1,4 @@
-"""The owner's decisions on mail the native passes left waiting: six guarded transitions.
+"""The owner's decisions on mail the native passes left waiting: six guarded transitions, and the send switch.
 
 `mailflow.sent` flags a hand-sent message no draft accounts for in `unrecorded_sends`, and
 `mailflow.inbox` / `mailflow.sent` keep what they could not file in `mail_held`. These functions
@@ -44,6 +44,15 @@ refused (and then nothing was written):
   ('sending','failed')` and, for `sending`, by the age below. The draft stays `approved`, so the next
   send pass offers it again and sends it under a NEW Message-ID: if the first letter did leave, the
   recipient gets two. The owner checks the Sent folder first.
+
+* `pause_mail_send` / `resume_mail_send` are the owner's runtime stop for the send pass
+  (`mailflow.send`), stored in the one-row table `mail_send_pause` (no row = not paused;
+  `SCOUT_MAIL_SEND_ENABLED` stays the install-level master and is not read here). `pause_mail_send`
+  is ONE upsert that writes only when the row is absent or not paused: it stores the stripped
+  reason (blank is NULL) and the database's now(); pausing when already paused is a refusal that
+  keeps the first reason and stamp (the rule of `social.queue.pause_addon`). `resume_mail_send` is
+  ONE UPDATE guarded by `paused = true` that clears the reason and the stamp; resuming when not
+  paused is a refusal. A message the pass already claimed in `mail_outbox` is untouched by either.
 
 Young `sending` rows. A `sending` row is legitimately live while a pass has an SMTP call in flight
 (`scout_mail.transport.DEFAULT_TIMEOUT` of 30 s, plus the SMTP token command up to 30 s, for up to 25
@@ -208,6 +217,30 @@ def confirm_held_reply(row_id, person=None, draft=None, now=None):
         )
         cursor.execute("update mail_held set status = 'filed' where id = %s", (row_id,))
     return None
+
+
+def pause_mail_send(reason=None):
+    """Pause the send pass, storing `reason` (blank is NULL) and the stamp; refuse when already paused."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """insert into mail_send_pause (id, paused, reason, paused_at)
+               values (true, true, %s, now())
+               on conflict (id) do update
+                  set paused = true, reason = excluded.reason, paused_at = excluded.paused_at
+                where mail_send_pause.paused = false""",
+            ((reason or '').strip() or None,),
+        )
+        return None if cursor.rowcount == 1 else 'sending is already paused: nothing was written'
+
+
+def resume_mail_send():
+    """Resume the send pass, clearing the reason and the stamp; refuse when it is not paused."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """update mail_send_pause set paused = false, reason = NULL, paused_at = NULL
+                where id and paused""",
+        )
+        return None if cursor.rowcount == 1 else 'sending is not paused: nothing was written'
 
 
 _DRAFT_KEY = re.compile(r'^[0-9]{1,18}$')
