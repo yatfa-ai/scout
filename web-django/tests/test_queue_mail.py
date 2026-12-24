@@ -16,6 +16,11 @@ Pinned here:
   8. every anchor on the page starts with `/`;
   9. the decisions — confirm files exactly one out-interaction under the row's own id and marks it
      `filed`, never on a guess and never twice; dismiss moves only a `flagged` / `held` row;
+  9b. confirm with a draft id settles an approved email draft of that person as sent: the draft,
+     the ledger row and the draft-linked out-interaction are what `mailflow.send.record_sent` writes
+     (drift test) except the message's own date, no loose interaction is filed, every refusal writes
+     nothing, the hand-out stops offering the draft and a second Sent pass finds the message known;
+     the card hints at the candidate person's eligible drafts in the same statements as before;
  10. the outbox doors — "it went out" records a `sending` / `failed` row's send exactly as
      `mailflow.send.record_sent` does (a drift test runs both over identical drafts), never twice and
      never for a draft that is no longer `approved`; "it did not go out" deletes only a `failed` or
@@ -580,6 +585,245 @@ class ConfirmUnrecordedTest(MailPageTestCase):
             self.skipTest('scout_mail is not importable here')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), True)
+
+
+class ConfirmUnrecordedDraftTest(MailPageTestCase):
+    """Confirm with a draft id: the unrecorded row settles an approved draft as sent (`record_sent`)."""
+
+    def setUp(self):
+        super().setUp()
+        database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
+        database.sql("insert into people (id, name, network) values ('p2', 'Sam', 'linkedin')")
+
+    def untouched(self, draft_id, row='unrec-1'):
+        """Nothing was written: the draft is still approved and unsent, no interaction, no ledger row."""
+        self.assertEqual(self.draft_status(draft_id), 'approved')
+        self.assertIsNone(database.sql('select sent_url from drafts where id = %s', (draft_id,))[0]['sent_url'])
+        self.assertIsNone(database.sql('select sent_at from drafts where id = %s', (draft_id,))[0]['sent_at'])
+        self.assertEqual(self.interactions(), [])
+        self.assertEqual(database.sql('select * from ledger'), [])
+        self.assertEqual(self.status('unrecorded_sends', row), 'flagged')
+
+    def test_a_draft_settles_as_sent_with_the_messages_own_facts_and_no_loose_interaction(self):
+        draft_id = self.approved_draft(target_person='p1')
+        self.unrecorded_row(1, person='p1')
+        html = self.post(CONFIRM, {'id': 'unrec-1', 'draft': str(draft_id)})
+        self.assertNotIn('nothing was written', html)
+        draft = database.sql(
+            "select status, sent_url, sent_at at time zone 'UTC' as sent_at from drafts where id = %s", (draft_id,)
+        )[0]
+        self.assertEqual(draft['status'], 'sent')
+        self.assertEqual(draft['sent_url'], 'mid:m1@example.test')
+        self.assertEqual(draft['sent_at'], datetime(2026, 12, 1, 11, 0))
+        interactions = self.interactions()
+        self.assertEqual([r['id'] for r in interactions], [f'em-20261201-d{draft_id}'])
+        row = interactions[0]
+        self.assertEqual((row['direction'], row['network'], row['person'], row['draft_id'], row['ts'], row['post_url']),
+                         ('out', 'email', 'p1', draft_id, '2026-12-01 11:00', 'mid:m1@example.test'))
+        ledger = database.sql('select * from ledger')
+        self.assertEqual([(r['at'], r['network'], r['url']) for r in ledger],
+                         [('2026-12-01 11:00', 'email', 'mid:m1@example.test')])
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'filed')
+        self.assertIsNotNone(
+            database.sql("select decided_at from unrecorded_sends where id = 'unrec-1'")[0]['decided_at']
+        )
+
+    def test_the_owner_may_name_both_the_person_and_the_draft_when_there_is_no_candidate(self):
+        draft_id = self.approved_draft(target_person='p2')
+        self.unrecorded_row(1)
+        self.post(CONFIRM, {'id': 'unrec-1', 'person': 'p2', 'draft': f' {draft_id} '})
+        self.assertEqual(self.draft_status(draft_id), 'sent')
+        self.assertEqual(self.interactions()[0]['person'], 'p2')
+
+    def test_refusals_write_nothing(self):
+        approved = self.approved_draft(target_person='p1')
+        other_person = self.approved_draft(2, target_person='p2')
+        no_person = self.approved_draft(3)
+        other_network = self.approved_draft(4, network='linkedin', target_person='p1')
+        has_outbox = self.outbox_row('failed', age_minutes=90, n=5, target_person='p1')
+        not_approved = self.approved_draft(6, target_person='p1')
+        database.sql("update drafts set status = 'skipped' where id = %s", (not_approved,))
+        cases = [
+            (other_person, f'draft {other_person} is not addressed to p1'),
+            (no_person, f'draft {no_person} is not addressed to p1'),
+            (other_network, f'draft {other_network} is a linkedin draft, not an email'),
+            (has_outbox, f'draft {has_outbox} has an outbox row'),
+            (not_approved, f'draft {not_approved} is skipped, not approved'),
+            (99999999, 'no such draft 99999999'),
+            ('nope', 'no such draft nope'),
+            ('12 34', 'no such draft 12 34'),
+        ]
+        self.unrecorded_row(1, person='p1')
+        for draft_id, sentence in cases:
+            with self.subTest(draft=draft_id):
+                html = self.post(CONFIRM, {'id': 'unrec-1', 'draft': str(draft_id)})
+                self.assertIn(sentence, html)
+                self.assertIn('nothing was written', html)
+                self.assertEqual(self.interactions(), [])
+                self.assertEqual(database.sql('select * from ledger'), [])
+                self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'flagged')
+        self.assertEqual(self.draft_status(approved), 'approved')
+        self.assertEqual(self.outbox_state(has_outbox), 'failed')
+        self.assertEqual(self.draft_status(has_outbox), 'approved')
+
+    def test_a_row_that_is_not_flagged_is_refused_and_the_draft_stays_approved(self):
+        draft_id = self.approved_draft(target_person='p1')
+        self.unrecorded_row(1, status='dismissed', person='p1')
+        self.unrecorded_row(2, status='filed', person='p1')
+        for row in ('unrec-1', 'unrec-2'):
+            html = self.post(CONFIRM, {'id': row, 'draft': str(draft_id)})
+            self.assertIn('not flagged', html)
+        html = self.post(CONFIRM, {'id': 'nope', 'draft': str(draft_id)})
+        self.assertIn('no unrecorded send nope', html)
+        self.assertEqual(self.draft_status(draft_id), 'approved')
+        self.assertEqual(self.interactions(), [])
+        self.assertEqual(database.sql('select * from ledger'), [])
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'dismissed')
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-2'), 'filed')
+
+    def test_an_unknown_person_is_refused_before_the_draft_is_touched(self):
+        draft_id = self.approved_draft(target_person='p1')
+        self.unrecorded_row(1, person='p1')
+        html = self.post(CONFIRM, {'id': 'unrec-1', 'person': 'nobody', 'draft': str(draft_id)})
+        self.assertIn('no such person nobody', html)
+        self.untouched(draft_id)
+
+    def test_a_second_confirm_is_refused_and_doubles_nothing(self):
+        draft_id = self.approved_draft(target_person='p1')
+        self.unrecorded_row(1, person='p1')
+        self.post(CONFIRM, {'id': 'unrec-1', 'draft': str(draft_id)})
+        html = self.post(CONFIRM, {'id': 'unrec-1', 'draft': str(draft_id)})
+        self.assertIn('is filed, not flagged', html)
+        self.assertEqual(len(self.interactions()), 1)
+        self.assertEqual(len(database.sql('select * from ledger')), 1)
+
+    def test_a_sent_draft_cannot_be_settled_a_second_time_by_another_row(self):
+        draft_id = self.approved_draft(target_person='p1')
+        self.unrecorded_row(1, person='p1')
+        self.unrecorded_row(2, person='p1')
+        self.post(CONFIRM, {'id': 'unrec-1', 'draft': str(draft_id)})
+        html = self.post(CONFIRM, {'id': 'unrec-2', 'draft': str(draft_id)})
+        self.assertIn(f'draft {draft_id} is sent, not approved', html)
+        self.assertEqual(len(database.sql('select * from ledger')), 1)
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-2'), 'flagged')
+
+    def test_the_send_pass_hand_out_no_longer_offers_the_draft_and_the_sent_pass_flags_nothing_again(self):
+        try:
+            from mailflow import send, sent
+        except ImportError:
+            self.skipTest('scout_mail is not importable here')
+        draft_id = self.approved_draft(target_person='p1')
+        with _db.connect(database.url) as conn:
+            self.assertEqual([r['id'] for r in send.handout(conn)], [draft_id])
+        self.unrecorded_row(1, person='p1')
+        self.post(CONFIRM, {'id': 'unrec-1', 'draft': str(draft_id)})
+        line = {'id': 'unrec-1', 'message_id': '<m1@example.test>', 'to': ['to1@example.test'],
+                'subject': 's', 'text': 'hand-written text', 'ts': '2026-12-01 11:00'}
+        with _db.connect(database.url) as conn:
+            self.assertEqual(send.handout(conn), [])
+            # The row is `filed`, and not even the loose interaction under the row's id exists: the
+            # Sent pass recognises the message by the draft's `sent_url` alone.
+            self.assertEqual(
+                database.sql("select 1 from interactions where id = 'unrec-1'"), []
+            )
+            with conn.cursor() as cursor:
+                counts = sent.flag_unrecorded(cursor, [line])
+        self.assertEqual((counts['flagged'], counts['already_known']), (0, 1))
+        self.assertEqual(self.status('unrecorded_sends', 'unrec-1'), 'filed')
+
+    def test_the_door_writes_what_mailflow_send_record_sent_writes(self):
+        try:
+            from mailflow import send
+        except ImportError:
+            self.skipTest('scout_mail is not importable here')
+        message_time = datetime(2026, 12, 1, 11, 0, tzinfo=timezone.utc)
+        for columns in (
+            {'target_person': 'p1', 'campaign_id': True},
+            {'target_person': 'p1', 'campaign_id': None, 'target_note': None, 'target_url': None},
+            {'target_person': 'p1', 'kind': 'reply', 'body': 'b' * 300, 'target_note': None},
+        ):
+            with self.subTest(columns=columns):
+                self.clear()
+                database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'email')")
+                campaign = database.sql("insert into campaigns (name) values ('c') returning id")[0]['id']
+                columns = {'body': 'same body', 'target_note': 'same note', 'target_url': 'https://example.test/same',
+                           **columns, 'campaign_id': campaign if columns.get('campaign_id') else None}
+                by_hand = self.approved_draft(1, **columns)
+                by_pass = self.approved_draft(2, **columns)
+                self.unrecorded_row(1, person='p1')
+                with _db.connect(database.url) as conn:
+                    names = ('id', 'network', 'kind', 'target_person', 'target_url', 'target_note', 'body', 'campaign_id')
+                    row = conn.execute(f'select {", ".join(names)} from drafts where id = %s', (by_pass,)).fetchone()
+                    send.record_sent(conn, row, '<m1@example.test>', message_time)
+                self.post(CONFIRM, {'id': 'unrec-1', 'draft': str(by_hand)})
+                self.assertEqual(self.written(by_hand), self.written(by_pass))
+                self.assertEqual(self.written(by_hand)['draft']['status'], 'sent')
+                # The deliberate differences: `sent_at` is the message's, not the database's now().
+                self.assertEqual(
+                    database.sql("select sent_at at time zone 'UTC' as t from drafts where id = %s", (by_hand,))[0]['t'],
+                    datetime(2026, 12, 1, 11, 0),
+                )
+                ledger = [{k: v for k, v in r.items() if k != 'id'} for r in database.sql('select * from ledger')]
+                self.assertEqual(len(ledger), 2)
+                self.assertEqual(ledger[0], ledger[1])
+
+    def written(self, draft_id):
+        """Every column a send's record wrote for `draft_id`, minus the keys that name the draft."""
+        draft = database.sql('select status, sent_url, sent_at is not null as has_sent_at from drafts where id = %s',
+                             (draft_id,))[0]
+        interactions = database.sql('select * from interactions where draft_id = %s', (draft_id,))
+        for row in interactions:
+            self.assertEqual(row.pop('id'), f'em-20261201-d{draft_id}')
+            row.pop('draft_id')
+        return {'draft': draft, 'interactions': interactions}
+
+
+class UnrecordedDraftHintTest(MailPageTestCase):
+    def setUp(self):
+        super().setUp()
+        database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
+        database.sql("insert into people (id, name, network) values ('p2', 'Sam', 'linkedin')")
+
+    def test_every_flagged_row_has_a_draft_field_and_the_candidates_name_only_eligible_drafts(self):
+        eligible = self.approved_draft(1, target_person='p1')
+        self.approved_draft(2, target_person='p2')
+        self.approved_draft(3, network='linkedin', target_person='p1')
+        sent = self.approved_draft(4, target_person='p1')
+        database.sql("update drafts set status = 'sent' where id = %s", (sent,))
+        self.outbox_row('failed', n=5, target_person='p1')
+        self.unrecorded_row(1, person='p1')
+        self.unrecorded_row(2)
+        html = self.page()['html']
+        self.assertEqual(html.count('name="draft"'), 2)
+        self.assertEqual(html.count('approved drafts of p1: '), 1)
+        self.assertIn(f'approved drafts of p1: {eligible}<', html)
+
+    def test_no_candidate_person_means_no_hint_but_the_field_is_still_there(self):
+        self.approved_draft(1, target_person='p1')
+        self.unrecorded_row(1)
+        html = self.page()['html']
+        self.assertNotIn('approved drafts of', html)
+        self.assertEqual(html.count('name="draft"'), 1)
+
+    def test_the_hint_is_capped_per_row(self):
+        for n in range(1, 9):
+            self.approved_draft(n, target_person='p1')
+        self.unrecorded_row(1, person='p1')
+        html = self.page()['html']
+        match = re.search(r'approved drafts of p1: ([0-9, ]+)<', html)
+        self.assertIsNotNone(match)
+        self.assertEqual(len(match.group(1).split(', ')), 5)
+
+    def test_the_hint_adds_no_statement_per_row(self):
+        counts = []
+        for rows in (1, 30):
+            self.clear()
+            database.sql("insert into people (id, name, network) values ('p1', 'Pat', 'linkedin')")
+            for n in range(rows):
+                self.approved_draft(n, target_person='p1')
+                self.unrecorded_row(n, person='p1')
+            counts.append(self.page()['statements'])
+        self.assertEqual(counts[0], counts[1])
 
 
 class HeldReplyFormTest(MailPageTestCase):

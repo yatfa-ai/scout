@@ -139,13 +139,16 @@ already sent is missing from the base when Scout starts offering drafts.
    would, so a reply or a hand-sent message both of them see is filed once, not twice. Keep the add-on's own
    reply reader stopped anyway; there is no reason to run two.
 
-4. **Check that nothing waits.** On `/queue/mail/`, the held mail, the unrecorded sends and the Outbox card
-   should show nothing you have not decided. Run `node bin/soc.mjs approved` (or look at the approval queue)
+4. **Check that nothing waits.** The Sent pass must have run (sending still off) before you enable sending:
+   it is what finds a draft the old sender sent and never marked sent (see the next section). On
+   `/queue/mail/`, the held mail, the unrecorded sends and the Outbox card should show nothing you have not
+   decided; an unrecorded send that is one of your approved drafts is settled with that draft's id, not
+   dismissed. Run `node bin/soc.mjs approved` (or look at the approval queue)
    and read what Scout would send: every draft it offers will go out on the next pass.
 
 5. **Then enable sending** (step 5 above).
 
-### The case this cannot fix
+### A draft the old sender sent and never marked sent
 
 `soc mail-sent` records an entry only when the journal names `ledger.draft`. A journal without a `ledger`
 (an external sender that did not use `soc mail-batch`) cannot be imported, and `soc mail-sent` will not
@@ -153,9 +156,28 @@ match it to a draft by Message-ID or recipient. So if the external runner **sent
 sent**, that draft is still `approved` in the base, and the native send pass **would offer it and send it a
 second time**.
 
-Before you enable sending, find those drafts (the output of `soc approved` against what the old sender's
-log shows it sent) and either mark each as sent with `soc sent <id> --url mid:<Message-ID>` or take it out of
-the approved state. Scout cannot do this for you, and there is no check that catches it.
+The Sent pass catches this, provided it has run first. The message is in the mailbox's Sent folder, no draft
+accounts for it, so the pass flags it in `unrecorded_sends` (when a recipient matches a person's contact
+point) and the *Unrecorded sends* card on `/queue/mail/` lists it. Settle it there:
+
+1. Find the draft it is the send of: the card names the candidate person's approved email drafts that have no
+   outbox row, beside a **Draft id** field. (With no candidate person you may still type the person id and the
+   draft id.)
+2. Type the draft id and press **Confirm**. Scout records the send as the send pass would have: the draft
+   becomes `sent` with `sent_url = mid:<the message's Message-ID>` and `sent_at` the message's own date, one
+   `ledger` row and one outgoing email linked to the draft are filed. The draft is no longer offered, and later Sent passes
+   see the message as known.
+
+The draft must be `approved`, an `email` draft, addressed to the person you confirm, and have no `mail_outbox`
+row (a row there is the Outbox card's *It went out*). Anything else is refused and nothing is written. Confirm
+without a draft id files only a loose outgoing email and leaves any draft `approved`, so use it only for
+messages that no draft was behind.
+
+What this still cannot cover: a send the Sent folder does not hold (the old sender saved no copy, or the
+mailbox is not the one Scout reads), and a send older than `SCOUT_MAIL_START_SINCE`, which the pass never reads.
+For those, find the draft yourself (the output of `soc approved` against what the old sender's log shows it
+sent) and mark it sent with `soc sent <id> --url mid:<Message-ID>`, or take it out of the approved state,
+before you enable sending.
 
 ### Limits
 

@@ -11,7 +11,8 @@ Six statements however many rows there are: the cursors, the outbox counts by st
 it now, decided on the database clock in the same statement, see `social.mail_queue`), the held mail
 (each with `eligible`: whether it is a reply the owner may file onto a person, and `candidates`: the
 persons whose `email` contact point address equals the sender's exactly, a hint only) and the
-flagged unrecorded sends and the send pass's pause (`mail_send_pause`, one row at most: `send_pause` is
+flagged unrecorded sends (each with `candidate_drafts`: up to `CANDIDATE_DRAFT_LIMIT` approved email drafts of
+the candidate person with no outbox row, a hint for the draft field of Confirm, read in the same statement) and the send pass's pause (`mail_send_pause`, one row at most: `send_pause` is
 `{paused, reason, paused_at}` while sending is paused, else None, which covers both no row and a resumed
 one). The held,
 outbox and unrecorded lists are capped at `LIST_LIMIT` rows each, and `count(*) over ()` rides the
@@ -24,6 +25,7 @@ Everything is returned raw: truncation and escaping belong to the view and the t
 from django.db import connection
 
 from .mail_queue import (
+    CANDIDATE_DRAFTS_SQL,
     HELD_CANDIDATES_SQL,
     HELD_REPLY_ELIGIBLE_SQL,
     OUTBOX_SENDING_MIN_AGE_MINUTES,
@@ -83,9 +85,11 @@ def mail_figures():
         )
         unrecorded = _rows(
             cursor,
-            f"""select id, to_addrs, subject, ts, candidate_person, count(*) over () as total
-                  from unrecorded_sends where status = 'flagged'
-                 order by created_at desc, id limit {LIST_LIMIT}""",
+            f"""select u.id, u.to_addrs, u.subject, u.ts, u.candidate_person,
+                        array({CANDIDATE_DRAFTS_SQL}) as candidate_drafts,
+                        count(*) over () as total
+                  from unrecorded_sends u where u.status = 'flagged'
+                 order by u.created_at desc, u.id limit {LIST_LIMIT}""",
         )
         pause = _rows(cursor, 'select paused, reason, paused_at from mail_send_pause where paused')
     return {
